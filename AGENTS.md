@@ -6,12 +6,23 @@ Claude Code と Codex が共有する指示。Claude Code 固有の内容は CLA
 
 - Claude Code（と Codex）で開発するための環境の雛形。アプリのソースはなく、`.claude/`・`.codex/` の設定・フック・agent・skill・command・rules そのものが成果物。
 - agent・skill・command・rules の多くは ECC からのコピー。ECC との対応と、コピー後に書き換えた箇所は `docs/ecc/check-report.md` にまとめてある。
+- 同じ仕組みを 3 つのツール向けに持つ。agent・skill・command を変えたら、対応するコピーも確かめる（内容はツールごとに調整してあるので、上書きコピーはしない）。
+- Codex と `agy` のフックは `.claude/hooks/scripts/`・`lib/` を呼び出す。ここを変えたら、3 つのツールのフックのテストをすべて実行する。
+- `.claude/` は Codex と `agy` から読み取り専用。
+
+| | Claude Code | Codex | Antigravity（`agy`） |
+|---|---|---|---|
+| agent | `.claude/agents/` | `.codex/agents/*.toml` | `.agents/agents/` |
+| skill・command | `.claude/skills/`・`.claude/commands/` | `.agents/skills/` | `.agents/skills/` |
+| フック | `.claude/hooks/` | `.codex/hooks/run.js` | `.agents/hooks/run.js` |
 
 ## PRD と開発の進め方
 
 - PRP の成果物（PRD・計画・レポート・レビュー記録）は、Claude Code と Codex で共有するため `docs/PRPs/{prds,plans,reports,reviews}/` に置く（`.claude/` は Codex から読み取り専用）。
 - 実装は PRD の Implementation Phases の順に、1 フェーズずつ `/dev-workflow`（Codex は `$dev-workflow`）で進める（main の同期 → 着手の宣言 → `/prp-plan` → 実装 → レビュー（記録は `docs/PRPs/reviews/`）→ `/verify`・commit → `/prp-pr`）。進捗（Status・担当・開始・完了・PR）も同じ表で追う。並行して進めるときは、リモートのブランチ `feat/phase-<n>` を着手の印にする。
 - 対象の PRD は `docs/PRPs/prds/vivastack-invoice.prd.md`（請求書送信エージェント）。元の要件書・設計書（`.claude/docs/invoice-agent_*.md`）と食い違うときは PRD を優先する。
+- 設計書のうち、次は PRD で変わっている（全体は PRD の「元の文書からの変更」）：メールは Resend でなく Gmail API の下書き送信、Cloudflare は使わない、`develop` ブランチはない（`main` へのマージで `dev`、`v*` タグからの手動実行で `prod`）、共有期間は 30 日。
+- アプリは `app/` に作る（Node.js 26・pnpm・TypeScript・Slack Bolt・Zod・Biome・Vitest。Phase 2 から）。
 
 ## 環境構築（IaC）
 
@@ -39,10 +50,14 @@ cd .claude/hooks && npm test                   # フックの全テスト（test
 cd .claude/hooks && node tests/<name>.test.js  # 1 ファイルだけ
 cd .claude/hooks && npm run coverage           # c8（先に npm ci。バージョンは package-lock.json で固定）。行・関数 80%、分岐 65%
 node --test .codex/hooks/run.test.js           # Codex 用フック
+node --test .agents/hooks/run.test.js          # agy 用フック
+node --test .agents/*.test.js                  # agy の設定・ステータスライン
 node --test .claude/scripts/lib/viva-knowledge.test.js
 markdownlint-cli2 "**/*.md"
 yamllint .
 ```
+
+テストを動かす CI はまだない（Phase 2 で `ci.yml` を作る）。それまでは、commit の前に手元で実行する。
 
 ## フックの仕組み
 
@@ -57,3 +72,5 @@ yamllint .
 ## 注意
 
 - `.gitignore` は `lib/` を無視していて、例外は `!.claude/*/lib` だけ。ほかの場所に `lib/` ディレクトリを作っても git に入らない。
+- `security-trigger` が commit を止めたら、`security-reviewer` でレビューし、CRITICAL・HIGH がなくなってから `node .claude/hooks/scripts/mark-security-reviewed.js` を実行する。ステージの内容が変わると、また止まる。
+- `config-protection` は linter・formatter の設定の編集だけでなく、新規作成も止める（`biome.json` など）。正当な変更のときは、ユーザーに確かめてから `VCW_DISABLED_HOOKS` に `vcw:pre:edit:config-protection` を足す。
