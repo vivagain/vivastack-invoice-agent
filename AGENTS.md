@@ -31,6 +31,7 @@ Claude Code と Codex が共有する指示。Claude Code 固有の内容は CLA
 - 手作業にするのは、Terraform で扱えないか、扱うと秘密の値が state に残るものだけにする。手順は `infra/README.md` に書く。
   - GCP プロジェクトの作成、請求先の紐づけ、プロジェクトのラベル
   - Secret Manager に入れる秘密の値（入れ物は Terraform で作る）
+  - 送信元の Gmail アカウントの作成（`dev` と `prod` で分ける）
   - OAuth の同意画面・クライアントの作成と、Gmail の利用の許可
   - Drive のフォルダとスプレッドシートの、サービスアカウントへの共有
   - Slack アプリの作成（設定は `slack/manifest.*.yaml` で管理する）
