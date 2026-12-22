@@ -11,7 +11,26 @@ Claude Code と Codex が共有する指示。Claude Code 固有の内容は CLA
 
 - PRP の成果物（PRD・計画・レポート・レビュー記録）は、Claude Code と Codex で共有するため `docs/PRPs/{prds,plans,reports,reviews}/` に置く（`.claude/` は Codex から読み取り専用）。
 - 実装は PRD の Implementation Phases の順に、1 フェーズずつ `/dev-workflow`（Codex は `$dev-workflow`）で進める（main の同期 → 着手の宣言 → `/prp-plan` → 実装 → レビュー（記録は `docs/PRPs/reviews/`）→ `/verify`・commit → `/prp-pr`）。進捗（Status・担当・開始・完了・PR）も同じ表で追う。並行して進めるときは、リモートのブランチ `feat/phase-<n>` を着手の印にする。
-- `docs/PRPs/prds/sample.prd.md` は仮の PRD で、本物の PRD を作ったら消す。
+- 対象の PRD は `docs/PRPs/prds/vivastack-invoice.prd.md`（請求書送信エージェント）。元の要件書・設計書（`.claude/docs/invoice-agent_*.md`）と食い違うときは PRD を優先する。
+
+## 環境構築（IaC）
+
+- 環境構築は、できるだけ IaC（Terraform、`infra/`）で行う。GCP のコンソールや `gcloud` でリソースを作成・変更しない。調査のための読み取りはよい。
+- 急ぎで手で変更したときは、同じ変更をすぐ Terraform に反映し、`terraform plan` で差分がないことを確かめる。
+- 手作業にするのは、Terraform で扱えないか、扱うと秘密の値が state に残るものだけにする。手順は `infra/README.md` に書く。
+  - GCP プロジェクトの作成、請求先の紐づけ、プロジェクトのラベル
+  - Secret Manager に入れる秘密の値（入れ物は Terraform で作る）
+  - OAuth の同意画面・クライアントの作成と、Gmail の利用の許可
+  - Drive のフォルダとスプレッドシートの、サービスアカウントへの共有
+  - Slack アプリの作成（設定は `slack/manifest.*.yaml` で管理する）
+- tfstate は GCS に置く。tfstate・秘密の値・個人情報は git に入れない。
+- `terraform apply` の前に `plan` の結果をユーザーに示し、了承を得る。`prod` への適用と、リソースの削除・作り直しを含む適用は、必ず個別に確認する。
+- 全リソースに `owner=vivastack`・`project=vivastack-invoice`・`environment=dev|prod` のラベルを付ける（ラベルに対応しないものは、名前を `vivastack-invoice-{env}-*` にする）。
+
+| 環境 | GCP プロジェクト ID | リージョン |
+|---|---|---|
+| `dev` | `vivastack-invoice-dev-518512` | `asia-northeast1` |
+| `prod` | 未作成 | `asia-northeast1` |
 
 ## コマンド
 
