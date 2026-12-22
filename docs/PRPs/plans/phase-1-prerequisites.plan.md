@@ -237,7 +237,7 @@ test('oneLine: collapses newlines and runs of whitespace', () => {
 
 | # | タスク | 内容 | 見込み（本番コード） | ブランチ | Status | PR |
 |---|---|---|---|---|---|---|
-| 1 | 1, 2, 3, 5a | Terraform の bootstrap と Drive の検証の道具。マージすればすぐに T6・T7 を始められる | 約 510 行・10 ファイル | `feat/phase-1` | complete | - |
+| 1 | 1, 2, 3, 5a | Terraform の bootstrap と Drive の検証の道具。マージすればすぐに T6・T7 を始められる | 約 510 行・10 ファイル | `feat/phase-1` | complete | #3 |
 | 2 | 4, 5b | Gmail の検証の道具と Slack の manifest | 約 420 行・4 ファイル | `feat/phase-1-s2` | pending | - |
 | 3 | 6, 7, 8, 9, 10, 11, 12 | 実機での検証・人の作業・記録（受入スライス）。**T6・T7 の実行はスライス 1 のマージの直後に先行する** | 0 行・0 ファイル（問題が見つかれば、その修正だけ） | `feat/phase-1-s3` | pending | - |
 
