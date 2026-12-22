@@ -208,7 +208,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | TC-FR-08-05 | メール本文 → 「メールの文面」のとおりで、ファイル名・リンク・有効期限が入っている |
 | TC-FR-08-06 | Gmail の認証が切れている → どのファイルも公開せずに終わり、再認証が必要だと Slack に知らせる |
 | TC-FR-09-01 | メール送信後、Sheets への記録に失敗して再試行 → メールは増えず、共有も維持され、記録だけが補われる |
-| TC-FR-09-02 | 送信の応答がタイムアウト → 同じ下書きが残っていれば送り直し、なければ送信済みのメールを確かめる。それでも不明なら共有を戻さず、人の確認を求める |
+| TC-FR-09-02 | 送信の応答がタイムアウト → 同じ下書きが残っていれば送り直す。下書きがない、または有無を確かめられないときは、送り直さず、共有も戻さずに、送信元の Gmail の「送信済み」を人が確かめるよう Slack で求める |
 | TC-FR-09-03 | 公開の直後に処理が落ちる → 予定の記録が残っていて、解除バッチの対象になる |
 | TC-FR-10-01 | 2026-12-01 に送信 → 期限は 2026-12-31。2027-01-01 0:00 JST のバッチで解除される |
 | TC-FR-10-02 | 期限前に再送 → 最も新しい期限まで公開が続き、古い行の期限では解除されない |
@@ -239,7 +239,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 - **公開の前に記録する。** Firestore に対象ファイルと解除予定日を書いてから、Drive の権限を変える。解除バッチは `send_logs` だけでなくこの記録も見る。
 - **送信の境目を明確にする。** メール送信の成功を境に、その前の失敗では共有を戻し、その後の失敗では戻さずに記録を補う。
 - **下書きを使って二重送信を防ぐ。** ①Gmail に下書きを作り、その ID を Firestore に保存する ②ファイルを公開する ③その下書きを送る、の順に行う。送った下書きは消えるため、再試行しても同じ下書きは 2 回送られない。認証切れも、公開の前の①でわかる。
-- **Gmail は OAuth で使う。** 送信元の Gmail の所有者が一度だけ許可し、トークンは Secret Manager に置く。下書きの作成と送信には `gmail.compose` の権限が要る。
+- **Gmail は OAuth で使う。** 送信元の Gmail の所有者が一度だけ許可し、トークンは Secret Manager に置く。権限は `gmail.compose` だけにする。下書きの作成・有無の確認・送信はこれでできるが、送信済みのメールは読めない。そのため、送信の結果がわからず下書きも消えているときは、プログラムで判定せず、人が確かめる（TC-FR-09-02）。
 - **解除はファイル単位で判定する。** 同じファイルの送信のうち、最も新しい期限を使う。
 - **Slack の再送は `event_id` で重複を防ぐ。** 再送を一律に無視すると、1 回目の受付に失敗した依頼が失われるため。
 - **ファイル名の抽出は正規表現で行う。** LLM は使わない。
@@ -383,6 +383,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | v1 の範囲 | 全機能 | 一部を後に回す | 時期を理由に機能を減らさない方針 |
 | 共有の方法 | リンク共有と自動解除 | PDF の添付、パスワード付き ZIP | 送信後でも閲覧を止められる。取引先に Google アカウントが要らない |
 | メールの送信 | Gmail API（下書きを作って送る） | Resend と独自ドメイン、Gmail の SMTP | 独自ドメインを使わない。SMTP には二重送信を防ぐ手段がない |
+| Gmail の権限 | `gmail.compose` だけ | `gmail.metadata` か `gmail.readonly` を足し、送信済みのメールをプログラムで確かめる | 送信元の Gmail のメール全体に読み取りの範囲が広がる。結果が不明になるのはまれで、月 10 通なら人が確かめられる |
 | リンクのパスコード | なし | 専用ダウンロードページとパスコード | 誤送信は承認で防ぐ。専用ページの開発と、取引先の手間が増える |
 | 汎用の基盤 | 作らない | 最初から基盤を作る | 2 つ目のサービスがまだ決まっていない |
 | コードの置き場所 | このリポジトリの `app/`・`infra/` | 別のリポジトリ | 開発の仕組みをそのまま使える |
@@ -402,6 +403,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 - Drive で編集者が共有を変更できるのは、[`writersCanShare` が有効なとき](https://developers.google.com/workspace/drive/api/guides/manage-sharing)である。「全員」の権限の付与については、明記を見つけられなかった。
 - Drive の有効期限は、[「全員」の権限には設定できない](https://developers.google.com/workspace/drive/api/guides/manage-sharing)。親から継承した権限は、ファイル側では削除できない。
 - Gmail の下書きを送ると、[下書きは自動で消え、`SENT` の付いた新しいメールになる](https://developers.google.com/workspace/gmail/api/guides/drafts)。
+- `gmail.compose` で[下書きの取得](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/get)はできるが、[メールの一覧](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list)と[取得](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get)はできない。
 - Google の OAuth は、公開状態が「テスト」だと[トークンが 7 日で切れる](https://developers.google.com/identity/protocols/oauth2)。Gmail の権限を含むトークンは、パスワードの変更でも切れる。[作成者本人だけが使うアプリは審査が不要](https://support.google.com/cloud/answer/13464323)である。
 - Resend は[自分で所有するドメインからだけ送れる](https://resend.com/docs/dashboard/domains/introduction)ため、`gmail.com` のアドレスは使えない。
 - 個人の Gmail の送信の上限は[1 日 500 通](https://support.google.com/mail/answer/22839)で、月 10 通なら問題ない。
