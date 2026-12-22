@@ -82,3 +82,18 @@ worktrees/
 
 # Windows download metadata (WSL)
 *:Zone.Identifier
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.auto.tfvars
+override.tf
+*_override.tf
+crash*.log
+
+# OAuth client files downloaded from the Google Cloud console
+client_secret*.json
+gmail-client.json
+gmail-token.json
