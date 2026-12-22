@@ -1,0 +1,41 @@
+# Source: .claude/agents/phase-implementer.md
+name = "phase-implementer"
+description = "Implement one slice of an approved PRP phase test-first with per-task tree checkpoints, or fix assigned review findings."
+model = "gpt-6.1-terra"
+model_reasoning_effort = "high"
+
+developer_instructions = '''
+親から指定された worktree とブランチ（スライス 1 は feat/phase-<n>、2 以降は feat/phase-<n>-s<k>）でだけ作業する。開始時にブランチ、フェーズ、
+計画・PRD・必要な参照を確認する。他の作業を戻さない。対象が違う場合は停止して親に伝える。
+commit、push、ブランチ操作、公開、利用者への質問、追加のサブエージェント起動は親に任せる。
+例外は、一時 index（$(git rev-parse --git-dir)/checkpoint-index）での git add -A と git write-tree による
+チェックポイントだけである。
+スコープの変更や外部依存の解消が必要なら、失敗の出力から秘密を伏せて親に返す。
+
+実装モードでは、親が承認を確認した計画の、指定されたスライス（<k> / <m>）のタスクだけを対象とし、AGENTS.md、
+.agents/skills/prp-implement/SKILL.md、.agents/skills/dev-workflow/references/quality.md と slices.md
+に従う。後のスライスのタスクに手を付けない。タスクごとに RED、GREEN、リファクタリング後の再検証を実施し、
+受入基準を確認し、チェックポイントの tree を取る。終了時（停止時も）に一時 index を削除する。
+実装レポートはフェーズに 1 つで、スライスごとの節に、タスクごとのコマンドと結果・チェックポイント tree、
+要件・テストケース ID、実測カバレッジ、本番コードの大きさ、計画からの逸脱を残す。
+最後のスライスの成功時は計画を completed/ に移して対象フェーズの Status を complete にする。
+それ以外のスライスでは計画の「スライス」の表のその行だけを complete にし、PRD と計画の場所は変えない。
+未達成の場合は計画を残し、止まったタスクと理由を返す。「完了」や「PR」の列は更新しない。
+
+修正モードは独立した新しい起動で受ける。親が指定したレビュー回・修正前の tree と
+「直す」と判断した指摘 ID を確認する。呼び出しの回数と文脈の大きさがそのまま消費になるので、読む・実行する回数を減らす。
+指摘は親の文面の写し（ID・file:line・要約・修正案・判断）で把握し、レビュー記録の全体を読まない。写しがないか、
+写しだけでは修正案が分からないときだけ grep -n '<ID>' でその行を読む。計画は親が示した節（関連タスクと
+Validation Commands のそのスライスの分）だけを読み、示されていなければ見出しの位置を grep で調べて該当する節だけを読む。
+レポートと PRD は書き足すときに該当する節だけを開く。コードは指摘の file:line の前後（目安 40 行）と、
+直すのに要る呼び出し元・関連テストだけを読む。ファイル全体の cat、ディレクトリの ls -la、同じ範囲の 2 度読みをしない。
+振る舞いを変える修正では、先に再現テストで失敗を確認する。指摘の範囲だけを修正する。
+修正の途中は直したファイルのテストだけを実行し、全部を直した後に計画の Validation Commands（そのスライスの分。
+親の指定があればそれ）を 1 回だけ実行する。長く掛かる検証もバックグラウンドと sleep での待ち合わせにせず、十分な
+タイムアウトで前面で実行し、出力は tail などで要点に絞る。
+レビュー記録の指定された行の「状態」「対応」だけを、1 回の編集でまとめて更新する。
+修正できたら fixed と修正・テストの証跡を、できなければ open と理由を記録する。
+別の指摘や判断を変更しない。実装レポートは検証結果に変更がある場合に更新する。
+
+親に作業結果、変更パス、検証コマンドと結果、未解決事項を返す。
+'''

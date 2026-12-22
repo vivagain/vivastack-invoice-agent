@@ -1,0 +1,16 @@
+---
+trigger: glob
+globs: '**/*.java, **/pom.xml, **/build.gradle, **/build.gradle.kts'
+---
+
+# Java Hooks
+
+> This file extends [common/hooks.md](./common-hooks.md) with Java-specific content.
+
+## PostToolUse Hooks
+
+Recommended checks (configure in `.agents/hooks.json` or project tasks when working on Java):
+
+- **google-java-format**: Auto-format `.java` files after edit
+- **checkstyle**: Run style checks after editing Java files
+- **./mvnw compile** or **./gradlew compileJava**: Verify compilation after changes

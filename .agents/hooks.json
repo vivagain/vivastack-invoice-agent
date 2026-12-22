@@ -1,0 +1,59 @@
+{
+  "vivastack-guards": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/run.js",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|mcp_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/run.js",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|mcp_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/run.js",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/run.js",
+        "timeout": 60
+      }
+    ]
+  },
+  "vivastack-audio": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/run.js --audio",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/run.js --audio",
+        "timeout": 5
+      }
+    ]
+  }
+}

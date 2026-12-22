@@ -1,0 +1,6 @@
+{
+  "name": "vivastack-mcp",
+  "displayName": "VivaStack MCP Servers",
+  "version": "1.0.0",
+  "description": "Workspace MCP servers migrated from .mcp.json (context7, deepwiki) for Antigravity."
+}

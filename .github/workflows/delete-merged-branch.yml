@@ -1,0 +1,37 @@
+---
+name: Delete merged PR branch
+
+"on":
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  contents: write
+
+jobs:
+  delete-branch:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete the merged branch if its head has not changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          MERGED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          current_head=$(gh api "repos/$REPOSITORY/git/matching-refs/heads/$BRANCH" |
+            jq -r --arg ref "refs/heads/$BRANCH" '.[] | select(.ref == $ref) | .object.sha')
+          if [ -z "$current_head" ]; then
+            echo "Branch has already been deleted."
+            exit 0
+          fi
+          if [ "$current_head" != "$MERGED_HEAD" ]; then
+            echo "Branch has moved since the PR was merged; leaving it in place."
+            exit 0
+          fi
+          gh api --method DELETE "repos/$REPOSITORY/git/refs/heads/$BRANCH"
