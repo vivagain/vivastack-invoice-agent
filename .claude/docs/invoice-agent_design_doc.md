@@ -1,6 +1,6 @@
-# Design Doc: 請求書送信エージェント（`@viva-worker` / `vivagain-invoice`）
+# Design Doc: 請求書送信エージェント（`@viva-worker` / `vivastack-invoice`）
 
-- **プロジェクト名**: `vivagain-invoice`
+- **プロジェクト名**: `vivastack-invoice`
 - **オーナー**: `vivastack`
 - **環境**: `dev` / `prod`（GCP 2 プロジェクト完全分離・`asia-northeast1` 東京リージョン統一）
 
@@ -13,7 +13,7 @@
 [Slack Free (@viva-worker)]
    │  Events API (app_mention) / Interactivity (approve / reject)
    ▼
-[Cloud Run Service: vivagain-invoice-{env}-app]  ◄──(OIDC検証)── [Cloud Scheduler (毎日 0:00 JST)]
+[Cloud Run Service: vivastack-invoice-{env}-app]  ◄──(OIDC検証)── [Cloud Scheduler (毎日 0:00 JST)]
    │  ① 3秒以内200 OK返却のため非同期投入
    ├──► [Cloud Tasks Queue] ──(OIDC検証)──► [Cloud Run /internal/tasks/*]
    ├──► [Firestore (Native)]         : 承認リクエスト状態管理・排他ロック・72h失効管理
@@ -168,7 +168,7 @@ const InvoiceRequestSchema = z.object({
 
 | 層 | `dev` | `prod` |
 | :--- | :--- | :--- |
-| **GCP プロジェクト** | `vivagain-invoice-dev`（仮） | `vivagain-invoice-prod`（仮） |
+| **GCP プロジェクト** | `vivastack-invoice-dev`（仮） | `vivastack-invoice-prod`（仮） |
 | **リージョン** | `asia-northeast1` | `asia-northeast1` |
 | **Slack WS / App** | 開発用フリー WS（`@viva-worker-dev`） | 本番フリー WS（`@viva-worker`） |
 | **Drive / Sheets** | テスト用フォルダ＆シート | 本番フォルダ＆シート |
@@ -183,11 +183,11 @@ Terraform `google` プロバイダの `default_labels` で全対応リソース�
 ```hcl
 default_labels = {
   owner       = "vivastack"
-  project     = "vivagain-invoice"
+  project     = "vivastack-invoice"
   environment = var.environment # "dev" or "prod"
 }
 ```
-※ Labels 非対応リソース（Cloud Tasks / Cloud Scheduler / Service Account / Firestore 等）は、命名規則 `vivagain-invoice-{env}-*` およびプロジェクト本体のラベルで管理する。
+※ Labels 非対応リソース（Cloud Tasks / Cloud Scheduler / Service Account / Firestore 等）は、命名規則 `vivastack-invoice-{env}-*` およびプロジェクト本体のラベルで管理する。
 
 ---
 
@@ -210,7 +210,7 @@ GitHub Free（Private）では Environments・Branch Protection が使えない�
 ## 9. リポジトリ構成（モノレポ）
 
 ```text
-vivagain-invoice/
+vivastack-invoice/
 ├── docs/
 │   ├── PRD.md
 │   └── DESIGN.md

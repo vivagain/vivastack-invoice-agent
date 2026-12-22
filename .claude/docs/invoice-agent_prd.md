@@ -1,6 +1,6 @@
-# PRD: 請求書送信エージェント（`@viva-worker` / `vivagain-invoice`）
+# PRD: 請求書送信エージェント（`@viva-worker` / `vivastack-invoice`）
 
-- **プロジェクト名**: `vivagain-invoice`
+- **プロジェクト名**: `vivastack-invoice`
 - **オーナー**: `vivastack`
 - **ステータス**: 設計確定（実装着手前）
 - **対象リポジトリ**: GitHub Private（Free プラン・モノレポ構成）
@@ -94,7 +94,7 @@
 
 ### 4.3 コスト・プラットフォーム制約
 - Slack Free（アプリ上限 10 個、履歴 90 日）、Google 個人アカウント、Resend Free（月 3,000 通 / 3 ドメイン）、Cloudflare Free、GitHub Free（Private、月 2,000 分 / 500 MB）の範囲内で運用する。
-- GCP は `dev` / `prod` の 2 プロジェクト分離とし、全対応リソースへ必須ラベル（`owner: vivastack`, `project: vivagain-invoice`, `environment: dev|prod`）を付与する。
+- GCP は `dev` / `prod` の 2 プロジェクト分離とし、全対応リソースへ必須ラベル（`owner: vivastack`, `project: vivastack-invoice`, `environment: dev|prod`）を付与する。
 
 ---
 
