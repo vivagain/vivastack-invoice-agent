@@ -1,6 +1,6 @@
 # Implementation Report: Phase 3 インフラとデプロイ
 
-- 計画: `docs/PRPs/plans/phase-3-infra-deploy.plan.md`
+- 計画: `docs/PRPs/plans/completed/phase-3-infra-deploy.plan.md`
 - PRD: `docs/PRPs/prds/vivastack-invoice.prd.md`（Phase 3）
 
 フェーズに 1 つのレポートで、スライスごとに節を足す。
@@ -84,8 +84,8 @@
 
 ### Next Steps
 
-- [ ] スライス 1 のレビューと PR（メインのセッション）
-- [ ] マージの後、Task 4（`dev` への適用。[承認]・[人]）
+- [x] スライス 1 のレビューと PR（メインのセッション。#9）
+- [x] マージの後、Task 4（`dev` への適用。[承認]・[人]。結果はスライス 3 の節）
 
 ## スライス 2（`/health` と版、`prod` の設定、デプロイのワークフロー、`terraform plan`）
 
@@ -201,8 +201,8 @@ GitHub Actions と GCP の上でしか確かめられないものは、確かめ
 
 ### Next Steps
 
-- [ ] スライス 2 のレビューと PR（メインのセッション。PR で `terraform-plan.yml` が初めて動く）
-- [ ] マージの後、`deploy-dev.yml` の成功までを見届ける（スライス 3 の Task 7）
+- [x] スライス 2 のレビューと PR（メインのセッション。PR で `terraform-plan.yml` が初めて動く。#10）
+- [x] マージの後、`deploy-dev.yml` の成功までを見届ける（スライス 3 の Task 7）
 
 ### マージの後（2026-12-23）と、`plan` 用の権限の修正
 
@@ -212,3 +212,94 @@ GitHub Actions と GCP の上でしか確かめられないものは、確かめ
 - テスト：権限の一覧の完全一致と、`plan_list` のロール・バケットの検査を足した（スライス 1 のレビューの R2-2）。禁止する接頭辞の検査は残し、鍵の読み取り・アカウントの借用を足した。権限を足す前は 12 件成功・1 件失敗、足した後は 13 件成功。
 - レビュー（security-reviewer、1 回）：CRITICAL・HIGH は 0 件。MEDIUM 2 件のうち、権限の名前とカスタムロールで使えるかは `gcloud iam list-testable-permissions` で確かめた（GA）。禁止する接頭辞の検査がなくなっていた点は、上のとおり戻した。
 - main から適用した後、`terraform-plan.yml` を再実行して確かめる（結果はスライス 3 に記録する）。
+
+## スライス 3（`dev` での受入・片付け・記録）
+
+- ブランチ: `feat/phase-3-s3`
+- タスク: 4・7・8・9・10（すべて完了）。本番コードの変更は 0 行。メインのセッションが実行した。
+- 日付はすべて 2026-12-23。人のアドレスと秘密の値は書かない。
+
+### Task 4：`dev` への適用（スライス 1 のマージの直後）
+
+| 手順 | 結果 | 判定 |
+|---|---|---|
+| 1 回目の適用（main `900c88e`。了承あり） | 追加 14 件 | 合格 |
+| [人] 許可する宛先の投入 | 版 1、2 件 | 合格 |
+| 2 回目の適用（了承あり） | 追加 23 件 | 合格 |
+| 適用の後の `plan -detailed-exitcode` | 0（差分なし） | 合格 |
+| 見本のイメージの `/health` | 200 | 合格 |
+
+`plan` 用のロールの修正（PR #11、main `7c06e9d`）は、了承を得て main から適用した（変更 1 件。イメージの巻き戻りなし）。適用の直後の `terraform-plan.yml` は同じ 403 で失敗し、数分後の再実行（run 51288007183）で成功した。反映待ちだったと見ている。
+
+### Task 7：自動デプロイの確認
+
+| 確かめたこと | 結果 | 判定 |
+|---|---|---|
+| main へのマージで `deploy-dev.yml` が動く | PR #10（run 51284815247）・PR #11（run 51287144796）とも成功 | 合格 |
+| `/health` の版（Success signal） | `7c06e9d…`。`origin/main` と一致 | 合格 |
+| TC-NFR-04-02：`terraform plan -detailed-exitcode` | 0（差分なし） | 合格 |
+| 起動のログ | `dev`・`allowlist`・2 件。Task 4 の件数と一致 | 合格 |
+| main の `terraform-plan.yml` | 成功（run 51288007183） | 合格 |
+| 必須のラベル 3 つ | 8 件すべてに付いている（Cloud Run 1・Artifact Registry 1・Secret Manager 6） | 合格 |
+| サービスアカウントの鍵 | 人が作った鍵は、全アカウントで 0 件 | 合格 |
+| 個人のメールアドレス | git の追跡ファイル（`@gmail.com`）・`deploy-dev.yml` の 3 回と `terraform-plan.yml` の 2 回のログで 0 件。`app/` の state は `creator` だけ（D8 の例外） | 合格 |
+| 秘密の値 | `app/` の state に、秘密の値の版のリソースがない。ワークフローは秘密の値を読まない | 合格 |
+| main の検査（run 51287144796） | アプリのテスト 184 件・モジュールのテスト 13 件が成功、行カバレッジ 86.36% | 合格 |
+
+### Task 8：拒否されることの確認
+
+| 確かめたこと | 結果 | 判定 |
+|---|---|---|
+| (1) TC-NFR-04-01 の仕組み：許可していないブランチ（`test/phase-3-deploy`、main と同じ commit）からの `deploy-dev.yml`（run 51289858411） | 検査と「main の commit か」は成功。認証が `The given credential is rejected by the attribute condition` で失敗し、イメージの作成とデプロイは動かなかった | 合格 |
+| (1) の後の `dev` | 版・リビジョンは変わらない | 合格 |
+| (2) `plan` 用のアカウントの範囲（PR #12、run 51289928945） | `app/` の state は読めた。`bootstrap/` は 403（`storage.objects.get` がない）。いまバケットにあるほかの state は `bootstrap/` だけで、確かめたのもこれだけ | 合格 |
+| (2) デプロイ用のアカウントの借用 | 403（`iam.serviceAccounts.getAccessToken` がない） | 合格 |
+
+PR #12 はマージせずに閉じ、使い捨てのブランチ 2 本を消した。
+
+### Task 9：Phase 1 の検証用のものの片付け
+
+| 手順 | 結果 | 判定 |
+|---|---|---|
+| `plan` | 削除 2 件だけ（サービスアカウントと借用の権限）。了承を得た | 合格 |
+| 共有の解除 | 1 回目の確認では、フォルダに「編集者」の共有が残っていたので、適用を止めた。了承を得て、検証用のサービスアカウントが自分の共有を削除した。4 つの項目がすべて 404、一覧は 0 件 | 合格 |
+| 適用 | 追加 0・変更 0・削除 2 | 合格 |
+| 適用の後の `plan -detailed-exitcode`（`dev.tfvars` だけ） | 0（差分なし） | 合格 |
+| `local.auto.tfvars` | 消した | 合格 |
+
+テスト用のフォルダと PDF は残っている。解除の前に見た権限の一覧に、リンクでの公開（`anyone`）はなかった。
+
+### Deviations from Plan
+
+- Task 9 の共有の解除は、計画では [人] の操作だが、上のとおり、了承を得て検証用のサービスアカウントで行った。
+- `infra/README.md` に、計画にない 4 点を足した：古くなった Phase 1 の節の注記（3-4・4・6-4）、ロールの変更の反映に数分かかること（8-(e)）、共有が外れたことを消す前に確かめること（5）、`dev` で `local.auto.tfvars` を作り直さないこと（3-1）。
+- 読み取りの確認は `env-inspector` に任せず、メインのセッションで行った（この agent は AWS 用で、対象は GCP）。
+
+### 確かめていないこと
+
+| 内容 | 回す先 |
+|---|---|
+| `prod` でのデプロイの拒否（TC-NFR-04-01 の実機）と、`deploy-prod.yml` の動き | Phase 7 |
+| TC-NFR-04-03（`dev` と `prod` の Gmail の分離） | Phase 5・7 |
+| 適用の途中でデプロイが入ったときの、イメージの巻き戻り（README の 8-(c)）と、`deploy` のジョブだけの再実行（README の 10） | 起きたときに確かめる |
+
+### 引き継ぎ
+
+| 引き継ぎ先 | 内容 |
+|---|---|
+| Phase 4 | **順番**：値の投入 → infra の小さい PR（`service.tf` の設定と `identities.tf` の読み取りの権限）をマージ → main から適用（README の 8 の (c)）→ コードの PR をマージ。1 つの PR に混ぜない |
+| Phase 4 | Firestore は `databaseId` に `vivastack-invoice-dev-db`、キューは `vivastack-invoice-dev-app`。サービスの URL は `https://<サービス名>-<プロジェクト番号>.<リージョン>.run.app` で、**プロジェクト番号から組み立てる**（OIDC の `aud`・タスクの宛先・Slack の URL に使う。サービスの出力を自分の環境変数に入れると循環する） |
+| Phase 4（受入の条件） | `/internal/*` を守るのはアプリのコードだけなので（NFR-01）、次を満たすまで完了にしない。①`/internal` の下は、検証を通ったものだけを通し、既定で拒否する ②`aud` と許可する送り元（`…-tasks`）の設定がなければ起動しない ③拒否のテスト：トークンなし・別のサービスアカウント・`aud` 違い・期限切れ ④`dev` の実機でも、トークンなしと別のサービスアカウントの拒否を確かめる |
+| Phase 4 | 起動のときに、実行中の GCP のプロジェクト ID と `APP_ENV` が合うことを確かめる |
+| Phase 4 | `dev` の Drive のフォルダには、テスト用のファイルだけを置く（着手の条件。承認者が `*` の間は特に） |
+| Phase 4 | Cloud Run の実行用のアカウントで、Drive・Sheets のスコープのトークンが取れるかを先に確かめる（Phase 1 の検証は、借用で行った） |
+| Phase 4 | 最小のインスタンスは 0。Slack の 3 秒の応答に間に合わなければ `min_instance_count` を見直す |
+| Phase 5（最初に行う） | `severity>=ERROR` のアラートを、公開リンクを作るコードより先に入れる（Phase 6 では遅い）。通知先のアドレスは、`app/` の state に入れない方法を決める（D8） |
+| Phase 5（着手の条件） | T13 を終え、認可をやり直して、Gmail の 2 つの値を入れる。`dev` の承認者を `*` から、明示した ID に替える |
+| Phase 5（受入の条件） | `dev` の実機で、許可リストにない宛先への送信が、Drive に触れずに止まることを確かめる（TC-NFR-02-01） |
+| Phase 5・6 | 1 リクエストの上限は 300 秒、キューの再試行は最初の試行から約 30 分で終わる。どちらかを変えるときは、1 時間以内に収まることを計算し直す。①`PROCESSING` にしてからの経過が、後始末の 1 時間に近ければ始めない ②外部の API の時間切れを 300 秒より短くする ③直らない失敗は、記録して 2xx で終える（エラーを返すと 1,200 秒まで再試行が続き、5 回では止まらない） ④同じ依頼の同時の実行は、キューでは防げない。Firestore で排他する |
+| Phase 6 | `cloudscheduler` の API・ジョブ・サービスアカウント |
+| Phase 6 か 7 | Firestore の復元（PITR・バックアップ）の要否と、秘密の値の入れ物の削除の保護を決める |
+| Phase 7 | `prod` の ID は `vivastack-invoice-prod-<数字>` にする（モジュールと `deploy.yml` が確かめる）。`PROD_PROJECT_ID`・`PROD_PROJECT_NUMBER` を GitHub の変数に登録する。TC-NFR-04-01 を `prod` で確かめる（許可していないブランチ、main にない commit のタグ、タグの側で `deploy.yml` を `./` に書き換えたもの）。`prod` の試験運用で宛先を制限するなら、`allowed_recipients_version` を渡す |
+| Phase 7 | **main に書き込める人は `prod` にデプロイできる。** `prod` を使い始める前に、書き込める人の一覧を確かめ、Pro か Team のプランにして main と `v*` タグを保護するかを決める（デプロイの承認者の指定は、非公開のリポジトリでは Enterprise だけ） |
+| Phase 7 | 依存の更新の仕組み（GATE 1 の 5）と一緒に、ベースイメージの digest の固定と、古いイメージの片付け（タグが上書き禁止なので自動では消えない）を決める |

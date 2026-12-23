@@ -250,7 +250,7 @@ SOURCE: `app/tests/app.test.ts:52-62`（Arrange・Act・Assert を空行で分�
 |---|---|---|---|---|---|---|
 | 1 | 1, 2, 3 | Terraform のモジュールと `dev` の設定、CI での検査。マージの直後に Task 4 の適用を始められる | 約 570 行・12 ファイル（うち lock が 44 行・2 ファイル） | `feat/phase-3` | complete | #9 |
 | 2 | 5, 6 | `prod` の設定、デプロイのワークフロー、`terraform plan`、`/health` と版。マージすると最初のデプロイが走る | 約 360 行・12 ファイル（うち lock が 22 行・1 ファイル） | `feat/phase-3-s2` | complete | #10 |
-| 3 | 4, 7, 8, 9, 10 | 適用・開発環境での受入・片付け・記録（受入スライス）。**Task 4 の実行はスライス 1 のマージの直後に先行する** | 0 行・0 ファイル | `feat/phase-3-s3` | pending | - |
+| 3 | 4, 7, 8, 9, 10 | 適用・開発環境での受入・片付け・記録（受入スライス）。**Task 4 の実行はスライス 1 のマージの直後に先行する** | 0 行・0 ファイル | `feat/phase-3-s3` | complete | #13 |
 
 - `prod` の設定は Phase 7 まで適用しないので、使う側の `deploy-prod.yml` と同じスライス 2 に置く。これで、どちらのスライスも上限に収まる。
 - **infra の修正は、スライスの PR に混ぜない。** Task 4 で見つかった修正と、スライス 2 の PR で分かった `plan` 用の権限の不足は、main から切った小さい PR（`fix/phase-3-infra-<内容>`）で直し、マージ → main から適用 → 続きの作業、の順にする。前者はスライス 2 を始める前に終える。Task 7〜9 で見つかったものも同じ。
@@ -2142,23 +2142,23 @@ Task 4・7・8・9 のコマンド。
 
 ## Acceptance Criteria
 
-- [ ] main へのマージの後、`dev` の `/health` が新しい版で応答する（Success signal。Task 7）
-- [ ] TC-NFR-04-01：許可していないブランチからのデプロイが認証で拒否される（`dev` の実機とモジュールのテスト。`prod` の実機は Phase 7）
-- [ ] TC-NFR-04-02：デプロイ後の `dev` で `terraform plan` に差分がない
-- [ ] TC-NFR-04-03 は、送信の実装の後に確かめる（Phase 5・7）。Phase 3 では対象外と記録する
-- [ ] サービスアカウントの鍵を作っていない。必須のラベルが付いている
-- [ ] `plan` 用のアカウントで、`app/` 以外の state を読めない。デプロイ用のアカウントを借用できない（Task 8）
-- [ ] 起動のログの宛先の制限が `allowlist` で、件数が入力と一致する（Task 7）
-- [ ] main の `terraform-plan.yml` が成功している（未適用の差分がない）
-- [ ] 秘密の値とメールアドレスが、git・app の state・ワークフローのログにない（state の例外は、provider が記録する Cloud Run の `creator`・`last_modifier` だけ。D8）
-- [ ] 行カバレッジ 80% 以上、CI が成功
+- [x] main へのマージの後、`dev` の `/health` が新しい版で応答する（Success signal。Task 7）
+- [x] TC-NFR-04-01：許可していないブランチからのデプロイが認証で拒否される（`dev` の実機とモジュールのテスト。`prod` の実機は Phase 7）
+- [x] TC-NFR-04-02：デプロイ後の `dev` で `terraform plan` に差分がない
+- [x] TC-NFR-04-03 は、送信の実装の後に確かめる（Phase 5・7）。Phase 3 では対象外と記録した（未確認）
+- [x] サービスアカウントの鍵を作っていない。必須のラベルが付いている
+- [x] `plan` 用のアカウントで、`app/` 以外の state を読めない（確かめたのは `bootstrap/`。ほかの state はまだない）。デプロイ用のアカウントを借用できない（Task 8）
+- [x] 起動のログの宛先の制限が `allowlist` で、件数が入力と一致する（Task 7）
+- [x] main の `terraform-plan.yml` が成功している（未適用の差分がない）
+- [x] 秘密の値とメールアドレスが、git・app の state・ワークフローのログにない（state の例外は、provider が記録する Cloud Run の `creator`・`last_modifier` だけ。D8）
+- [x] 行カバレッジ 80% 以上、CI が成功
 
 ## Completion Checklist
 
-- [ ] コードが既存の書き方（名前・コメント・SHA の固定）に合っている
-- [ ] 手順書・`AGENTS.md`・PRD を更新した
-- [ ] Phase 4〜7 への引き継ぎ（着手・受入の条件を含む）をレポートに書いた
-- [ ] 範囲外のものを足していない
+- [x] コードが既存の書き方（名前・コメント・SHA の固定）に合っている
+- [x] 手順書・`AGENTS.md`・PRD を更新した
+- [x] Phase 4〜7 への引き継ぎ（着手・受入の条件を含む）をレポートに書いた
+- [x] 範囲外のものを足していない
 
 ## Risks
 
