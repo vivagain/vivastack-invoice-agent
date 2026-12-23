@@ -57,11 +57,13 @@ node --test .claude/scripts/lib/viva-knowledge.test.js
 cd app && pnpm check                           # アプリ：静的検査・型検査・カバレッジ付きテスト（行 80%）
 cd app && pnpm format                          # アプリ：Biome で整形（`biome ci` が通る形にする）
 cd app && pnpm dev                             # アプリを起動（先に `.env.example` を `.env` に写す）
+terraform fmt -check -recursive infra          # Terraform：整形の検査
+terraform -chdir=infra/modules/gcp-app test    # Terraform：モジュールのテスト（外部に接続しない。初回は `init -backend=false` を先に）
 markdownlint-cli2 "**/*.md" "#**/node_modules"   # app/ で pnpm install した後は、node_modules の文書を除く
 yamllint .
 ```
 
-PR では `.github/workflows/ci.yml` が、アプリの検査（静的検査・型検査・カバレッジ付きテスト・イメージのビルドと起動）と、フック・スクリプトのテスト・秘密の値の検査を動かす。markdownlint と yamllint は CI にないので、commit の前に手元で実行する。**GitHub Free の private リポジトリでは、CI が失敗してもマージのボタンは止まらない。マージの前に、CI が成功していることを人が確かめる。**
+PR では `.github/workflows/ci.yml` が、アプリの検査（静的検査・型検査・カバレッジ付きテスト・イメージのビルドと起動）と、Terraform の検査（整形・`validate`・モジュールのテスト）と、フック・スクリプトのテスト・秘密の値の検査を動かす。markdownlint と yamllint は CI にないので、commit の前に手元で実行する。**GitHub Free の private リポジトリでは、CI が失敗してもマージのボタンは止まらない。マージの前に、CI が成功していることを人が確かめる。**
 
 ## フックの仕組み
 

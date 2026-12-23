@@ -1,0 +1,89 @@
+locals {
+  name_prefix = "vivastack-invoice-${var.environment}"
+
+  # The five APIs that infra/bootstrap enables are not repeated here.
+  services = toset([
+    "artifactregistry.googleapis.com",
+    "cloudtasks.googleapis.com",
+    "firestore.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "run.googleapis.com",
+    "secretmanager.googleapis.com",
+    "sheets.googleapis.com",
+    "sts.googleapis.com",
+  ])
+
+  # Containers only. People add the values, so no secret reaches the state.
+  secrets = toset([
+    "allowed-recipient-emails",
+    "gemini-api-key",
+    "gmail-oauth-client",
+    "gmail-refresh-token",
+    "slack-bot-token",
+    "slack-signing-secret",
+  ])
+}
+
+resource "google_project_service" "this" {
+  for_each = local.services
+
+  service            = each.value
+  disable_on_destroy = false
+}
+
+resource "google_artifact_registry_repository" "app" {
+  repository_id = "${local.name_prefix}-app"
+  location      = var.region
+  format        = "DOCKER"
+
+  # deploy.yml names an image after its commit and reuses it, so a tag must never move.
+  # Tagged images cannot be deleted in this mode, so a cleanup policy would have no effect.
+  docker_config {
+    immutable_tags = true
+  }
+
+  depends_on = [google_project_service.this]
+}
+
+resource "google_secret_manager_secret" "this" {
+  for_each = local.secrets
+
+  secret_id = "${local.name_prefix}-${each.value}"
+
+  replication {
+    user_managed {
+      replicas {
+        location = var.region
+      }
+    }
+  }
+
+  depends_on = [google_project_service.this]
+}
+
+resource "google_firestore_database" "this" {
+  name                    = "${local.name_prefix}-db"
+  location_id             = var.region
+  type                    = "FIRESTORE_NATIVE"
+  delete_protection_state = "DELETE_PROTECTION_ENABLED"
+
+  depends_on = [google_project_service.this]
+}
+
+# A task stops only after both limits are reached, so one that fails at once is tried more than 5 times.
+# With the 300 s request timeout of the service, the last attempt ends within about 30 minutes of the
+# first one, under the 1 hour that the revoke batch relies on.
+resource "google_cloud_tasks_queue" "app" {
+  name     = "${local.name_prefix}-app"
+  location = var.region
+
+  retry_config {
+    max_attempts       = 5
+    max_retry_duration = "1200s"
+    min_backoff        = "10s"
+    max_backoff        = "300s"
+    max_doublings      = 4
+  }
+
+  depends_on = [google_project_service.this]
+}

@@ -1,6 +1,6 @@
 # infra
 
-環境構築の手順書である。Terraform（`infra/`）で管理するものと、手作業にするものの区別は `AGENTS.md` の「環境構築（IaC）」が決めている。この文書は、Phase 1（前提検証と準備）で使う手順を書く。
+環境構築の手順書である。Terraform（`infra/`）で管理するものと、手作業にするものの区別は `AGENTS.md` の「環境構築（IaC）」が決めている。この文書は、Phase 1（前提検証と準備）で使う手順と、Phase 3（インフラとデプロイ）以降の、アプリのインフラの適用と秘密の値の手順を書く。
 
 担当の印は次のとおりである。
 
@@ -216,6 +216,23 @@ node --env-file="$HOME/.config/vivastack-invoice/dev/phase-1.env" scripts/phase-
 ## 5. 検証用のものの片付け
 
 - 検証用のサービスアカウント・借用の権限・フォルダの共有は、Phase 3 でアプリ用のサービスアカウントができたら、個別の了承を得て消す。それまで `plan` には `infra/bootstrap/local.auto.tfvars`（3-1）が要る。消すときは、このファイルもあわせて消す。
+- 消す順番（Phase 3 の Task 9）：
+  1. **[人]** テスト用の Drive のフォルダから、検証用のサービスアカウントの共有を外す。アカウントを消した後だと、相手の分からない共有が残る。
+  2. **[承認]** サービスアカウントと借用の権限を消す。`plan` を示して、個別に了承を得る。期待は **2 件の削除だけ**である。
+
+  ```bash
+  cd infra/bootstrap
+  terraform init -input=false -lockfile=readonly \
+    -backend-config="bucket=vivastack-invoice-dev-518512-tfstate"
+  # -var は local.auto.tfvars より優先される
+  terraform plan -input=false -var-file=dev.tfvars -var='verifier_members=[]' -out=cleanup.tfplan
+  # 適用が成功したときだけ、消す
+  terraform apply -input=false cleanup.tfplan && rm -f cleanup.tfplan local.auto.tfvars
+  ```
+
+  - `local.auto.tfvars` を先に消さない。適用が失敗したときに、元の状態の `plan` ができなくなる。
+  - Gmail のクライアントとトークン・`scripts/phase-1/` は、T13 まで消さない。
+  - 確かめること：`terraform plan -var-file=dev.tfvars -detailed-exitcode` が 0 で、`local.auto.tfvars` が残っていない。
 - テスト用の 2 つの PDF とサブフォルダの共有が解除されていること（開けないこと）を、4-3 の 4・9・11 で確かめる。
 - `scripts/phase-1/` は、トークンの確認（V-13・V-15）が済んだ後に消す。
 
@@ -343,3 +360,180 @@ Slack アプリの設定は `slack/manifest.dev.yaml` で管理する。`prod` �
 2. **インストールはしない。** `event_subscriptions`・`interactivity` は、URL が決まる Phase 4・5 で manifest に足す。スコープ（`app_mentions:read`・`chat:write`）を変えると、アプリの再インストールが要る。
 3. Signing Secret・トークンは、記録しない。
 4. 確かめること：「Your Apps」に `viva-worker-dev` がある。
+
+## 8. アプリのインフラを `dev` に適用する（[承認]）
+
+`infra/modules/gcp-app/` が、`dev` と `prod` に共通のモジュールである。`infra/envs/dev/` がその呼び出しと state の場所（`app/`）を持つ。state は bootstrap（`bootstrap/`）と同じバケットに置き、prefix で分ける。
+
+### 8-(a) 原則
+
+- 適用は、常に main から行う。infra の変更は、コードと分けた小さい PR で先にマージして適用し、その後に、それを使うコードの PR をマージする。
+- `app/` の state に、自分で書く設定（変数・リソースの値）として、秘密の値・人のメールアドレス・個人名を入れない。`terraform plan` 用のアカウントがこの state を読めるため。秘密の値は入れ物だけを Terraform で作り、値は [人] が入れる（9）。CI が、秘密の値を書く書き方（`google_secret_manager_secret_version`・`secret_data`）を止める。
+  - 例外：provider が記録する Cloud Run の `creator`・`last_modifier` には、作成・更新した人のメールアドレスが入る。例外としてよいのは、読めるのがリポジトリに書き込める人だけで、同じアドレスが `projects.getIamPolicy` でも見えるため。
+  - Slack のユーザー ID（`approver_user_ids`）は入れてよい。
+- `terraform apply` の前に `plan` の結果を示し、了承を得る。変更や削除が出たら、適用しない。
+
+### 8-(b) 初回
+
+初回の適用は 2 回に分ける。秘密の値の入れ物を先に作り、[人] が許可する宛先を入れてから、残りを作る（Cloud Run の作成が、参照する版の確認で失敗しないように）。手順は「9. 秘密の値を入れる」の表にある。
+
+```bash
+cd infra/envs/dev
+terraform init -input=false -lockfile=readonly
+
+# 1 回目 [承認]：API 8 件と秘密の値の入れ物 6 件（14 件の追加だけ）
+terraform plan -input=false -out=app.tfplan \
+  -target='module.app.google_secret_manager_secret.this'
+terraform apply -input=false app.tfplan
+
+# （9 の [人] の手順で、版 1 を入れる）
+
+# 2 回目 [承認]：残り（23 件の追加だけ）
+terraform plan -input=false -out=app.tfplan
+terraform apply -input=false app.tfplan
+rm -f app.tfplan
+terraform plan -input=false -detailed-exitcode   # 0（差分なし）
+curl --silent --output /dev/null --write-out '%{http_code}\n' \
+  https://vivastack-invoice-dev-app-1089256227774.asia-northeast1.run.app/health   # 200（見本のイメージ）
+```
+
+- `-target` は、この初回の 1 回目だけに使う。
+- API の有効化と IAM の反映には数分かかることがある。`SERVICE_DISABLED` か 403 なら、待ってから `plan` をやり直す。作れた分は state に残るので、残りの件数の追加だけになる。
+  - **1 回目をやり直すときは、同じ `-target='module.app.google_secret_manager_secret.this'` を付けて `plan` する。** 付けないと、版 1 がまだない状態で、2 回目の分（Cloud Run など）まで含む `plan` になる。2 回目をやり直すときは、`-target` を付けない。
+- 版が 1 でないとき（入れ直したとき）は、`infra/envs/dev/main.tf` の `allowed_recipients_version` を直す infra の PR を先にマージする。
+- Firestore の場所は後から変えられない（`asia-northeast1`）。
+
+順番を守らないと起きること：
+
+| 状態 | 起きること | 直し方 |
+|---|---|---|
+| 許可する宛先の版 1 がないまま、2 回目の適用をする | Cloud Run の作成が、秘密の値の参照の確認で失敗する見込み。ほかのリソースは作られる | 値を入れて、`plan` からやり直す。サービスだけが残ったら、(d) のとおりに戻す |
+| 2 回目の適用の前に、`terraform-plan.yml` が動く | 認証で失敗する（連携の設定も、アカウントもない） | 適用してから、ジョブを再実行する |
+| 2 回目の適用の前に、`deploy-dev.yml` が動く | 検査は通り、認証で失敗する。GCP には何も起きない | 適用してから、`deploy-dev.yml` を main で手動実行する |
+| 2 回目以降の適用の途中で、main のデプロイが入る | 適用が、`plan` のときの古いイメージに黙って巻き戻る見込み（(c)） | 適用の後に版を確かめ、違えば main で手動デプロイする |
+| infra の変更をマージして、適用していない | main の `terraform-plan.yml` が失敗のままになる | main から適用し、再実行して成功させる |
+| `PROD_PROJECT_ID`・`PROD_PROJECT_NUMBER` がない（Phase 7 まで） | `deploy-prod.yml` は、最初の手順でメッセージを出して失敗する | Phase 7 で登録する |
+
+### 8-(c) 2 回目以降の適用
+
+保存した `plan` は、そのときの稼働中のイメージを含む。適用までの間に main のデプロイが入ると、`ignore_changes` があっても、古いイメージに黙って巻き戻る見込みである（計画のレビューの推測。実機では未確認）。そこで、次の順で行い、**終わるまで main にマージしない**。`deploy-dev.yml` ができる前は巻き戻りも起きないので、`gh` の行を除いて行う。
+
+どのブロックも、それだけで動く（シェルを分けても、`cd` と関数の定義を含む）。
+
+```bash
+# 1. plan を作る
+git switch main && git pull --ff-only
+# 実行中・待機中（in_progress・queued・pending）のデプロイがないことを確かめる。
+# infra の PR のマージでもデプロイは走るので、終わるのを待つ
+gh run list --workflow deploy-dev.yml --limit 5
+
+cd "$(git rev-parse --show-toplevel)/infra/envs/dev"
+running_image() {
+  gcloud run services describe vivastack-invoice-dev-app \
+    --project vivastack-invoice-dev-518512 --region asia-northeast1 \
+    --format='value(spec.template.spec.containers[0].image)'
+}
+terraform init -input=false -lockfile=readonly
+running_image > .terraform/planned-image      # .terraform/ は git に入らない
+[ -s .terraform/planned-image ] || echo "The running image could not be read. Do not apply."
+terraform plan -input=false -out=app.tfplan
+# ここで plan の結果を示し、了承を得る
+```
+
+```bash
+# 2. 適用の直前。違うとき・取れないときは、適用せずにそう表示する（上の 1 から作り直す）
+cd "$(git rev-parse --show-toplevel)/infra/envs/dev"
+running_image() {
+  gcloud run services describe vivastack-invoice-dev-app \
+    --project vivastack-invoice-dev-518512 --region asia-northeast1 \
+    --format='value(spec.template.spec.containers[0].image)'
+}
+gh run list --workflow deploy-dev.yml --limit 5
+if [ ! -f app.tfplan ]; then
+  echo "There is no app.tfplan. Nothing was applied."
+elif now="$(running_image)" && [ -n "$now" ] && [ "$now" = "$(cat .terraform/planned-image 2>/dev/null)" ]; then
+  # app.tfplan は、適用が成功したときだけ消す。失敗したら残るが、使い回さず、1 から作り直す
+  terraform apply -input=false app.tfplan && rm -f app.tfplan
+else
+  echo "The running image differs from the one at plan time, or could not be read. Nothing was applied."
+fi
+```
+
+```bash
+# 3. 適用の後：イメージが前と同じで、/health の版が最後に成功したデプロイの commit と同じか
+cd "$(git rev-parse --show-toplevel)/infra/envs/dev"
+running_image() {
+  gcloud run services describe vivastack-invoice-dev-app \
+    --project vivastack-invoice-dev-518512 --region asia-northeast1 \
+    --format='value(spec.template.spec.containers[0].image)'
+}
+if [ "$(running_image)" = "$(cat .terraform/planned-image 2>/dev/null)" ]; then
+  echo "The image is the same as at plan time."
+else
+  echo "The image differs from the one at plan time."   # 違うときだけ、main をデプロイし直す（下）
+fi
+curl --silent https://vivastack-invoice-dev-app-1089256227774.asia-northeast1.run.app/health
+#    違うときだけ：gh workflow run deploy-dev.yml --ref main
+
+# 4. main の plan を再実行し、成功したら完了（terraform-plan.yml ができてから）
+gh workflow run terraform-plan.yml --ref main
+```
+
+### 8-(d) 作成が途中で失敗したとき
+
+次の表のとおりに戻す。どちらも、実行の前に了承を得る。
+
+| `plan`・`apply` の表示 | 状態 | 戻し方 |
+|---|---|---|
+| 409（すでにある） | サービスは GCP にあるが、state にない | `terraform import module.app.google_cloud_run_v2_service.app projects/vivastack-invoice-dev-518512/locations/asia-northeast1/services/vivastack-invoice-dev-app` の後に `plan` |
+| `is tainted, so must be replaced`・削除の保護によるエラー | 作成に失敗したサービスが state にある | 原因（秘密の値の版・権限・probe）を直し、`terraform untaint module.app.google_cloud_run_v2_service.app` の後に `plan`。作り直しでなく変更だけになることを確かめる。`deletion_protection` は外さない。**差分が出ないとき**は下の段落のとおりにする |
+
+`untaint` の後の `plan` に差分が出ないことがある（未確認）。そのときは、サービスの状態を確かめる。
+
+```bash
+gcloud run services describe vivastack-invoice-dev-app \
+  --project vivastack-invoice-dev-518512 --region asia-northeast1 --format='yaml(status.conditions)'
+```
+
+- `type: Ready` の `status` が `'True'` なら、2 回目の最後の `plan`（終了コード 0）と、`/health` の確認へ進む。
+- Ready でないのに差分がないときは、**止めて調べる。** 設定を手で変えない（`gcloud` で直さない）。表示された `conditions` の `message` を、ユーザーに示して決めてもらう。
+
+## 9. 秘密の値を入れる（[人]）
+
+秘密の値の入れ物は Terraform で作り（`infra/modules/gcp-app/main.tf`）、値は人が入れる。値は Terraform の変数・state・GitHub の変数に置かない。名前は `vivastack-invoice-<env>-<名前>` である。
+
+| 入れ物（名前） | 入れる値 | 入れる時期 | Cloud Run からの参照 |
+|---|---|---|---|
+| `allowed-recipient-emails` | 許可する宛先（コンマ区切り） | Phase 3 の 8-(b) の 1 回目の適用の後 | する（版の番号で指定する。アプリの読み取りの権限もこれだけ） |
+| `slack-bot-token`・`slack-signing-secret` | Slack アプリのトークンと署名の秘密 | Phase 4 | まだしない（結線するフェーズで足す） |
+| `gemini-api-key` | Gemini の API キー | Phase 4 | まだしない |
+| `gmail-oauth-client`・`gmail-refresh-token` | OAuth のクライアントと、認可をやり直したトークン | T13（2026-12-31 以降）の後、Phase 5 の着手のとき | まだしない |
+
+許可する宛先の入力（Phase 3 の Task 4）。自分の端末で実行する。2 回入力して一致と形を確かめ、件数だけを表示する。値は画面とシェルの履歴に残らない。件数を控えておき、デプロイの後の起動のログの件数（`allowed_recipient_count`）と比べる。
+
+```bash
+bash -c '
+  read -r -s -p "allowed recipients (comma separated): " A; echo
+  read -r -s -p "again: " B; echo
+  [ "$A" = "$B" ] || { echo "The two inputs differ. Nothing was saved."; exit 1; }
+  C="${A// /}"   # 検証も保存も、空白を除いた値で行う
+  IFS=, read -r -a LIST <<< "$C"
+  for X in "${LIST[@]}"; do
+    [[ "$X" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] ||
+      { echo "One of the addresses is malformed. Nothing was saved."; exit 1; }
+  done
+  [ "${#LIST[@]}" -gt 0 ] || { echo "Empty. Nothing was saved."; exit 1; }
+  read -r -p "${#LIST[@]} address(es). Save? [y/N] " OK
+  [ "$OK" = y ] || exit 1
+  printf %s "$C" | gcloud secrets versions add vivastack-invoice-dev-allowed-recipient-emails \
+    --data-file=- --project vivastack-invoice-dev-518512
+'
+```
+
+```bash
+# 版 1 が有効なことだけを確かめる（値は読まない）
+gcloud secrets versions list vivastack-invoice-dev-allowed-recipient-emails \
+  --project vivastack-invoice-dev-518512
+```
+
+値を変えたとき（新しい版を足したとき）は、`infra/envs/dev/main.tf` の `allowed_recipients_version` を新しい版の番号にし、infra の PR でマージして、8-(c) の手順で適用する。Cloud Run は、環境変数の値をインスタンスの起動時に読む。版の番号で固定すると、値の変更が infra の PR と新しいリビジョンとして残り、デプロイのときに参照先が確かめられる。`latest` だと、インスタンスを起動した時期によって値が変わり、どの値で動いているか分からない。そのため `latest` は使えない（モジュールが拒否する）。
