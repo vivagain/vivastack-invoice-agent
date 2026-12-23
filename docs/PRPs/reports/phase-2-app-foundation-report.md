@@ -111,18 +111,29 @@ CI と同じコマンドで、一時的に誤りを作って確かめ、すべ�
 | テストの失敗 | `tests/tmp-fail.test.ts` に `expect(1).toBe(2)` | `pnpm test:coverage` | 1 件失敗（157 件成功）、終了コード 1 |
 | 行カバレッジ不足 | `src/tmp-uncovered.ts`（分岐 40 個の使われない関数） | `pnpm test:coverage` | テストは全件成功、`Coverage for lines (62.89%) does not meet global threshold (80%)`、終了コード 1 |
 
-- **PRD の文面どおりの確認（捨ての PR で CI が失敗する）は未実施。** PR を作った後に、メインのセッションが行う（GATE 1 の 6 で B に決定）。
-- GitHub のランナーでの初回の実行（Manual Validation の 3 項目）も、PR を作った後。所要時間もそのとき記録する。
+### GitHub での確認（2026-12-23、メインのセッション）
+
+- PR #5 の初回の実行は、`App checks`（45 秒）・`Hook and script tests`（32 秒）とも成功した。gitleaks は 25 commits を検査し、検出は 0 件だった。
+- TC-NFR-05-01：捨ての PR #6 に誤りを 1 つずつ push し、`App checks` がそれぞれ失敗することを確かめた。PR は閉じ、ブランチは消した。
+
+| 場合 | 失敗した手順 | 出力 |
+|---|---|---|
+| 型エラー | Type check | `error TS2322` |
+| テストの失敗 | Test with coverage | `expected 1 to be 2` |
+| 行カバレッジ不足 | Test with coverage | `Coverage for lines (69.32%) does not meet global threshold (80%)` |
+
+- **見つかった問題：**型エラーの回で、変更と関係のない `Hook and script tests` も失敗した（PR #5・#6 の 5 回のうち 1 回）。既存の `.claude/hooks/tests/sanitize.test.js:58` が 1 秒未満を求めるのに対し、ランナーで 1,017 ms 掛かったためである（手元では約 370 ms）。
+- **計画からの逸脱：**上のテストの上限を 1 秒から 5 秒に変えた。計画は `.claude/hooks/` を変えないとしていたが、ユーザーに確かめて直した（#5 が先にマージされたので、追加の PR に入れた）。フックの本体は変えていない。
 
 ### 受入基準との対応
 
 | 受入基準 | 状態 |
 |---|---|
-| PR で静的検査・型検査・テスト・ビルドが動く | `ci.yml` を作り、各手順を手元で確認。ランナーでの実行は PR の後 |
+| PR で静的検査・型検査・テスト・ビルドが動く | `ci.yml` を作り、各手順を手元で確認。ランナーでも PR #5 で成功 |
 | 必須の環境変数がないか、許可リスト（`prod` 以外）・承認者が空だと、起動時に失敗する | 達成（単体テストと `startup.test.ts`） |
 | `.env` が git の対象外 | 達成 |
 | TC-FR-05-10（起動の部分）・TC-FR-07-05・TC-NFR-02-03 のテストが CI で通る | テストは手元で成功。CI での実行は PR の後 |
-| TC-NFR-05-01 の 3 つの場合で、コマンドが失敗することを確かめた記録がある | 達成（上の表）。PR の上での確認は未実施 |
+| TC-NFR-05-01 の 3 つの場合で、コマンドが失敗することを確かめた記録がある | 達成（上の表）。PR の上でも #6 で確認した |
 | NFR-06 のテストが CI で通る | テストは手元で成功。CI での実行は PR の後 |
 | 行カバレッジ 80% 以上 | 84.74% |
 | `AGENTS.md` の説明が、今の状態と合っている | 更新済み |
@@ -171,7 +182,7 @@ CI と同じコマンドで、一時的に誤りを作って確かめ、すべ�
 
 1. **markdownlint の設定**: `app/` で `pnpm install` した環境では、`markdownlint-cli2 "**/*.md"` が `node_modules` の文書で失敗する。今は `AGENTS.md` のコマンドに除外を足して対応した。設定ファイル（`.markdownlint-cli2.jsonc` の `ignores` など）で直すかは、メインのセッションが決める（計画の範囲外）。
 2. **`index.ts` のカバレッジは 0%**: 子プロセスで動かすので計測されない（計画のとおり）。行カバレッジの余裕は約 4.7 ポイント。処理を増やすときは `app.ts` など、計測される場所に置く。
-3. **CI の GitHub 上の初回の実行は未確認**: 特に、固定した `pnpm/action-setup` と pnpm 12 の組み合わせ（計画の Risks）。
+3. **CI の GitHub 上の初回の実行**: 確認済み。固定した `pnpm/action-setup` と pnpm 12 の組み合わせも動いた。
 4. **commit のとき `security-trigger` が止める見込み**: 計画の Notes のとおり、`security-reviewer` のレビューの後に印を付ける。
 5. 計画の Phase 3 への引き継ぎ・Phase 4 への引き継ぎは、計画の Notes のとおり（このフェーズでは変更なし）。
 
