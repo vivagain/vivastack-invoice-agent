@@ -8,6 +8,10 @@ name: Delete merged PR branch
 permissions:
   contents: write
 
+concurrency:
+  group: delete-merged-branch-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   delete-branch:
     if: >-

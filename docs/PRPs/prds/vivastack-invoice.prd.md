@@ -330,10 +330,10 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 
 **Phase 3: インフラとデプロイ**
 
-- **Goal**: main へのマージで `dev` に自動でデプロイされるようにする
+- **Goal**: `app/` を変える main へのマージで `dev` に自動でデプロイされるようにする
 - **Scope**: `infra/`（GCP のモジュール、`dev` / `prod`）、鍵なし認証、`deploy-dev.yml`、`deploy-prod.yml`
 - **対象の要件**: NFR-04
-- **Success signal**: main へのマージの後、`dev` の `/health` が新しい版で応答する
+- **Success signal**: `app/` を変える main へのマージの後、`dev` の `/health` が新しい版で応答する
 
 **Phase 4: 依頼からプレビューまで**
 
@@ -396,7 +396,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | 8 | 設計書 3.3 | `PUBLIC` の行だけを処理する | `REVOKE_FAILED` も毎日再試行する | 一度失敗すると、公開されたまま残る |
 | 9 | 設計書 3.1 | 失効はボタンを押したときなどに判定する | 日次バッチでも失効させ、記録する | 押されない依頼が記録に残らない |
 | 10 | 設計書 2 | Slack の再送を無視する | `event_id` で重複を防ぐ | 1 回目の受付に失敗した依頼が失われる |
-| 11 | 設計書 8 | `develop` から `dev`、`main` から `prod` にデプロイ | `main` へのマージで `dev`、`v*` タグからの手動実行で `prod`。鍵なし認証の条件もこれに合わせる | `/dev-workflow` は main から枝を切り、main に戻す進め方のため |
+| 11 | 設計書 8 | `develop` から `dev`、`main` から `prod` にデプロイ | `app/` を変える `main` へのマージで `dev`、`v*` タグからの手動実行で `prod`。鍵なし認証の条件もこれに合わせる | `/dev-workflow` は main から枝を切り、main に戻す進め方のため |
 | 12 | 要件書 1.1 | 無料枠での運用 | Gemini だけ課金を有効にする | 無料枠では、入力が Google の製品改善に使われる |
 | 13 | 要件書 3.4、設計書 1・7 | Resend で `vivagain.jp` から送る | Gmail API で送る。Gmail アカウント・OAuth のクライアント・トークンは `dev` と `prod` で分け、DNS の設定は行わない | `vivagain.jp` を使わない方針。Resend は `gmail.com` のアドレスからは送れない |
 | 14 | 要件書 3.4、設計書 7 | Cloudflare Email Routing で返信を転送し、BCC で控えを残す | どちらも行わない。返信も控えも送信元の Gmail に残る | Cloudflare を使わない方針 |

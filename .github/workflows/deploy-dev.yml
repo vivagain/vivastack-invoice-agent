@@ -4,7 +4,11 @@ name: Deploy to dev
 "on":
   push:
     branches: [main]
-  # Starts a deployment again. On other branches, GCP refuses the identity.
+    # The image is built from app/ only, so other changes would deploy the same app again
+    paths:
+      - app/**
+  # Starts a deployment by hand (again, or after a change to the workflows).
+  # On other branches, GCP refuses the identity.
   workflow_dispatch:
 
 permissions:

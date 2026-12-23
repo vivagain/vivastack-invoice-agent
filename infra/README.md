@@ -436,7 +436,7 @@ curl --silent --output /dev/null --write-out '%{http_code}\n' \
 # 1. plan を作る
 git switch main && git pull --ff-only
 # 実行中・待機中（in_progress・queued・pending）のデプロイがないことを確かめる。
-# infra の PR のマージでもデプロイは走るので、終わるのを待つ
+# デプロイが走るのは、app/ を変えたマージと手動実行である。走っていれば、終わるのを待つ
 gh run list --workflow deploy-dev.yml --limit 5
 
 cd "$(git rev-parse --show-toplevel)/infra/envs/dev"
@@ -519,7 +519,7 @@ gcloud run services describe vivastack-invoice-dev-app \
 - main への push と手動実行：未適用の差分があると、終了コード 2 で失敗する。
 - infra の変更をマージした直後は、まだ適用していないので、main の実行が失敗する。適用の後に再実行し（`gh workflow run terraform-plan.yml --ref main`）、成功したら完了。
 - 失敗のまま残っていたら、適用していない変更があるか、手で変えたものがある。差分を読み、前者なら適用し、後者は Terraform に反映する。
-- main へのマージでは、`plan`（`terraform-plan.yml`）とデプロイが同時に動くことがある。デプロイの成功の後に再実行した結果で判断する。
+- `app/` を変えるマージと infra を変えるマージが続くと、`plan`（`terraform-plan.yml`）とデプロイが同時に動くことがある。デプロイの成功の後に再実行した結果で判断する。
 - 403 が出たら、`plan` 用のカスタムロール（`plan-access.tf`）に権限が足りない。足りない権限だけを、小さい infra の PR で足し、main から適用して再実行する。**ロールの変更は、反映に数分かかることがある。**適用の直後の再実行は同じ 403 で失敗し、数分後の再実行で成功した（2026-12-23 に 1 回観測）。適用の直後の 403 は、数分置いてもう一度実行してから判断する。
 
 ## 9. 秘密の値を入れる（[人]）
@@ -574,10 +574,10 @@ gcloud secrets versions list vivastack-invoice-dev-allowed-recipient-emails \
 
 ## 10. デプロイ
 
-main にマージすると、`.github/workflows/deploy-dev.yml` が動く。流れは次のとおり。
+`app/` を変える PR を main にマージすると、`.github/workflows/deploy-dev.yml` が動く。文書・infra・フック・ワークフローだけの変更では動かない（イメージの中身は `app/` だけで決まるため）。`deploy.yml`・`deploy-dev.yml` を変えたときは、マージの後に手動実行（`gh workflow run deploy-dev.yml --ref main`）で確かめる。流れは次のとおり。
 
 1. `ci.yml` と同じ検査（`check`）。失敗したら、デプロイのジョブは動かない。
-2. `deploy.yml`（`@main`）：環境の選択 → commit が `origin/main` の祖先かの確認 → 鍵なし認証 → イメージを作って push（同じ commit のイメージがあれば、それを使う）→ Cloud Run の更新 → `/health` が、この commit の SHA を返すまで確かめる（5 秒おきに 12 回）。
+2. `deploy.yml`（`@main`）：同じ環境へのデプロイが動いていれば、終わるのを待つ → 環境の選択 → commit が `origin/main` の祖先かの確認 → 鍵なし認証 → イメージを作って push（同じ commit のイメージがあれば、それを使う）→ Cloud Run の更新 → `/health` が、この commit の SHA を返すまで確かめる（5 秒おきに 12 回）。
 
 Terraform は、イメージと `gcloud` が書く項目の差分を無視する（`ignore_changes`）。インフラは Terraform が、イメージの版はこのワークフローが替える。
 
@@ -594,7 +594,7 @@ Terraform は、イメージと `gcloud` が書く項目の差分を無視する
 ### 進め方
 
 - **先に infra をマージして適用し、後でコードをマージする。** 新しい必須の設定を読むコードの PR に、infra の変更を混ぜない。新しい版は起動に失敗し、前の版が応答し続けるだけだが、デプロイは失敗する。
-- **マージした人が、`deploy-dev.yml` の成功まで見届ける。** 失敗したときの状態と対応は次の表。
+- **`app/` を変える PR をマージした人が、`deploy-dev.yml` の成功まで見届ける。** 失敗したときの状態と対応は次の表。
 
 | 失敗した場所 | 応答している版 | 残るもの | 対応 |
 |---|---|---|---|
@@ -615,4 +615,4 @@ Terraform は、イメージと `gcloud` が書く項目の差分を無視する
 gh workflow run deploy-prod.yml --ref v1.0.0 -f confirm=prod
 ```
 
-同時に 2 つのタグで動かさない。実行のグループが ref ごとなので、2 つのタグの実行は並んで走る。
+デプロイのジョブは、環境ごとに 1 つずつ動く（`deploy.yml` の `concurrency`）。2 つのタグで実行すると、後のものは待ち、待ち始めた順にデプロイされる。最後にデプロイされた版が残るので、古いタグを後から実行しない。
