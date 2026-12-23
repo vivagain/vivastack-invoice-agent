@@ -55,5 +55,7 @@ test('sanitize: stays fast on long adversarial input', () => {
   const inputs = ['eyJ'.repeat(30000), '-----BEGIN X-----'.repeat(5000), 'a'.repeat(100000), 'x-'.repeat(50000)];
   const start = Date.now();
   for (const input of inputs) sanitize(input);
-  assert.ok(Date.now() - start < 1000, `took ${Date.now() - start} ms`);
+  const elapsed = Date.now() - start;
+  // 手元では約 0.4 秒、CI のランナーでは 1 秒を超えることがある。上限のない正規表現なら、これより桁違いに遅くなる
+  assert.ok(elapsed < 5000, `took ${elapsed} ms`);
 });
