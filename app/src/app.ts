@@ -1,7 +1,19 @@
-import express, { type ErrorRequestHandler, type Express } from 'express';
+import express, { type ErrorRequestHandler, type Express, type RequestHandler } from 'express';
 import type { Logger } from './utils/logger.ts';
 
 const SERVER_ERROR = 500;
+
+export type InternalAppRoutes = Readonly<{
+  oidcAuth: RequestHandler;
+  prepareHandler: RequestHandler;
+}>;
+
+const rejectInternalByDefault =
+  (logger: Logger): RequestHandler =>
+  (_req, res) => {
+    logger.warn('oidc.rejected', { status: 401, component: 'oidc' });
+    res.status(401).json({ error: 'unauthorized' });
+  };
 
 /**
  * リクエストの誤りだと分かるエラーだけを 4xx で返す。外部の API の 401・403・429 も `status` を持つので、
@@ -28,15 +40,25 @@ const handleError =
     res.status(status).json({ error: status === SERVER_ERROR ? 'internal_error' : 'bad_request' });
   };
 
-/** `version` は `/health` が返す。`addRoutes` には、Phase 4 以降の Slack と内部のルートを渡す */
-export function createApp(logger: Logger, version: string, addRoutes: (app: Express) => void = () => {}): Express {
+/** `version` は `/health` が返す。`addRoutes` には、Phase 4 以降の Slack などのルートを渡す */
+export function createApp(
+  logger: Logger,
+  version: string,
+  addRoutes: (app: Express) => void = () => {},
+  internal?: InternalAppRoutes
+): Express {
   const app = express();
   app.disable('x-powered-by');
   // `/healthz` は、Cloud Run の外からの URL では使えないことがある（末尾が z の予約パス）
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok', version });
   });
+  app.use('/internal', internal?.oidcAuth ?? rejectInternalByDefault(logger));
   addRoutes(app);
+  app.use('/internal', express.json({ limit: '64kb' }));
+  if (internal) {
+    app.post('/internal/tasks/prepare', internal.prepareHandler);
+  }
   // Express の既定の 404 は HTML で、パスの中身を写す。ログは足さない（Cloud Run のリクエストのログに残る）
   app.use((_req, res) => {
     res.status(404).json({ error: 'not_found' });

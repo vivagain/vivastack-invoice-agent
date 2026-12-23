@@ -1,7 +1,10 @@
 import type { AddressInfo } from 'node:net';
 import express, { type Express } from 'express';
+import type { LoginTicket } from 'google-auth-library';
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { createApp } from '../src/app.ts';
+import { createApp, type InternalAppRoutes } from '../src/app.ts';
+import { createInternalPrepareHandler } from '../src/handlers/internal-prepare.ts';
+import { createOidcAuthMiddleware } from '../src/utils/oidc-auth.ts';
 import { createCapturingLogger } from './helpers.ts';
 
 const servers: ReturnType<Express['listen']>[] = [];
@@ -20,9 +23,9 @@ afterEach(async () => {
 });
 
 /** 空いているポートで起動する。リクエストごとに接続を閉じる */
-async function serve(addRoutes?: (app: Express) => void) {
+async function serve(addRoutes?: (app: Express) => void, internal?: InternalAppRoutes) {
   const { logger, lines } = createCapturingLogger();
-  const app = createApp(logger, VERSION, addRoutes);
+  const app = createApp(logger, VERSION, addRoutes, internal);
   // Express の既定のエラー処理は、test 以外の環境で標準エラー出力に書く。それが使われていないことを確かめるため
   app.set('env', 'development');
   const server = await new Promise<ReturnType<Express['listen']>>(resolve => {
@@ -222,5 +225,159 @@ describe('error handling', () => {
     await expect.poll(() => logged().length).toBe(1);
     expect(logged()[0]).toMatchObject({ severity: 'ERROR', message: 'http.unhandled_error' });
     expect(JSON.stringify(logged())).not.toContain('taro');
+  });
+});
+
+describe('/internal/* protection and routing', () => {
+  const AUDIENCE = 'https://invoice-dev.example.com';
+  const ALLOWED_SA = 'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com';
+  const VALID_JWT = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl';
+
+  async function serveWithInternal() {
+    const { logger, lines } = createCapturingLogger();
+    const oidcAuth = createOidcAuthMiddleware({
+      audience: AUDIENCE,
+      allowedServiceAccount: ALLOWED_SA,
+      logger,
+      verifier: {
+        verifyIdToken: async ({ idToken }) => {
+          if (idToken !== VALID_JWT) throw new Error('invalid token');
+          return {
+            getPayload: () => ({ email: ALLOWED_SA, email_verified: true })
+          } as LoginTicket;
+        }
+      }
+    });
+    const prepareHandler = createInternalPrepareHandler({ allowedChannelId: 'C0000001', logger });
+    const app = createApp(logger, VERSION, undefined, { oidcAuth, prepareHandler });
+    const server = await new Promise<ReturnType<Express['listen']>>(resolve => {
+      const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+    });
+    servers.push(server);
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return { base, lines };
+  }
+
+  test('denies /internal/tasks/prepare by default even when internal routes are omitted', async () => {
+    const { base } = await serve();
+    const response = await fetch(`${base}/internal/tasks/prepare`, {
+      method: 'POST',
+      headers: { connection: 'close' }
+    });
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: 'unauthorized' });
+  });
+
+  test('blocks /internal/* routes registered via addRoutes behind the OIDC guard', async () => {
+    const handler = vi.fn((_req, res) => {
+      res.json({ ok: true });
+    });
+    const { base } = await serve(app => {
+      app.post('/internal/custom', handler);
+    });
+
+    const response = await fetch(`${base}/internal/custom`, {
+      method: 'POST',
+      headers: { connection: 'close' }
+    });
+
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: 'unauthorized' });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  test('TC-NFR-01-01: rejects /internal/tasks/prepare and /internal/unknown without OIDC token with 401', async () => {
+    const { base } = await serveWithInternal();
+
+    const prepareRes = await fetch(`${base}/internal/tasks/prepare`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', connection: 'close' },
+      body: '{}'
+    });
+    const unknownRes = await fetch(`${base}/internal/unknown`, {
+      method: 'POST',
+      headers: { connection: 'close' }
+    });
+
+    expect(prepareRes.status).toBe(401);
+    expect(await prepareRes.json()).toEqual({ error: 'unauthorized' });
+    expect(unknownRes.status).toBe(401);
+    expect(await unknownRes.json()).toEqual({ error: 'unauthorized' });
+  });
+
+  test.each(['/%69nternal/tasks/prepare', '/INTERNAL/tasks/prepare', '//internal/tasks/prepare'])(
+    'TC-NFR-01-01: cannot bypass OIDC guard via path variant %s',
+    async path => {
+      const { base } = await serveWithInternal();
+      const response = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', connection: 'close' },
+        body: JSON.stringify({
+          eventId: 'Ev1',
+          channelId: 'C0000001',
+          threadTs: '1.1',
+          messageTs: '1.2',
+          requestedBy: 'U0000001',
+          text: 'hello'
+        })
+      });
+
+      expect([401, 404]).toContain(response.status);
+      const body = await response.json();
+      expect(body).toEqual(response.status === 401 ? { error: 'unauthorized' } : { error: 'not_found' });
+    }
+  );
+
+  test('returns 404 for unknown /internal/* route even with a valid OIDC token', async () => {
+    const { base } = await serveWithInternal();
+    const response = await fetch(`${base}/internal/unknown`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${VALID_JWT}`, connection: 'close' }
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: 'not_found' });
+  });
+
+  test('runs OIDC before 64kb JSON parser and accepts valid /internal/tasks/prepare requests', async () => {
+    const { base } = await serveWithInternal();
+
+    const unauthMalformed = await fetch(`${base}/internal/tasks/prepare`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', connection: 'close' },
+      body: '{invalid-json'
+    });
+    expect(unauthMalformed.status).toBe(401);
+
+    const tooLarge = await fetch(`${base}/internal/tasks/prepare`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${VALID_JWT}`,
+        'content-type': 'application/json',
+        connection: 'close'
+      },
+      body: JSON.stringify({ text: 'x'.repeat(70_000) })
+    });
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.json()).toEqual({ error: 'bad_request' });
+
+    const validRes = await fetch(`${base}/internal/tasks/prepare`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${VALID_JWT}`,
+        'content-type': 'application/json',
+        connection: 'close'
+      },
+      body: JSON.stringify({
+        eventId: 'Ev123',
+        channelId: 'C0000001',
+        threadTs: '1700000000.000100',
+        messageTs: '1700000000.000200',
+        requestedBy: 'U0000001',
+        text: 'send invoice'
+      })
+    });
+    expect(validRes.status).toBe(200);
+    expect(await validRes.json()).toEqual({ status: 'accepted' });
   });
 });

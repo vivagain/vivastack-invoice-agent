@@ -45,18 +45,26 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
     ['TC-FR-07-05', 'APPROVER_USER_IDS', ''],
     ['TC-NFR-02-03', 'ALLOWED_RECIPIENT_EMAILS', ''],
     ['TC-NFR-02-03', 'APP_ENV', ''],
-    ['NFR-06', 'ALLOWED_RECIPIENT_EMAILS', 'allowed@example.com,wrong-person']
+    ['NFR-06', 'ALLOWED_RECIPIENT_EMAILS', 'allowed@example.com,wrong-person'],
+    ['Phase 4', 'SERVICE_URL', 'http://invoice-dev.example.com'],
+    ['Phase 4', 'GEMINI_API_KEY', 'short']
   ])('%s: exits with a failure when %s is %j', async (_id, name, value) => {
     const { exited, output } = start({ ...validEnv, [name]: value });
     const [code] = await exited;
     expect(code).toBe(1);
     expect(output()).toContain('config.invalid');
     expect(output()).toContain(name);
-    expect(output()).not.toMatch(/allowed@example\.com|wrong-person/);
+    expect(output()).not.toMatch(/allowed@example\.com|wrong-person|xoxb-dummy|dummy-gemini-key-0001/);
   });
 
   test('exits with a failure when ALLOWED_RECIPIENT_EMAILS is set but empty in prod', async () => {
-    const { exited, output } = start({ ...validEnv, APP_ENV: 'prod', ALLOWED_RECIPIENT_EMAILS: ' , ' });
+    const { exited, output } = start({
+      ...validEnv,
+      APP_ENV: 'prod',
+      GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
+      TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
+      ALLOWED_RECIPIENT_EMAILS: ' , '
+    });
     const [code] = await exited;
     expect(code).toBe(1);
     expect(output()).toContain('config.invalid');
@@ -65,9 +73,14 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
 
   // prod は、変数を未設定にしたときだけ制限なしで起動する
   const { ALLOWED_RECIPIENT_EMAILS: _unset, ...withoutRecipients } = validEnv;
+  const validProdWithoutRecipients = {
+    ...withoutRecipients,
+    GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
+    TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
+  };
   test.each([
     ['dev', validEnv, { recipient_policy: 'allowlist', allowed_recipient_count: 1 }],
-    ['prod', withoutRecipients, { recipient_policy: 'unrestricted' }]
+    ['prod', validProdWithoutRecipients, { recipient_policy: 'unrestricted' }]
   ])('logs the policies in %s, serves /health and stops on SIGTERM', async (appEnv, baseEnv, policy) => {
     // 0 番を渡すと、空いているポートを OS が選ぶ。実際の番号はログから読む
     const { child, exited, output } = start({
@@ -102,5 +115,16 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
     } finally {
       await occupied.release();
     }
+  });
+
+  test('exits with a failure and logs process.crashed when K_SERVICE is set without reachable metadata server', async () => {
+    const { exited, output } = start({
+      ...validEnv,
+      PORT: '0',
+      K_SERVICE: 'vivastack-invoice-dev-app'
+    });
+    const [code] = await exited;
+    expect(code).toBe(1);
+    expect(output()).toContain('process.crashed');
   });
 });
