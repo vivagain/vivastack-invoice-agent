@@ -249,7 +249,7 @@ SOURCE: `app/tests/app.test.ts:52-62`（Arrange・Act・Assert を空行で分�
 | # | タスク | 内容 | 見込み（本番コード） | ブランチ | Status | PR |
 |---|---|---|---|---|---|---|
 | 1 | 1, 2, 3 | Terraform のモジュールと `dev` の設定、CI での検査。マージの直後に Task 4 の適用を始められる | 約 570 行・12 ファイル（うち lock が 44 行・2 ファイル） | `feat/phase-3` | complete | #9 |
-| 2 | 5, 6 | `prod` の設定、デプロイのワークフロー、`terraform plan`、`/health` と版。マージすると最初のデプロイが走る | 約 360 行・12 ファイル（うち lock が 22 行・1 ファイル） | `feat/phase-3-s2` | pending | - |
+| 2 | 5, 6 | `prod` の設定、デプロイのワークフロー、`terraform plan`、`/health` と版。マージすると最初のデプロイが走る | 約 360 行・12 ファイル（うち lock が 22 行・1 ファイル） | `feat/phase-3-s2` | in-progress | - |
 | 3 | 4, 7, 8, 9, 10 | 適用・開発環境での受入・片付け・記録（受入スライス）。**Task 4 の実行はスライス 1 のマージの直後に先行する** | 0 行・0 ファイル | `feat/phase-3-s3` | pending | - |
 
 - `prod` の設定は Phase 7 まで適用しないので、使う側の `deploy-prod.yml` と同じスライス 2 に置く。これで、どちらのスライスも上限に収まる。
