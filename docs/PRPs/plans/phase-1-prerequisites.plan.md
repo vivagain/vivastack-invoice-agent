@@ -37,7 +37,7 @@ Drive の権限の操作・Gmail の認証の持続・使う Gemini のモデル
 ### 依存と順番
 
 ```text
-今すぐ [人]   T10 の 1（prod の GCP プロジェクト） ・ T11 モデルの決定
+今すぐ [人]   T11 モデルの決定
               T7 の 1〜2（テスト用フォルダと PDF） ・ T8 の 1（個人用のモードの画面の確認）
 
 スライス 1 [A]   T1 bootstrap ・ T2 共通処理 ─ T3 Drive ─ T5a 手順書 ─ PR ─ マージ
@@ -211,17 +211,16 @@ test('oneLine: collapses newlines and runs of whitespace', () => {
 | `scripts/phase-1/drive-share-check.js` | CREATE | 1 | Drive の検証（使い捨て） |
 | `scripts/phase-1/gmail-draft-check.js` | CREATE | 2 | Gmail の検証（使い捨て。T13 まで使う） |
 | `scripts/phase-1/common.test.js`・`drive-share-check.test.js`・`gmail-draft-check.test.js` | CREATE | 1・1・2 | 単体テスト（`common.test.js` はスライス 2 で書き足す） |
-| `slack/manifest.dev.yaml`・`slack/manifest.prod.yaml` | CREATE | 2 | Slack アプリを作るための最小の設定。Phase 4 で広げる |
+| `slack/manifest.dev.yaml` | CREATE | 2 | `dev` の Slack アプリを作るための最小の設定。Phase 4 で広げる |
 | `infra/README.md` | CREATE → UPDATE | 1・2 | 人の作業と bootstrap の手順（`AGENTS.md` が置き場所を決めている） |
 | `docs/PRPs/reports/phase-1-prerequisites-report.md` | CREATE → UPDATE | 1・2・3 | 検証の記録 |
 | `docs/PRPs/prds/vivastack-invoice.prd.md` | UPDATE | 3 | Open Questions・Decisions Log・リスク・変更の表・Status |
-| `AGENTS.md` | UPDATE | 3 | `prod` のプロジェクト ID |
 
 ## NOT Building
 
 - `app/` と CI（Phase 2）。`.env` の `.gitignore` への追加も Phase 2 の完了の条件なので触れない
 - Cloud Run・Tasks・Scheduler・Firestore・Secret Manager・Artifact Registry・WIF と、それらの API の有効化、アプリ用のサービスアカウント（Phase 3）
-- `prod` への bootstrap の適用と `prod.tfvars`（Phase 7）。このフェーズの `prod` は、プロジェクトと Slack アプリの用意だけ
+- `prod` の GCP プロジェクト・Slack アプリ・`slack/manifest.prod.yaml`、bootstrap の適用と `prod.tfvars`（Phase 7。2026-12-23 にユーザーの決定で移した）
 - `prod` 用の Gmail アカウントと、`prod` の OAuth の設定（Phase 7）
 - Slack のイベント・ボタン・スラッシュコマンドの設定、スコープの確定（Phase 4・5）
 - 顧客マスタと `send_logs` のスプレッドシート（Phase 4 の `dev` での受入の前に用意する）
@@ -238,7 +237,7 @@ test('oneLine: collapses newlines and runs of whitespace', () => {
 | # | タスク | 内容 | 見込み（本番コード） | ブランチ | Status | PR |
 |---|---|---|---|---|---|---|
 | 1 | 1, 2, 3, 5a | Terraform の bootstrap と Drive の検証の道具。マージすればすぐに T6・T7 を始められる | 約 510 行・10 ファイル | `feat/phase-1` | complete | #3 |
-| 2 | 4, 5b | Gmail の検証の道具と Slack の manifest | 約 420 行・4 ファイル | `feat/phase-1-s2` | pending | - |
+| 2 | 4, 5b | Gmail の検証の道具と Slack の manifest | 約 420 行・4 ファイル | `feat/phase-1-s2` | in-progress | - |
 | 3 | 6, 7, 8, 9, 10, 11, 12 | 実機での検証・人の作業・記録（受入スライス）。**T6・T7 の実行はスライス 1 のマージの直後に先行する** | 0 行・0 ファイル（問題が見つかれば、その修正だけ） | `feat/phase-1-s3` | pending | - |
 
 内訳の見込み：スライス 1 は Terraform 153・`.gitignore` 15・`common.js` 80・Drive 260。スライス 2 は `common.js` の追加 60・Gmail 330・manifest 34。どちらも入口から検証の実行まで単独で動く。実装後に上限を超えていたら、機能を削らず、GATE 2 で大きさを報告する。
@@ -523,9 +522,9 @@ T13 はどのスライスにも含めず、完了の後に、記録と `scripts/
 
 #### Task 5b: 手順書の Gmail の部分と Slack の manifest
 
-- **ACTION**: `slack/manifest.dev.yaml`・`slack/manifest.prod.yaml` を作り、`infra/README.md` に Gmail（T8・T9・T13）と、`prod` のプロジェクトと Slack アプリ（T10）の節を足す。
+- **ACTION**: `slack/manifest.dev.yaml` を作り、`infra/README.md` に Gmail（T8・T9・T13）と、`dev` の Slack アプリ（T10）の節を足す。
 - **IMPLEMENT**:
-  - manifest（`prod` は名前を `viva-worker` にする）：
+  - manifest（`dev` だけ。`prod` は Phase 7）：
 
     ```yaml
     ---
@@ -691,19 +690,11 @@ T13 はどのスライスにも含めず、完了の後に、記録と `scripts/
   - V-14 で両方が成功しても、Phase 1 は止めない（PRD の Success signal は、順番の 2 回目の送信である）。「Firestore での排他が必須」として Phase 5 に引き継ぐ。1 つしか成功しなくても、保証にはならないので排他は省かない。
 - **VALIDATE**: V-09〜V-11、V-14。トークンを得た日（時刻は要らない）をレポートに書く。
 
-#### Task 10: [人] `prod` の GCP プロジェクトと Slack アプリ
+#### Task 10: [人] `dev` の Slack アプリ
 
-- **ACTION**（1 は今すぐ始めてよい。2・3 は、manifest ができるスライス 2 の後）:
-  1. GCP プロジェクトを作る。ID は `dev` に合わせて `vivastack-invoice-prod-<数字>` とする。請求先を紐づけ、ラベル `owner=vivastack`・`project=vivastack-invoice`・`environment=prod` を付ける。
-  2. 本番のワークスペースで、`slack/manifest.prod.yaml` から Slack アプリを作る。**インストールはしない**（スコープと URL が決まる Phase 7 で行う）。
-  3. `dev` の Slack アプリがまだなければ、開発用のワークスペースで `slack/manifest.dev.yaml` から作る（Phase 4 で使う）。
-- **GOTCHA**: `prod` で API の有効化・サービスアカウントの作成・OAuth の設定をしない。Slack の Signing Secret・トークンは記録しない。
-- **VALIDATE**: 次の読み取りで、`ACTIVE`・ラベル 3 つ・`True` を確かめる。
-
-  ```bash
-  gcloud projects describe <prod のプロジェクト ID> --format='yaml(lifecycleState,labels)'
-  gcloud billing projects describe <prod のプロジェクト ID> --format='value(billingEnabled)'
-  ```
+- **ACTION**（manifest ができるスライス 2 の後）: `dev` で使うワークスペースで、`slack/manifest.dev.yaml` から Slack アプリを作る。**インストールはしない**（スコープと URL が決まる Phase 4 で行う）。
+- **GOTCHA**: Slack の Signing Secret・トークンは記録しない。`prod` のアプリとプロジェクトは Phase 7 で作る。
+- **VALIDATE**: [人] Slack の「Your Apps」に `viva-worker-dev` がある。
 
 #### Task 11: [人] Gemini のモデルの決定と課金の確認
 
@@ -729,7 +720,7 @@ T13 はどのスライスにも含めず、完了の後に、記録と `scripts/
   - PRD の Decisions Log：Gemini のモデル、OAuth の方式（案 A か B）を足す。
   - PRD の Technical Risks：Drive・継承・Gmail の認証の行に、確かめた結果を書く。
   - PRD の「元の文書からの変更」：設計書 5.1 の `temperature: 0` を使わないことを足す（選んだモデルで廃止予定のため）。Phase 4 の計画がこれを読む。
-  - `AGENTS.md`：`prod` のプロジェクト ID。案 B になる場合だけ、OAuth 用のプロジェクトの扱いも書く。
+  - `AGENTS.md`：変えない（案 B になる場合だけ、OAuth 用のプロジェクトの扱いを書く）。
   - レポートの「引き継ぎ」の節：下の表を、観測した値を入れて写す。
   - V-01〜V-12 がそろったら、PRD の Status を `complete` にし、計画を `completed/` に移す。V-13・V-15 は「後日の記録」として未確認のまま残し、予定日（トークンを得た日 + 8 日）を書く。V-14 は任意なので、行わなければ「未実施」と書く。
 
@@ -778,7 +769,7 @@ T13 はどのスライスにも含めず、完了の後に、記録と `scripts/
 | V-11 が判定不能 | 合格にしない。原因（認証・流量・通信）を除き、了承を得て、新しい下書きでやり直す |
 | V-14 で両方が成功した | 止めない。「Firestore での排他が必須」と Phase 5 に引き継ぐ |
 | T8 で認可そのものを拒否された（警告から先へ進めない） | 案 B に切り替えるかをユーザーが決める |
-| `prod` のプロジェクトや Slack アプリが 12/25 に間に合わない | ほかの検証の記録は進める。PRD の Scope に含まれるので、終わるまで `complete` にしない |
+| `dev` の Slack アプリが 12/25 に間に合わない | ほかの検証の記録は進める。PRD の Scope に含まれるので、終わるまで `complete` にしない |
 
 ---
 
@@ -943,7 +934,7 @@ PRD の Success signal と Scope に対応する。
 - [ ] Open Questions の [Phase 1 必須] の 3 件がすべて決まっている
 - [ ] `infra/bootstrap/` が `dev` に適用され、state が GCS にあり、`plan` に差分がない
 - [ ] `.gitignore` に Terraform の項目がある
-- [ ] `prod` の GCP プロジェクト（請求先・ラベルを含む）と Slack アプリがある
+- [ ] `dev` の Slack アプリがある（インストールはしない）
 - [ ] V-13・V-15 は未確認のまま残し、予定日を書いた（完了は待たせない）
 - [ ] Phase 3〜7 への引き継ぎをレポートに書いた
 
@@ -989,7 +980,9 @@ PRD の Success signal と Scope に対応する。
 | スライス | 3 つに分ける。T6・T7 はスライス 1 のマージの直後に先行する | T6・T7 |
 | 個人用モードを選べないときの OAuth | 案 A（`dev` のプロジェクトで External・In production） | T8・T12 |
 | Gemini のモデル | `gemini-3.5-flash-lite`。Phase 4 の評価を通らなければ `gemini-3.8-flash` に切り替える | T11・T12 |
-| `dev` の Slack アプリ | まだない。`prod` と一緒に作る（インストールはしない） | T5b・T10 |
+| `dev` の Slack アプリ | まだないので作る（インストールはしない） | T5b・T10 |
+| `prod` の準備（2026-12-23） | GCP プロジェクトと Slack アプリは Phase 7 に移す。Phase 1 は `dev` だけで完了とする | T5b・T10・T12 |
+| 手作業を減らす（2026-12-23） | MCP などで代われる操作は、メインのセッションが行う | T7〜T10 |
 | `dev` の Gmail のトークン | 取得から 8 日後の確認まで手元のファイルに置き、その後に失効させる | T8・T13 |
 | 同時送信の検証（`--race`） | 行う。テストメールは最大で計 3 通 | T9 |
 | `.claude/settings.json` の `permissions.deny` | `~/.config/vivastack-invoice/**` の `Read`・`Edit` を足す（計画のレビューでは見送り、その後にユーザーが了承）。スライス 1 の PR に含める。このディレクトリのファイルは人が作る | T6〜T9・T13 |
