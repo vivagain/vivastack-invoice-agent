@@ -4,7 +4,11 @@
 // Error messages never carry URLs, IDs, addresses or response bodies:
 // Google error bodies and child-process errors can hold secrets (NFR-06).
 
+const fs = require('node:fs');
+const path = require('node:path');
+
 const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_SYMLINK_DEPTH = 40;
 const REASON_PATTERN = /^[\w.-]{1,64}$/;
 
 class ApiError extends Error {
@@ -97,6 +101,70 @@ async function runCli(name, main, { argv = process.argv.slice(2), stderr = proce
   }
 }
 
+// ---- secret files ----
+
+// Resolves symlinks of the nearest existing part of the path, so a file that does not exist yet
+// (or a dangling symlink) is judged by where writing to it would really land. The parent is resolved
+// first: a relative link is read from the directory it really lives in.
+function resolveThroughSymlinks(target, depth = 0) {
+  if (depth > MAX_SYMLINK_DEPTH) throw new CheckError('too many symbolic links in a secret file path');
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    // not resolvable as a whole: look at the parent, then at the link
+  }
+  const parent = path.dirname(target);
+  if (parent === target) return target;
+  const joined = path.join(resolveThroughSymlinks(parent, depth + 1), path.basename(target));
+  let linkTarget;
+  try {
+    linkTarget = fs.readlinkSync(joined);
+  } catch {
+    return joined;
+  }
+  return resolveThroughSymlinks(path.resolve(path.dirname(joined), linkTarget), depth + 1);
+}
+
+function isInside(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+}
+
+// Both the path as written and where it really lands must be outside: a link inside the repository
+// would otherwise be replaced by the secret file when it is written.
+function assertOutsideRepo(filePath, repoRoot = path.resolve(__dirname, '../..')) {
+  const roots = [path.resolve(repoRoot), resolveThroughSymlinks(path.resolve(repoRoot))];
+  const candidates = [path.resolve(filePath), resolveThroughSymlinks(path.resolve(filePath))];
+  if (roots.some((root) => candidates.some((candidate) => isInside(root, candidate)))) {
+    throw new CheckError('a secret file must be outside the repository');
+  }
+}
+
+// The error never carries the path or the content.
+function readJson(filePath, label = 'file') {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    throw new CheckError(`could not read the ${label} (missing or not valid JSON)`);
+  }
+}
+
+// Writes a temp file created as 0600 and renames it over the real target (a symlink is followed,
+// never replaced), so the content is never readable by others, even when the target existed with
+// wider permissions.
+function writePrivateJson(filePath, value) {
+  const target = resolveThroughSymlinks(path.resolve(filePath));
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+  const temp = `${target}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, target);
+  } catch (e) {
+    fs.rmSync(temp, { force: true });
+    throw e;
+  }
+}
+
 module.exports = {
   REQUEST_TIMEOUT_MS,
   ApiError,
@@ -106,4 +174,7 @@ module.exports = {
   requireEnv,
   safeMessage,
   runCli,
+  assertOutsideRepo,
+  readJson,
+  writePrivateJson,
 };

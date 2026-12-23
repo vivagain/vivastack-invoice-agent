@@ -301,7 +301,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 
 | # | Phase | Description | Status | Parallel | Depends | PRP Plan | 担当 | 開始 | 完了 | PR |
 |---|-------|-------------|--------|----------|---------|----------|------|------|------|----|
-| 1 | 前提検証と準備 | Drive と Gmail の実機検証、アカウントの用意、未決事項の決定 | in-progress | with 2 | - | `docs/PRPs/plans/phase-1-prerequisites.plan.md` | whisper | 2026-12-22 | - | #3 |
+| 1 | 前提検証と準備 | Drive と Gmail の実機検証、アカウントの用意、未決事項の決定 | in-progress | with 2 | - | `docs/PRPs/plans/phase-1-prerequisites.plan.md` | whisper | 2026-12-22 | - | #3, #4 |
 | 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | pending | with 1 | - | - | - | - | - | - |
 | 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | pending | with 4 | 1, 2 | - | - | - | - | - |
 | 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | pending | with 3 | 1, 2 | - | - | - | - | - |
@@ -316,7 +316,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 **Phase 1: 前提検証と準備**
 
 - **Goal**: 設計が崩れうる前提を最初に確かめ、人の作業を年内に終える
-- **Scope**: `infra/bootstrap/`（tfstate 用のバケット、必要な API の有効化、検証用のサービスアカウント）と `.gitignore` への Terraform の追加、Drive の権限の付与・削除の実機検証（使い捨てのスクリプト）、親フォルダからの継承の確認、Gmail の OAuth の設定（個人用のモードを使えるか、認可の画面に警告が出るか）と下書きからの送信の検証、トークンが 7 日を過ぎても使えることの確認（Phase 1 の完了は待たせず、後から記録する）、`prod` の GCP プロジェクトと Slack アプリの用意（`dev` の GCP プロジェクトは作成済み）、Open Questions の [Phase 1 必須] の決定
+- **Scope**: `infra/bootstrap/`（tfstate 用のバケット、必要な API の有効化、検証用のサービスアカウント）と `.gitignore` への Terraform の追加、Drive の権限の付与・削除の実機検証（使い捨てのスクリプト）、親フォルダからの継承の確認、Gmail の OAuth の設定（個人用のモードを使えるか、認可の画面に警告が出るか）と下書きからの送信の検証、トークンが 7 日を過ぎても使えることの確認（Phase 1 の完了は待たせず、後から記録する）、`dev` の Slack アプリの作成（`prod` の GCP プロジェクトと Slack アプリの用意は、`dev` を優先するため 2026-12-23 に Phase 7 へ移した）、Open Questions の [Phase 1 必須] の決定
 - **対象の要件**: FR-08・FR-09・FR-10・NFR-03 の前提
 - **Success signal**: テスト用の PDF が、付与後はログインなしで開け、削除後は開けない。Gmail の下書きを API で送れ、同じ下書きの 2 回目の送信は失敗する。Open Questions の [Phase 1 必須] がすべて決まっている
 
@@ -358,7 +358,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 **Phase 7: 本番化と受入**
 
 - **Goal**: 事務担当者が、本番で安心して使えるようにする
-- **Scope**: `prod` 用の Gmail アカウントの用意（人の作業。Phase 7 の開始までに済ませる）、`prod` の環境・Slack アプリ・Gmail の認証、顧客マスタの登録、`INVOICE_FILE_PREFIXES` の設定（新しく発行する PDF は `VS` で始める。以前の `VG` の PDF は、名前を変えずに送れる）、手順書（使い方・誤送信時の対応・Gmail の再認証・解除に失敗したときの対応と終わらせ方・ファイルの移動）、社内宛ての試験送信、最初の取引先への送信
+- **Scope**: `prod` 用の Gmail アカウントの用意（人の作業。Phase 7 の開始までに済ませる）、`prod` の GCP プロジェクトの作成（請求先とラベルを含む）、`prod` の環境・Slack アプリ・Gmail の認証、顧客マスタの登録、`INVOICE_FILE_PREFIXES` の設定（新しく発行する PDF は `VS` で始める。以前の `VG` の PDF は、名前を変えずに送れる）、手順書（使い方・誤送信時の対応・Gmail の再認証・解除に失敗したときの対応と終わらせ方・ファイルの移動）、社内宛ての試験送信、最初の取引先への送信
 - **対象の要件**: すべて（`prod` での確認）
 - **Success signal**: 事務担当者が手順書だけを見て社内宛てに送れ、その後、最初の取引先への送信が成功する
 
