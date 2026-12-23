@@ -304,7 +304,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 |---|-------|-------------|--------|----------|---------|----------|------|------|------|----|
 | 1 | 前提検証と準備 | Drive と Gmail の実機検証、アカウントの用意、未決事項の決定 | complete | with 2 | - | `docs/PRPs/plans/completed/phase-1-prerequisites.plan.md` | whisper | 2026-12-22 | 2026-12-23 | #3, #4, #8 |
 | 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | complete | with 1 | - | `docs/PRPs/plans/completed/phase-2-app-foundation.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #5 |
-| 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | complete | with 4 | 1, 2 | `docs/PRPs/plans/completed/phase-3-infra-deploy.plan.md` | whisper | 2026-12-23 | - | #9, #10, #13 |
+| 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | complete | with 4 | 1, 2 | `docs/PRPs/plans/completed/phase-3-infra-deploy.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #9, #10, #13 |
 | 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | pending | with 3 | 1, 2 | - | - | - | - | - |
 | 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | pending | - | 3, 4 | - | - | - | - | - |
 | 6 | 自動解除と失効 | 日次バッチ、再試行、警告 | pending | - | 5 | - | - | - | - | - |
@@ -360,7 +360,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 **Phase 7: 本番化と受入**
 
 - **Goal**: 事務担当者が、本番で安心して使えるようにする
-- **Scope**: `prod` 用の Gmail アカウントの用意（人の作業。Phase 7 の開始までに済ませる）、`prod` の GCP プロジェクトの作成（請求先とラベルを含む）、`prod` の環境・Slack アプリ・Gmail の認証、顧客マスタの登録、`INVOICE_FILE_PREFIXES` の設定（新しく発行する PDF は `VS` で始める。以前の `VG` の PDF は、名前を変えずに送れる）、手順書（使い方・誤送信時の対応・Gmail の再認証・解除に失敗したときの対応と終わらせ方・ファイルの移動）、社内宛ての試験送信、最初の取引先への送信
+- **Scope**: `prod` 用の Gmail アカウントの用意（人の作業。Phase 7 の開始までに済ませる）、`prod` の GCP プロジェクト `vivastack-invoice-prod`（予定）の作成（請求先とラベルを含む）、この ID を通すための検査の修正（今は、`infra/modules/gcp-app/variables.tf` が `vivastack-invoice-prod-` で始まる ID だけを、`deploy.yml` が末尾に `-<数字>` の付く ID だけを通す。モジュールのテストも合わせる）、GitHub の変数 `PROD_PROJECT_ID`・`PROD_PROJECT_NUMBER` の登録、`prod` の環境・Slack アプリ・Gmail の認証、顧客マスタの登録、`INVOICE_FILE_PREFIXES` の設定（新しく発行する PDF は `VS` で始める。以前の `VG` の PDF は、名前を変えずに送れる）、手順書（使い方・誤送信時の対応・Gmail の再認証・解除に失敗したときの対応と終わらせ方・ファイルの移動）、社内宛ての試験送信、最初の取引先への送信
 - **対象の要件**: すべて（`prod` での確認）
 - **Success signal**: 事務担当者が手順書だけを見て社内宛てに送れ、その後、最初の取引先への送信が成功する
 
@@ -434,6 +434,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | コードの置き場所 | このリポジトリの `app/`・`infra/` | 別のリポジトリ | 開発の仕組みをそのまま使える |
 | Gemini のモデル | `gemini-3.5-flash-lite` | `gemini-3.8-flash` | 依頼文からの単純な抽出に向く。Phase 4 の評価を通らなければ切り替える |
 | Gmail の OAuth の設定 | `dev` のプロジェクトで「外部」・「本番環境」にし、審査は受けない | OAuth 専用のプロジェクトを個人用モードで作る | 1 環境 1 プロジェクトを保てる。「テスト」のときの 7 日の期限を避けられる（取得時の応答に期限はなかった。実際に 7 日を過ぎた後の確認は V-13）。認可のときに警告が出ることがある。`prod` の方式は Phase 7 で決める |
+| `prod` の GCP プロジェクト ID | `vivastack-invoice-prod`（予定。作成は Phase 7） | `dev` と同じく、末尾に数字を付ける（`vivastack-invoice-prod-<数字>`） | 2026-12-23 に決めた。プロジェクト ID は Google Cloud 全体で重複できず、作成後は変えられないため、取れるかどうかは作成のときに確かめる。取れなければ末尾に数字を付ける |
 
 ---
 
