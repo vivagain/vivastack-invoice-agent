@@ -169,11 +169,52 @@ run "dev_plan_access_is_narrow" {
   }
 
   assert {
+    condition = (
+      google_storage_bucket_iam_member.plan_list[0].role == "roles/storage.legacyBucketReader"
+      && google_storage_bucket_iam_member.plan_list[0].bucket == "vivastack-invoice-dev-000000-tfstate"
+    )
+    error_message = "The plan account must only list the state bucket."
+  }
+
+  assert {
     condition = length([
       for permission in google_project_iam_custom_role.plan[0].permissions : permission
-      if anytrue([for prefix in ["secretmanager.versions.", "datastore.entities.", "logging.", "storage.objects."] : startswith(permission, prefix)])
+      if anytrue([
+        for prefix in [
+          "secretmanager.versions.", "datastore.entities.", "logging.", "storage.objects.",
+          "iam.serviceAccountKeys.", "iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.actAs",
+        ] : startswith(permission, prefix)
+      ])
     ]) == 0
-    error_message = "The plan role must not read secret values, Firestore documents, logs or objects."
+    error_message = "The plan role must not read secret values, Firestore documents, logs or objects, or act as an account."
+  }
+
+  # The whole list, so that adding any permission needs a change here too.
+  assert {
+    condition = google_project_iam_custom_role.plan[0].permissions == toset([
+      "artifactregistry.repositories.get",
+      "artifactregistry.repositories.getIamPolicy",
+      "cloudtasks.queues.get",
+      "cloudtasks.queues.getIamPolicy",
+      "datastore.databases.get",
+      "datastore.databases.getMetadata",
+      "iam.googleapis.com/workloadIdentityPoolProviders.get",
+      "iam.googleapis.com/workloadIdentityPools.get",
+      "iam.googleapis.com/workloadIdentityPools.getAttestationRules",
+      "iam.roles.get",
+      "iam.serviceAccounts.get",
+      "iam.serviceAccounts.getIamPolicy",
+      "resourcemanager.projects.get",
+      "resourcemanager.projects.getIamPolicy",
+      "run.services.get",
+      "run.services.getIamPolicy",
+      "secretmanager.secrets.get",
+      "secretmanager.secrets.getIamPolicy",
+      "serviceusage.services.get",
+      "serviceusage.services.list",
+      "storage.buckets.getIamPolicy",
+    ])
+    error_message = "The plan role must hold exactly the listed read permissions."
   }
 }
 

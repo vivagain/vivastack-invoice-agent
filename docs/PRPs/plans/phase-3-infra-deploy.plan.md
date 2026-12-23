@@ -1016,6 +1016,8 @@ resource "google_project_iam_custom_role" "plan" {
     "datastore.databases.getMetadata",
     "iam.googleapis.com/workloadIdentityPoolProviders.get",
     "iam.googleapis.com/workloadIdentityPools.get",
+    # The provider also lists the attestation rules when it reads the pool
+    "iam.googleapis.com/workloadIdentityPools.getAttestationRules",
     "iam.roles.get",
     "iam.serviceAccounts.get",
     "iam.serviceAccounts.getIamPolicy",
