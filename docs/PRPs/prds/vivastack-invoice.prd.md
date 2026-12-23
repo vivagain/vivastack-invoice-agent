@@ -305,7 +305,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | 1 | 前提検証と準備 | Drive と Gmail の実機検証、アカウントの用意、未決事項の決定 | complete | with 2 | - | `docs/PRPs/plans/completed/phase-1-prerequisites.plan.md` | whisper | 2026-12-22 | 2026-12-23 | #3, #4, #8 |
 | 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | complete | with 1 | - | `docs/PRPs/plans/completed/phase-2-app-foundation.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #5 |
 | 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | complete | with 4 | 1, 2 | `docs/PRPs/plans/completed/phase-3-infra-deploy.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #9, #10, #13 |
-| 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | in-progress | with 3 | 1, 2 | `docs/PRPs/plans/phase-4-request-preview.plan.md` | whisper | 2026-12-23 | - | #15 |
+| 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | in-progress | with 3 | 1, 2 | `docs/PRPs/plans/phase-4-request-preview.plan.md` | whisper | 2026-12-23 | - | #15, #16 |
 | 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | pending | - | 3, 4 | - | - | - | - | - |
 | 6 | 自動解除と失効 | 日次バッチ、再試行、警告 | pending | - | 5 | - | - | - | - | - |
 | 7 | 本番化と受入 | `prod` 環境、手順書、試験運用 | pending | - | 6 | - | - | - | - | - |
