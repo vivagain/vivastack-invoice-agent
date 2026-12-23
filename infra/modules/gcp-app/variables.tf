@@ -23,6 +23,11 @@ variable "region" {
   description = "Region of the regional resources."
   type        = string
   default     = "asia-northeast1"
+
+  validation {
+    condition     = can(regex("^[a-z]+-[a-z]+[0-9]+$", var.region))
+    error_message = "region must be a valid GCP region such as \"asia-northeast1\"."
+  }
 }
 
 variable "approver_user_ids" {
@@ -66,5 +71,97 @@ variable "allowed_recipients_version" {
   validation {
     condition     = var.allowed_recipients_version == null || can(regex("^[1-9][0-9]*$", var.allowed_recipients_version))
     error_message = "allowed_recipients_version must be a version number (not \"latest\")."
+  }
+}
+
+variable "project_number" {
+  description = "GCP project number of the environment, used to build SERVICE_URL."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*$", var.project_number))
+    error_message = "project_number must be a positive integer without leading zeros."
+  }
+}
+
+variable "allowed_channel_id" {
+  description = "Slack channel ID where mentions are accepted."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[CG][A-Z0-9]+$", var.allowed_channel_id))
+    error_message = "allowed_channel_id must be a Slack channel ID starting with C or G."
+  }
+}
+
+variable "gemini_model" {
+  description = "Gemini model ID used for invoice request extraction."
+  type        = string
+  default     = "gemini-3.5-flash-lite"
+
+  validation {
+    condition     = can(regex("^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$", var.gemini_model))
+    error_message = "gemini_model must be a valid model ID."
+  }
+}
+
+variable "share_ttl_days" {
+  description = "Number of days before Drive sharing links are revoked."
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.share_ttl_days >= 1 && var.share_ttl_days <= 365 && floor(var.share_ttl_days) == var.share_ttl_days
+    error_message = "share_ttl_days must be an integer between 1 and 365."
+  }
+}
+
+variable "gemini_api_key_version" {
+  description = "Version of the gemini-api-key secret."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*$", var.gemini_api_key_version))
+    error_message = "gemini_api_key_version must be a version number (not \"latest\")."
+  }
+}
+
+variable "slack_bot_token_version" {
+  description = "Version of the slack-bot-token secret."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*$", var.slack_bot_token_version))
+    error_message = "slack_bot_token_version must be a version number (not \"latest\")."
+  }
+}
+
+variable "slack_signing_secret_version" {
+  description = "Version of the slack-signing-secret secret."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*$", var.slack_signing_secret_version))
+    error_message = "slack_signing_secret_version must be a version number (not \"latest\")."
+  }
+}
+
+variable "drive_invoice_folder_id_version" {
+  description = "Version of the drive-invoice-folder-id secret."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*$", var.drive_invoice_folder_id_version))
+    error_message = "drive_invoice_folder_id_version must be a version number (not \"latest\")."
+  }
+}
+
+variable "spreadsheet_id_version" {
+  description = "Version of the spreadsheet-id secret."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*$", var.spreadsheet_id_version))
+    error_message = "spreadsheet_id_version must be a version number (not \"latest\")."
   }
 }

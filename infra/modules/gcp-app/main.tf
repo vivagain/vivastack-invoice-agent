@@ -16,11 +16,13 @@ locals {
   # Containers only. People add the values, so no secret reaches the state.
   secrets = toset([
     "allowed-recipient-emails",
+    "drive-invoice-folder-id",
     "gemini-api-key",
     "gmail-oauth-client",
     "gmail-refresh-token",
     "slack-bot-token",
     "slack-signing-secret",
+    "spreadsheet-id",
   ])
 }
 

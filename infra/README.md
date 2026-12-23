@@ -393,14 +393,14 @@ Slack アプリの設定は `slack/manifest.dev.yaml` で管理する。`prod` �
 cd infra/envs/dev
 terraform init -input=false -lockfile=readonly
 
-# 1 回目 [承認]：API 8 件と秘密の値の入れ物 6 件（14 件の追加だけ）
+# 1 回目 [承認]：API 8 件と秘密の値の入れ物 8 件（16 件の追加だけ）
 terraform plan -input=false -out=app.tfplan \
   -target='module.app.google_secret_manager_secret.this'
 terraform apply -input=false app.tfplan
 
 # （9 の [人] の手順で、版 1 を入れる）
 
-# 2 回目 [承認]：残り（23 件の追加だけ）
+# 2 回目 [承認]：残り（28 件の追加だけ）
 terraform plan -input=false -out=app.tfplan
 terraform apply -input=false app.tfplan
 rm -f app.tfplan
@@ -528,10 +528,13 @@ gcloud run services describe vivastack-invoice-dev-app \
 
 | 入れ物（名前） | 入れる値 | 入れる時期 | Cloud Run からの参照 |
 |---|---|---|---|
-| `allowed-recipient-emails` | 許可する宛先（コンマ区切り） | Phase 3 の 8-(b) の 1 回目の適用の後 | する（版の番号で指定する。アプリの読み取りの権限もこれだけ） |
-| `slack-bot-token`・`slack-signing-secret` | Slack アプリのトークンと署名の秘密 | Phase 4 | まだしない（結線するフェーズで足す） |
-| `gemini-api-key` | Gemini の API キー | Phase 4 | まだしない |
-| `gmail-oauth-client`・`gmail-refresh-token` | OAuth のクライアントと、認可をやり直したトークン | T13（2026-12-31 以降）の後、Phase 5 の着手のとき | まだしない |
+| `allowed-recipient-emails` | 許可する宛先（コンマ区切り） | Phase 3 の 8-(b) の 1 回目の適用の後 | する（版の番号で指定する） |
+| `slack-bot-token`・`slack-signing-secret` | Slack アプリのトークンと署名の秘密 | Phase 4 の 2 段階適用の途中 | する（Phase 4 で結線。版の番号で指定） |
+| `gemini-api-key` | Gemini の API キー（課金有効プロジェクト） | Phase 4 の 2 段階適用の途中 | する（Phase 4 で結線。版の番号で指定） |
+| `drive-invoice-folder-id`・`spreadsheet-id` | 請求書 PDF の親 Drive フォルダ ID と管理スプレッドシート ID | Phase 4 の 2 段階適用の途中 | する（Phase 4 で結線。版の番号で指定） |
+| `gmail-oauth-client`・`gmail-refresh-token` | OAuth のクライアントと、認可をやり直したトークン | T13（2026-12-31 以降）の後、Phase 5 の着手のとき | まだしない（Phase 5 で結線） |
+
+### 9-1. 許可する宛先の入力（Phase 3）
 
 許可する宛先の入力（Phase 3 の Task 4）。自分の端末で実行する。2 回入力して一致と形を確かめ、件数だけを表示する。値は画面とシェルの履歴に残らない。件数を控えておき、デプロイの後の起動のログの件数（`allowed_recipient_count`）と比べる。
 
@@ -568,9 +571,131 @@ gcloud secrets versions list vivastack-invoice-dev-allowed-recipient-emails \
   --project vivastack-invoice-dev-518512
 ```
 
-値を変えたとき（新しい版を足したとき）は、`infra/envs/dev/main.tf` の `allowed_recipients_version` を新しい版の番号にし、infra の PR でマージして、8-(c) の手順で適用する。Cloud Run は、環境変数の値をインスタンスの起動時に読む。版の番号で固定すると、値の変更が infra の PR と新しいリビジョンとして残り、デプロイのときに参照先が確かめられる。`latest` だと、インスタンスを起動した時期によって値が変わり、どの値で動いているか分からない。そのため `latest` は使えない（モジュールが拒否する）。
+### 9-2. Phase 4 の秘密の値・Drive・スプレッドシートの準備と 2 段階適用
 
-`prod`（`infra/envs/prod/main.tf`）では、`allowed_recipients_version` に既定値がない。`prod.tfvars` に、`null`（制限なし。誰にでも送れる）か版の番号（許可リストが効く）のどちらかを必ず書く。書かないと `plan` が止まる。
+Phase 4（スライス 1）のインフラ変更は、`main` マージ後に次の 2 段階で適用する。新しい入れ物（`drive-invoice-folder-id`・`spreadsheet-id`）と 5 件の秘密の値が揃う前に Cloud Run を更新すると、参照する版 1 がなく失敗するためである。
+
+#### ステップ 1: 入れ物だけを先に作成する（[承認]）
+
+この手順は Phase 3 を適用済みの既存 `dev` 環境を更新する場合のもの（新規環境では `8-(b)` と同様に既存分の入れ物も含めて先に作成する）。
+
+```bash
+git switch main && git pull --ff-only
+cd "$(git rev-parse --show-toplevel)/infra/envs/dev"
+terraform init -input=false -lockfile=readonly
+
+# 新しい Secret コンテナ（drive-invoice-folder-id / spreadsheet-id）のみ先に作成
+terraform plan -input=false -out=app.tfplan \
+  -target='module.app.google_secret_manager_secret.this'
+# ここで plan の結果（2 件の追加のみ）を示し、了承を得てから実行する
+terraform apply -input=false app.tfplan
+rm -f app.tfplan
+```
+
+#### ステップ 2: Gemini API キーの課金有効確認・API 制限・Drive/Sheets の準備（[人]）
+
+`dev` と `prod` の資源・秘密の値は必ず分離し、`dev` から `prod` のキー・Drive フォルダ・スプレッドシートを参照しない（NFR-04）。
+
+1. **Gemini API キーの課金有効確認・API 制限（NFR-03・NFR-04）**:
+   - Google AI Studio（または GCP コンソール）で `dev` 専用の `GEMINI_API_KEY` を発行したプロジェクトを確認し、請求先アカウント（Cloud Billing）が紐づいて **有料枠（Pay-as-you-go / Tier 1 以上）** になっていることを確かめる（無料枠では入力が Google の製品改善に使われるため禁止）。
+   - 多層防御として API キーの「API の制限」を有効にし、許可する API を `Generative Language API` のみに限定する（`prod` とは別のキーを使う）。
+2. **`dev` テスト用 Drive フォルダの準備**:
+   - `prod` とは分離した、実在する取引先の請求書を含まないテスト用フォルダを用意し、直下にダミーのテスト用 PDF のみを置く（親フォルダをたどって「全員」に共有されていない場所にする）。
+   - `terraform -chdir="$(git rev-parse --show-toplevel)/infra/envs/dev" output -raw app_service_account_email` で得た Cloud Run 実行サービスアカウントに、テスト用フォルダを **編集者** で共有する（Phase 4 は読み取りのみだが、Phase 5 でファイルごとの共有設定を行うため）。
+3. **`dev` テスト用スプレッドシートの準備**:
+   - `prod` とは分離したテスト用ファイルに `customers` と `send_logs` の 2 タブを作成し、上記のサービスアカウントに **編集者** で共有する（Phase 4 は `customers` の読み取りのみ、Phase 5・6 で `send_logs` に追記する）。
+   - `customers` タブの 1 行目ヘッダー（ダミー顧客データのみ登録）:
+     `customer_id`, `company_name`, `aliases`, `contact_name`, `to_emails`, `cc_emails`, `is_active`
+   - `send_logs` タブの 1 行目ヘッダー:
+     `request_id`, `target_month`, `customer_id`, `company_name`, `drive_file_id`, `file_name`, `to_emails`, `cc_emails`, `requested_by`, `approved_by`, `send_status`, `sent_at`, `share_status`, `share_expires_at`, `revoked_at`, `gmail_message_id`, `note`
+   - フォルダ ID・スプレッドシート ID・テスト顧客のメールアドレスは git・ドキュメント・レポートに書かない。
+
+#### ステップ 3: Phase 4 の 5 件の秘密の値を投入する（[人]）
+
+自分の端末で実行する。入力は非表示（`IFS= read -r -s`）で受け取り、5 件すべてを読み込んで形式検証に通ってから一括で登録する（値は表示・履歴保存しない）。
+
+```bash
+bash -c '
+  set -euo pipefail
+  PROJECT_ID="vivastack-invoice-dev-518512"
+  NAMES=(
+    gemini-api-key
+    slack-bot-token
+    slack-signing-secret
+    drive-invoice-folder-id
+    spreadsheet-id
+  )
+  VALS=()
+  trap "unset V1 V2 VALS" EXIT
+
+  for SECRET_SUFFIX in "${NAMES[@]}"; do
+    IFS= read -r -s -p "${SECRET_SUFFIX}: " V1; echo
+    IFS= read -r -s -p "${SECRET_SUFFIX} (again): " V2; echo
+    [ "$V1" = "$V2" ] || { echo "The two inputs differ for ${SECRET_SUFFIX}. Aborted."; exit 1; }
+    [ -n "$V1" ] || { echo "Empty input for ${SECRET_SUFFIX}. Aborted."; exit 1; }
+    [[ "$V1" =~ [[:space:]] ]] && { echo "Whitespace is not allowed for ${SECRET_SUFFIX}. Aborted."; exit 1; }
+
+    case "$SECRET_SUFFIX" in
+      slack-bot-token)
+        [[ "$V1" =~ ^xoxb-[A-Za-z0-9-]+$ ]] || { echo "Invalid format for ${SECRET_SUFFIX}. Aborted."; exit 1; }
+        ;;
+      slack-signing-secret|gemini-api-key)
+        [ "${#V1}" -ge 16 ] || { echo "${SECRET_SUFFIX} must be at least 16 characters. Aborted."; exit 1; }
+        ;;
+      drive-invoice-folder-id|spreadsheet-id)
+        [[ "$V1" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "Invalid format for ${SECRET_SUFFIX}. Aborted."; exit 1; }
+        ;;
+    esac
+
+    VALS+=("$V1")
+    unset V1 V2
+  done
+
+  for i in "${!NAMES[@]}"; do
+    SECRET_SUFFIX="${NAMES[$i]}"
+    SECRET_NAME="vivastack-invoice-dev-${SECRET_SUFFIX}"
+    EXISTING="$(gcloud secrets versions list "$SECRET_NAME" \
+      --project "$PROJECT_ID" --filter="state=ENABLED" --format="value(name)")"
+    if [ -n "$EXISTING" ]; then
+      echo "Warning: ${SECRET_NAME} already has enabled version(s): ${EXISTING//$'\''\n'\''/, }"
+    fi
+    printf %s "${VALS[$i]}" | gcloud secrets versions add "$SECRET_NAME" \
+      --data-file=- --project "$PROJECT_ID"
+  done
+'
+```
+
+```bash
+# 5 件すべてで有効な版（初回なら版 1）が揃っていることだけを確かめる（値は読まない）
+for SECRET_SUFFIX in \
+  gemini-api-key \
+  slack-bot-token \
+  slack-signing-secret \
+  drive-invoice-folder-id \
+  spreadsheet-id
+do
+  echo "== $SECRET_SUFFIX"
+  gcloud secrets versions list "vivastack-invoice-dev-${SECRET_SUFFIX}" \
+    --project vivastack-invoice-dev-518512
+done
+```
+
+途中失敗後の再実行や値の入れ直しにより版 2 以降が作成された場合は、古い版が有効のまま残らないよう以下を実施する。
+
+1. 上記の `gcloud secrets versions list` で既存の有効な版番号を確認する。
+2. 不要になった旧版を無効化する（値誤りの版 1 などが有効のまま残るのを防ぐ）：
+   `gcloud secrets versions disable <旧版番号> --secret="vivastack-invoice-dev-<名前>" --project vivastack-invoice-dev-518512`
+3. `infra/envs/dev/main.tf` の該当 `*_version` 変数を新しい版の番号へ更新し、`§9-3` の手順で infra の PR として適用する。
+
+#### ステップ 4: 残りのインフラを通常適用する（[承認]）
+
+5 件すべての版 1 を確認したら、`8-(c) 2 回目以降の適用` の手順どおりに `running_image` の確認付きで通常 `plan` / `apply` を実行し、最後に `gh workflow run terraform-plan.yml --ref main` の成功を確認する。
+
+### 9-3. バージョン固定の運用
+
+値を変えたとき（新しい版を足したとき）は、`infra/envs/dev/main.tf` の該当 `*_version` 変数を新しい版の番号にし、infra の PR でマージして、8-(c) の手順で適用する。Cloud Run は、環境変数の値をインスタンスの起動時に読む。版の番号で固定すると、値の変更が infra の PR と新しいリビジョンとして残り、デプロイのときに参照先が確かめられる。`latest` だと、インスタンスを起動した時期によって値が変わり、どの値で動いているか分からない。そのため `latest` は使えない（モジュールが拒否する）。
+
+`prod`（`infra/envs/prod/main.tf`）では、`allowed_recipients_version` と Phase 4 の各 `*_version` に既定値がない。`prod.tfvars` に必ず指定する（`allowed_recipients_version` は `null` か版番号のどちらか）。書かないと `plan` が止まる。
 
 ## 10. デプロイ
 

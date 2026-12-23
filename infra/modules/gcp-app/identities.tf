@@ -30,7 +30,14 @@ resource "google_service_account_iam_member" "app_acts_as_tasks" {
 
 # Only the secrets that the service reads today. Each phase adds the ones it connects.
 resource "google_secret_manager_secret_iam_member" "app" {
-  for_each = toset(["allowed-recipient-emails"])
+  for_each = toset([
+    "allowed-recipient-emails",
+    "drive-invoice-folder-id",
+    "gemini-api-key",
+    "slack-bot-token",
+    "slack-signing-secret",
+    "spreadsheet-id",
+  ])
 
   secret_id = google_secret_manager_secret.this[each.value].id
   role      = "roles/secretmanager.secretAccessor"

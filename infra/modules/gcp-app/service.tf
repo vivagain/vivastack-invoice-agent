@@ -1,3 +1,34 @@
+data "google_project" "current" {
+  project_id = var.project_id
+}
+
+locals {
+  service_url = "https://${local.name_prefix}-app-${var.project_number}.${var.region}.run.app"
+
+  secret_envs = {
+    DRIVE_INVOICE_FOLDER_ID = {
+      secret  = "drive-invoice-folder-id"
+      version = var.drive_invoice_folder_id_version
+    }
+    GEMINI_API_KEY = {
+      secret  = "gemini-api-key"
+      version = var.gemini_api_key_version
+    }
+    SLACK_BOT_TOKEN = {
+      secret  = "slack-bot-token"
+      version = var.slack_bot_token_version
+    }
+    SLACK_SIGNING_SECRET = {
+      secret  = "slack-signing-secret"
+      version = var.slack_signing_secret_version
+    }
+    SPREADSHEET_ID = {
+      secret  = "spreadsheet-id"
+      version = var.spreadsheet_id_version
+    }
+  }
+}
+
 resource "google_cloud_run_v2_service" "app" {
   name     = "${local.name_prefix}-app"
   location = var.region
@@ -47,6 +78,51 @@ resource "google_cloud_run_v2_service" "app" {
         value = join(",", var.invoice_file_prefixes)
       }
 
+      env {
+        name  = "GCP_PROJECT_ID"
+        value = var.project_id
+      }
+
+      env {
+        name  = "GCP_REGION"
+        value = var.region
+      }
+
+      env {
+        name  = "FIRESTORE_DATABASE_ID"
+        value = google_firestore_database.this.name
+      }
+
+      env {
+        name  = "CLOUD_TASKS_QUEUE"
+        value = google_cloud_tasks_queue.app.name
+      }
+
+      env {
+        name  = "TASKS_INVOKER_SA_EMAIL"
+        value = google_service_account.tasks.email
+      }
+
+      env {
+        name  = "SERVICE_URL"
+        value = local.service_url
+      }
+
+      env {
+        name  = "ALLOWED_CHANNEL_ID"
+        value = var.allowed_channel_id
+      }
+
+      env {
+        name  = "GEMINI_MODEL"
+        value = var.gemini_model
+      }
+
+      env {
+        name  = "SHARE_TTL_DAYS"
+        value = tostring(var.share_ttl_days)
+      }
+
       dynamic "env" {
         for_each = var.allowed_recipients_version[*]
 
@@ -57,6 +133,21 @@ resource "google_cloud_run_v2_service" "app" {
             secret_key_ref {
               secret  = google_secret_manager_secret.this["allowed-recipient-emails"].secret_id
               version = env.value
+            }
+          }
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.secret_envs
+
+        content {
+          name = env.key
+
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.this[env.value.secret].secret_id
+              version = env.value.version
             }
           }
         }
@@ -75,6 +166,11 @@ resource "google_cloud_run_v2_service" "app" {
   }
 
   lifecycle {
+    precondition {
+      condition     = data.google_project.current.number == var.project_number
+      error_message = "project_number must match the actual GCP project number for project_id."
+    }
+
     ignore_changes = [
       client,
       client_version,
