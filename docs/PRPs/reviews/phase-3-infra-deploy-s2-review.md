@@ -1,6 +1,6 @@
 # レビュー記録: インフラとデプロイ（phase 3）
 
-- 計画: docs/PRPs/plans/phase-3-infra-deploy.plan.md
+- 計画: docs/PRPs/plans/completed/phase-3-infra-deploy.plan.md
 - レポート: docs/PRPs/reports/phase-3-infra-deploy-report.md
 - ブランチ: feat/phase-3-s2
 - スライス: 2 / 3

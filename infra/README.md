@@ -91,7 +91,7 @@ chmod 600 local.auto.tfvars
 
 - `*.auto.tfvars` は自動で読み込まれ、`-var-file=dev.tfvars` と一緒に使える。
 - `local.auto.tfvars` があるときは、環境変数の `TF_VAR_verifier_members` よりこちらが優先される（`-var` と `-var-file` を除く）。
-- このファイルは、Phase 3 で検証用のサービスアカウントを消すときに、あわせて消す。
+- このファイルは、検証用のサービスアカウントを消すときに、あわせて消す。`dev` では 2026-12-23 に消した（5）。**`dev` で作り直さない。**作ると、消したサービスアカウントと借用の権限の追加が `plan` に出る。
 
 ### 3-2. 適用
 
@@ -133,6 +133,8 @@ rm -f backend_override.tf bootstrap.tfplan \
 
 ### 3-4. サービスアカウントのアドレスを得る
 
+`dev` では片付け済みなので、この出力はもうない（5）。
+
 適用の後に、検証用のサービスアカウントのアドレスを得る。4-1 の 3・4 で使う。
 
 ```bash
@@ -150,6 +152,8 @@ terraform output -raw verify_service_account_email
 - `.terraform/`・`backend_override.tf`・`*.tfplan`・`*.tfstate`・`local.auto.tfvars` は git に入れない（`.gitignore` で対象外にしてある）。`.terraform.lock.hcl` は commit する。
 
 ## 4. Drive の準備と検証
+
+`dev` の検証は終わり、検証用のサービスアカウントも消した（5）。この節は記録として残す。
 
 ### 4-1. 準備（[人]）
 
@@ -215,9 +219,17 @@ node --env-file="$HOME/.config/vivastack-invoice/dev/phase-1.env" scripts/phase-
 
 ## 5. 検証用のものの片付け
 
-- 検証用のサービスアカウント・借用の権限・フォルダの共有は、Phase 3 でアプリ用のサービスアカウントができたら、個別の了承を得て消す。それまで `plan` には `infra/bootstrap/local.auto.tfvars`（3-1）が要る。消すときは、このファイルもあわせて消す。
-- 消す順番（Phase 3 の Task 9）：
-  1. **[人]** テスト用の Drive のフォルダから、検証用のサービスアカウントの共有を外す。アカウントを消した後だと、相手の分からない共有が残る。
+- `dev` は 2026-12-23 に片付けた（フォルダの共有・サービスアカウント・借用の権限・`local.auto.tfvars`）。`plan` は `-var-file=dev.tfvars` だけで差分がない。残りは、下の `scripts/phase-1/` と Gmail のクライアント・トークンである。
+- 消す順番：
+  1. **[人]** テスト用の Drive のフォルダから、検証用のサービスアカウントの共有を外す。アカウントを消した後だと、相手の分からない共有が残る。**消す前に、外れたことを検証用のサービスアカウントの側から確かめる**。`dev` では共有が残っていて、この確認で気づいた。`infra/bootstrap` で次を実行し、`"files": []` になるまで 2 に進まない。残っていたら、Drive の画面で共有を外してやり直す。
+
+     ```bash
+     T="$(gcloud auth print-access-token --scopes=https://www.googleapis.com/auth/drive.readonly \
+       --impersonate-service-account="$(terraform output -raw verify_service_account_email)")"
+     curl --silent --header "Authorization: Bearer $T" \
+       'https://www.googleapis.com/drive/v3/files?fields=files(name)'
+     ```
+
   2. **[承認]** サービスアカウントと借用の権限を消す。`plan` を示して、個別に了承を得る。期待は **2 件の削除だけ**である。
 
   ```bash
@@ -342,11 +354,11 @@ node --env-file="$E" scripts/phase-1/gmail-draft-check.js revoke   # 了承を�
 
 - **途中でやめるときも `revoke` を実行する。** 使わなくなったクライアントは、コンソールで消す。
 - 送信元の Gmail のパスワードを、V-13 の確認まで変えない（Gmail のスコープを含むトークンは無効になる）。
-- Phase 3 の認可のやり直しは、`revoke` の後に行う。先にやり直していたら、`revoke` の後に新しいトークンが使えるかを確かめ、使えなければもう一度認可する。
+- Phase 5 の着手のときの認可のやり直しは、`revoke` の後に行う。先にやり直していたら、`revoke` の後に新しいトークンが使えるかを確かめ、使えなければもう一度認可する。
 - **`refresh`（V-13）が `invalid_grant` なら**、公開状態を見直す（計画の T8 の案 B への切り替えは、ユーザーが決める）。`revoke` の後の更新が `invalid_grant` になるのは、正常な結果である。
 - トークンのファイルがあるときは、`authorize` は拒否される。先に `revoke` で失効させてから認可し直す。ファイルが壊れていて `revoke` できないときは、Google アカウントの「サードパーティ製のアプリとサービス」からこのアプリを消し、ファイルを手で消す。
 - 期限つきのトークンが返ったとき（`refresh_token_expires_in`）は、保存されず失効する。公開ステータスが「本番環境」かを確かめる。
-- クライアントのファイルは、Phase 3 で使うので残す。
+- クライアントのファイルは、Phase 5 の着手のときに使うので残す。
 
 ### 6-5. 中身を表示しない
 
@@ -508,7 +520,7 @@ gcloud run services describe vivastack-invoice-dev-app \
 - infra の変更をマージした直後は、まだ適用していないので、main の実行が失敗する。適用の後に再実行し（`gh workflow run terraform-plan.yml --ref main`）、成功したら完了。
 - 失敗のまま残っていたら、適用していない変更があるか、手で変えたものがある。差分を読み、前者なら適用し、後者は Terraform に反映する。
 - main へのマージでは、`plan`（`terraform-plan.yml`）とデプロイが同時に動くことがある。デプロイの成功の後に再実行した結果で判断する。
-- 403 が出たら、`plan` 用のカスタムロール（`plan-access.tf`）に権限が足りない。足りない権限だけを、小さい infra の PR で足し、main から適用して再実行する。
+- 403 が出たら、`plan` 用のカスタムロール（`plan-access.tf`）に権限が足りない。足りない権限だけを、小さい infra の PR で足し、main から適用して再実行する。**ロールの変更は、反映に数分かかることがある。**適用の直後の再実行は同じ 403 で失敗し、数分後の再実行で成功した（2026-12-23 に 1 回観測）。適用の直後の 403 は、数分置いてもう一度実行してから判断する。
 
 ## 9. 秘密の値を入れる（[人]）
 
