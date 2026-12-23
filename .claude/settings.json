@@ -72,9 +72,11 @@
     "deny": [
       "Read(~/.ssh/**)",
       "Read(~/.aws/**)",
+      "Read(~/.config/vivastack-invoice/**)",
       "Read(./secrets/**)",
       "Edit(~/.ssh/**)",
       "Edit(~/.aws/**)",
+      "Edit(~/.config/vivastack-invoice/**)",
       "Bash(ssh *)",
       "Bash(scp *)",
       "Bash(nc *)"
