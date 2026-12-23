@@ -28,12 +28,13 @@ const handleError =
     res.status(status).json({ error: status === SERVER_ERROR ? 'internal_error' : 'bad_request' });
   };
 
-/** `addRoutes` には、Phase 4 以降の Slack と内部のルートを渡す */
-export function createApp(logger: Logger, addRoutes: (app: Express) => void = () => {}): Express {
+/** `version` は `/health` が返す。`addRoutes` には、Phase 4 以降の Slack と内部のルートを渡す */
+export function createApp(logger: Logger, version: string, addRoutes: (app: Express) => void = () => {}): Express {
   const app = express();
   app.disable('x-powered-by');
-  app.get('/healthz', (_req, res) => {
-    res.json({ status: 'ok' });
+  // `/healthz` は、Cloud Run の外からの URL では使えないことがある（末尾が z の予約パス）
+  app.get('/health', (_req, res) => {
+    res.json({ status: 'ok', version });
   });
   addRoutes(app);
   // Express の既定の 404 は HTML で、パスの中身を写す。ログは足さない（Cloud Run のリクエストのログに残る）

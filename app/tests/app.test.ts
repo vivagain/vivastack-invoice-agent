@@ -22,7 +22,7 @@ afterEach(async () => {
 /** 空いているポートで起動する。リクエストごとに接続を閉じる */
 async function serve(addRoutes?: (app: Express) => void) {
   const { logger, lines } = createCapturingLogger();
-  const app = createApp(logger, addRoutes);
+  const app = createApp(logger, VERSION, addRoutes);
   // Express の既定のエラー処理は、test 以外の環境で標準エラー出力に書く。それが使われていないことを確かめるため
   app.set('env', 'development');
   const server = await new Promise<ReturnType<Express['listen']>>(resolve => {
@@ -35,6 +35,7 @@ async function serve(addRoutes?: (app: Express) => void) {
   return { get, base, lines, logged };
 }
 
+const VERSION = '0123456789abcdef0123456789abcdef01234567';
 const ADDRESS = 'taro.yamada@example.com';
 
 function spyOnStandardError(): () => string {
@@ -49,14 +50,14 @@ function spyOnStandardError(): () => string {
   return () => written.join('');
 }
 
-describe('GET /healthz', () => {
-  test('answers 200 with {"status":"ok"} and does not reveal the framework', async () => {
+describe('GET /health', () => {
+  test('answers 200 with the version and does not reveal the framework', async () => {
     const { get } = await serve();
 
-    const response = await get('/healthz');
+    const response = await get('/health');
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ status: 'ok' });
+    expect(await response.json()).toEqual({ status: 'ok', version: VERSION });
     expect(response.headers.get('x-powered-by')).toBeNull();
   });
 });

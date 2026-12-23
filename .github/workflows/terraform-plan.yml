@@ -1,0 +1,66 @@
+---
+name: Terraform plan
+
+# Pull requests: shows what would change. main: fails while a merged change is not applied yet;
+# run it again after the apply. Separate from ci.yml, so that ci.yml needs no GCP identity.
+"on":
+  pull_request:
+    paths: &paths
+      - infra/envs/dev/**
+      - infra/modules/**
+      - .github/workflows/terraform-plan.yml
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: terraform-plan-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  dev:
+    name: Plan for dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        # Turns on pipefail, so that a failed plan fails the job
+        shell: bash
+        working-directory: infra/envs/dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77  # v3.1.0
+        with:
+          # yamllint disable-line rule:line-length
+          workload_identity_provider: projects/1089256227774/locations/global/workloadIdentityPools/vivastack-invoice-dev-github/providers/github-actions
+          service_account: vivastack-invoice-dev-plan@vivastack-invoice-dev-518512.iam.gserviceaccount.com
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e  # v4.0.1
+        with:
+          terraform_version: 1.14.0
+          terraform_wrapper: false
+      - run: terraform init -input=false -lockfile=readonly
+      # The account can only read, so it cannot take the state lock
+      - name: Plan
+        run: |
+          options=(-input=false -lock=false -no-color)
+          # Exit code 2 (there are changes) fails the job on main
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then options+=(-detailed-exitcode); fi
+          # The log and the summary can be read by people who can only view the repository,
+          # so the values of creator and last_modifier (people's addresses) are hidden
+          # (both sides of "->" on a change). pipefail passes the exit code of terraform on.
+          terraform plan "${options[@]}" \
+            | sed --regexp-extended 's/^([^=]*\b(creator|last_modifier)"?[[:space:]]*=[[:space:]]*).*/\1(hidden)/' \
+            | tee "$RUNNER_TEMP/plan.txt"
+      - name: Show the plan in the summary
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/plan.txt" ] || exit 0
+          { echo '```text'; tail --lines=400 "$RUNNER_TEMP/plan.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

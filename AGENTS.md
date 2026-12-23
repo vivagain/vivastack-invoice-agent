@@ -63,7 +63,7 @@ markdownlint-cli2 "**/*.md" "#**/node_modules"   # app/ で pnpm install した�
 yamllint .
 ```
 
-PR では `.github/workflows/ci.yml` が、アプリの検査（静的検査・型検査・カバレッジ付きテスト・イメージのビルドと起動）と、Terraform の検査（整形・`validate`・モジュールのテスト）と、フック・スクリプトのテスト・秘密の値の検査を動かす。markdownlint と yamllint は CI にないので、commit の前に手元で実行する。**GitHub Free の private リポジトリでは、CI が失敗してもマージのボタンは止まらない。マージの前に、CI が成功していることを人が確かめる。**
+PR では `.github/workflows/ci.yml` が、アプリの検査（静的検査・型検査・カバレッジ付きテスト・イメージのビルドと起動）と、Terraform の検査（整形・`validate`・モジュールのテスト）と、フック・スクリプトのテスト・秘密の値の検査を動かす。main へのマージでは、`deploy-dev.yml` が同じ検査をもう一度行い、通ったときだけ `dev` へデプロイする（鍵なし認証。`prod` は `v*` タグからの手動実行）。マージした人が、`deploy-dev.yml` の成功まで見届ける。infra の変更は、コードと分けた小さい PR で先にマージし、main から適用する（`infra/README.md` の 8・10）。`terraform-plan.yml` は、PR で `dev` の `plan` を見せ、main では未適用の差分があると失敗する。markdownlint と yamllint は CI にないので、commit の前に手元で実行する。**GitHub Free の private リポジトリでは、CI が失敗してもマージのボタンは止まらない。マージの前に、CI が成功していることを人が確かめる。**
 
 ## フックの仕組み
 

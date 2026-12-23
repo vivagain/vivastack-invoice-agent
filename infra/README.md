@@ -369,7 +369,7 @@ Slack アプリの設定は `slack/manifest.dev.yaml` で管理する。`prod` �
 
 - 適用は、常に main から行う。infra の変更は、コードと分けた小さい PR で先にマージして適用し、その後に、それを使うコードの PR をマージする。
 - `app/` の state に、自分で書く設定（変数・リソースの値）として、秘密の値・人のメールアドレス・個人名を入れない。`terraform plan` 用のアカウントがこの state を読めるため。秘密の値は入れ物だけを Terraform で作り、値は [人] が入れる（9）。CI が、秘密の値を書く書き方（`google_secret_manager_secret_version`・`secret_data`）を止める。
-  - 例外：provider が記録する Cloud Run の `creator`・`last_modifier` には、作成・更新した人のメールアドレスが入る。例外としてよいのは、読めるのがリポジトリに書き込める人だけで、同じアドレスが `projects.getIamPolicy` でも見えるため。
+  - 例外：provider が記録する Cloud Run の `creator`・`last_modifier` には、作成・更新した人のメールアドレスが入る。例外としてよいのは、state を読めるのがリポジトリに書き込める人だけで、同じアドレスが `projects.getIamPolicy` でも見えるため。`terraform-plan.yml` のログと要約は、閲覧だけの人にも見えるので、この 2 つの値を伏せて出す。
   - Slack のユーザー ID（`approver_user_ids`）は入れてよい。
 - `terraform apply` の前に `plan` の結果を示し、了承を得る。変更や削除が出たら、適用しない。
 
@@ -467,15 +467,16 @@ running_image() {
     --project vivastack-invoice-dev-518512 --region asia-northeast1 \
     --format='value(spec.template.spec.containers[0].image)'
 }
-if [ "$(running_image)" = "$(cat .terraform/planned-image 2>/dev/null)" ]; then
+if now="$(running_image)" && [ -n "$now" ] && [ "$now" = "$(cat .terraform/planned-image 2>/dev/null)" ]; then
   echo "The image is the same as at plan time."
 else
-  echo "The image differs from the one at plan time."   # 違うときだけ、main をデプロイし直す（下）
+  # 違うときも、取れないときも、ここに来る。取れないときは、確かめ直す
+  echo "The image differs from the one at plan time, or could not be read."   # 違うときだけ、main をデプロイし直す（下）
 fi
 curl --silent https://vivastack-invoice-dev-app-1089256227774.asia-northeast1.run.app/health
 #    違うときだけ：gh workflow run deploy-dev.yml --ref main
 
-# 4. main の plan を再実行し、成功したら完了（terraform-plan.yml ができてから）
+# 4. main の plan を再実行し、成功したら完了
 gh workflow run terraform-plan.yml --ref main
 ```
 
@@ -498,6 +499,17 @@ gcloud run services describe vivastack-invoice-dev-app \
 - `type: Ready` の `status` が `'True'` なら、2 回目の最後の `plan`（終了コード 0）と、`/health` の確認へ進む。
 - Ready でないのに差分がないときは、**止めて調べる。** 設定を手で変えない（`gcloud` で直さない）。表示された `conditions` の `message` を、ユーザーに示して決めてもらう。
 
+### 8-(e) `terraform-plan.yml` の見方
+
+`.github/workflows/terraform-plan.yml` は、`dev` の `terraform plan` を、読み取り専用のアカウント（`…-plan`）で動かす。
+
+- PR（`infra/envs/dev/`・`infra/modules/`・このワークフローを変えるもの）：結果を、Actions の画面の要約に出す。差分があっても失敗にしない。
+- main への push と手動実行：未適用の差分があると、終了コード 2 で失敗する。
+- infra の変更をマージした直後は、まだ適用していないので、main の実行が失敗する。適用の後に再実行し（`gh workflow run terraform-plan.yml --ref main`）、成功したら完了。
+- 失敗のまま残っていたら、適用していない変更があるか、手で変えたものがある。差分を読み、前者なら適用し、後者は Terraform に反映する。
+- main へのマージでは、`plan`（`terraform-plan.yml`）とデプロイが同時に動くことがある。デプロイの成功の後に再実行した結果で判断する。
+- 403 が出たら、`plan` 用のカスタムロール（`plan-access.tf`）に権限が足りない。足りない権限だけを、小さい infra の PR で足し、main から適用して再実行する。
+
 ## 9. 秘密の値を入れる（[人]）
 
 秘密の値の入れ物は Terraform で作り（`infra/modules/gcp-app/main.tf`）、値は人が入れる。値は Terraform の変数・state・GitHub の変数に置かない。名前は `vivastack-invoice-<env>-<名前>` である。
@@ -516,13 +528,21 @@ bash -c '
   read -r -s -p "allowed recipients (comma separated): " A; echo
   read -r -s -p "again: " B; echo
   [ "$A" = "$B" ] || { echo "The two inputs differ. Nothing was saved."; exit 1; }
-  C="${A// /}"   # 検証も保存も、空白を除いた値で行う
-  IFS=, read -r -a LIST <<< "$C"
-  for X in "${LIST[@]}"; do
-    [[ "$X" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] ||
-      { echo "One of the addresses is malformed. Nothing was saved."; exit 1; }
+  [ -n "$A" ] || { echo "Empty. Nothing was saved."; exit 1; }
+  # コンマで分け、各要素の前後の空白だけを除く。内部の空白は、下の形の検査で拒否する。
+  # 空の要素（a@x.y,,b@x.y、先頭・末尾のコンマ）も拒否する。
+  LIST=()
+  REST="$A,"
+  while [ -n "$REST" ]; do
+    X="${REST%%,*}"
+    REST="${REST#*,}"
+    X="${X#"${X%%[![:space:]]*}"}"
+    X="${X%"${X##*[![:space:]]}"}"
+    [[ "$X" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[A-Za-z]{2,}$ ]] ||
+      { echo "One of the addresses is empty or malformed. Nothing was saved."; exit 1; }
+    LIST+=("$X")
   done
-  [ "${#LIST[@]}" -gt 0 ] || { echo "Empty. Nothing was saved."; exit 1; }
+  C="$(IFS=,; printf %s "${LIST[*]}")"   # 保存する値は、整えた要素をコンマでつないだもの
   read -r -p "${#LIST[@]} address(es). Save? [y/N] " OK
   [ "$OK" = y ] || exit 1
   printf %s "$C" | gcloud secrets versions add vivastack-invoice-dev-allowed-recipient-emails \
@@ -537,3 +557,50 @@ gcloud secrets versions list vivastack-invoice-dev-allowed-recipient-emails \
 ```
 
 値を変えたとき（新しい版を足したとき）は、`infra/envs/dev/main.tf` の `allowed_recipients_version` を新しい版の番号にし、infra の PR でマージして、8-(c) の手順で適用する。Cloud Run は、環境変数の値をインスタンスの起動時に読む。版の番号で固定すると、値の変更が infra の PR と新しいリビジョンとして残り、デプロイのときに参照先が確かめられる。`latest` だと、インスタンスを起動した時期によって値が変わり、どの値で動いているか分からない。そのため `latest` は使えない（モジュールが拒否する）。
+
+`prod`（`infra/envs/prod/main.tf`）では、`allowed_recipients_version` に既定値がない。`prod.tfvars` に、`null`（制限なし。誰にでも送れる）か版の番号（許可リストが効く）のどちらかを必ず書く。書かないと `plan` が止まる。
+
+## 10. デプロイ
+
+main にマージすると、`.github/workflows/deploy-dev.yml` が動く。流れは次のとおり。
+
+1. `ci.yml` と同じ検査（`check`）。失敗したら、デプロイのジョブは動かない。
+2. `deploy.yml`（`@main`）：環境の選択 → commit が `origin/main` の祖先かの確認 → 鍵なし認証 → イメージを作って push（同じ commit のイメージがあれば、それを使う）→ Cloud Run の更新 → `/health` が、この commit の SHA を返すまで確かめる（5 秒おきに 12 回）。
+
+Terraform は、イメージと `gcloud` が書く項目の差分を無視する（`ignore_changes`）。インフラは Terraform が、イメージの版はこのワークフローが替える。
+
+### 信頼の境界
+
+**main に書き込める人は、`dev` にも `prod` にもデプロイできる。** いまの GitHub のプランでは、非公開のリポジトリのブランチとタグを保護できないので、リポジトリに書き込める人がこれに当たる。
+
+- GCP が受けるのは、main の `deploy.yml` を実行しているジョブだけである（`job_workflow_ref` の完全一致）。呼び出し元（`deploy-dev.yml`・`deploy-prod.yml`）は、ブランチやタグの側で書き換えられるが、`deploy.yml` は main のものしか通らない。
+- `deploy.yml` は、認証の前に、commit が main の祖先であることを、環境によらず確かめる。タグが main にない commit を指していても、デプロイできない。
+- `deploy-prod.yml` の `confirm` は、押し間違いを防ぐだけである。書き換えられるので、制御にならない。
+- main に書き込める人は、アプリのサービスアカウントで任意のコードを動かせる。アプリが読める秘密の値にも届く。
+- Pro か Team のプランにすると、非公開のリポジトリでも main と `v*` タグを保護できる。デプロイの承認者の指定（environment の required reviewers）は、非公開のリポジトリでは Enterprise だけで使える。
+
+### 進め方
+
+- **先に infra をマージして適用し、後でコードをマージする。** 新しい必須の設定を読むコードの PR に、infra の変更を混ぜない。新しい版は起動に失敗し、前の版が応答し続けるだけだが、デプロイは失敗する。
+- **マージした人が、`deploy-dev.yml` の成功まで見届ける。** 失敗したときの状態と対応は次の表。
+
+| 失敗した場所 | 応答している版 | 残るもの | 対応 |
+|---|---|---|---|
+| 検査（`check`） | 前の版 | なし | revert か修正の PR |
+| 環境の選択・main の commit の確認・認証 | 前の版 | なし | 設定・起動した ref・適用の状態を確かめる |
+| イメージの作成・push | 前の版 | イメージが残ることがある | 再実行（同じ SHA のイメージがあれば、それを使う） |
+| Cloud Run の更新（新しい版が起動しない） | 前の版 | 起動しないリビジョン。サービスの設定は新しいイメージを指したままなので、**このまま `terraform apply` をしない** | revert か修正の PR。設定が足りないなら、適用してから再実行 |
+| 新しい版の確認 | 新しい版か、確かめられない | 新しいリビジョン | `/health` とログを確かめる。壊れていれば、前に成功した実行の `deploy` のジョブだけを再実行し（下）、revert の PR |
+
+- 再実行（前の版に戻す）は応急処置である。前に成功した実行を開き、**`deploy` のジョブだけ**を再実行する。Actions の画面の「Re-run jobs」から `deploy` を選ぶか、`gh run rerun --job <job の ID>` を使う。ID は `gh run view <実行の ID> --json jobs --jq '.jobs[] | {name, databaseId}'` で得る `deploy` の `databaseId` である（ブラウザーの URL にある番号では 404 になる）。`check` は動かない。「Re-run all jobs」（すべてのジョブの再実行）だと `check` も動くので使わない。元の実行から 30 日以内だけできる。`deploy.yml` は、元の実行のときの版が使われる。**ジョブだけの再実行で、前の版に戻ることは、実機では未確認である。** main と稼働中の版が違うままになるので、戻した後に、続けて revert か修正の PR を出す。トラフィックや版を `gcloud` で手で変えない。
+- ワークフローのファイル名を変えると、認証を通らなくなる（GCP の条件がファイル名を見ている）。
+
+### `prod`（Phase 7 から）
+
+`deploy-prod.yml` は、`v*` タグから手動で実行する。`PROD_PROJECT_ID`・`PROD_PROJECT_NUMBER` を、GitHub の変数に先に登録しておく（ないと、最初の手順で失敗する）。
+
+```bash
+gh workflow run deploy-prod.yml --ref v1.0.0 -f confirm=prod
+```
+
+同時に 2 つのタグで動かさない。実行のグループが ref ごとなので、2 つのタグの実行は並んで走る。

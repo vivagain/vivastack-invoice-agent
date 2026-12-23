@@ -5,7 +5,8 @@ COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --prod --frozen-lockfile
 
 FROM node:26-slim
-ENV NODE_ENV=production
+ARG APP_VERSION=
+ENV NODE_ENV=production APP_VERSION=$APP_VERSION
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./

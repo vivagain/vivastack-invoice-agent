@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { validEnv } from './helpers.ts';
 
 const entryPoint = fileURLToPath(new URL('../src/index.ts', import.meta.url));
+const COMMIT_SHA = '0123456789abcdef0123456789abcdef01234567';
 const TEST_TIMEOUT_MS = 30_000;
 const START_TIMEOUT_MS = 20_000;
 
@@ -54,15 +55,25 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
     expect(output()).not.toMatch(/allowed@example\.com|wrong-person/);
   });
 
+  test('exits with a failure when ALLOWED_RECIPIENT_EMAILS is set but empty in prod', async () => {
+    const { exited, output } = start({ ...validEnv, APP_ENV: 'prod', ALLOWED_RECIPIENT_EMAILS: ' , ' });
+    const [code] = await exited;
+    expect(code).toBe(1);
+    expect(output()).toContain('config.invalid');
+    expect(output()).toContain('ALLOWED_RECIPIENT_EMAILS');
+  });
+
+  // prod は、変数を未設定にしたときだけ制限なしで起動する
+  const { ALLOWED_RECIPIENT_EMAILS: _unset, ...withoutRecipients } = validEnv;
   test.each([
-    ['dev', validEnv.ALLOWED_RECIPIENT_EMAILS, { recipient_policy: 'allowlist', allowed_recipient_count: 1 }],
-    ['prod', '', { recipient_policy: 'unrestricted' }]
-  ])('logs the policies in %s, serves /healthz and stops on SIGTERM', async (appEnv, emails, policy) => {
+    ['dev', validEnv, { recipient_policy: 'allowlist', allowed_recipient_count: 1 }],
+    ['prod', withoutRecipients, { recipient_policy: 'unrestricted' }]
+  ])('logs the policies in %s, serves /health and stops on SIGTERM', async (appEnv, baseEnv, policy) => {
     // 0 番を渡すと、空いているポートを OS が選ぶ。実際の番号はログから読む
     const { child, exited, output } = start({
-      ...validEnv,
+      ...baseEnv,
       APP_ENV: appEnv,
-      ALLOWED_RECIPIENT_EMAILS: emails,
+      APP_VERSION: COMMIT_SHA,
       PORT: '0'
     });
     await expect.poll(output, { timeout: START_TIMEOUT_MS }).toContain('server.started');
@@ -70,8 +81,9 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
     expect(started).toMatchObject({ severity: 'INFO', app_env: appEnv, approver_policy: 'users', ...policy });
     expect(output()).not.toContain('allowed@example.com');
 
-    const response = await fetch(`http://127.0.0.1:${started.port}/healthz`, { headers: { connection: 'close' } });
+    const response = await fetch(`http://127.0.0.1:${started.port}/health`, { headers: { connection: 'close' } });
     expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: 'ok', version: COMMIT_SHA });
 
     child.kill('SIGTERM');
     const [code] = await exited;

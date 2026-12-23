@@ -1,0 +1,30 @@
+---
+name: Deploy to dev
+
+"on":
+  push:
+    branches: [main]
+  # Starts a deployment again. On other branches, GCP refuses the identity.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # The ref keeps a run on another branch from replacing a waiting run of main
+  group: deploy-dev-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: check
+    permissions:
+      contents: read
+      id-token: write
+    # @main, not ./: GCP accepts only the version on main
+    uses: vivagain/vivastack-invoice-agent/.github/workflows/deploy.yml@main
+    with:
+      environment: dev
