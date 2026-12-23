@@ -302,7 +302,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | # | Phase | Description | Status | Parallel | Depends | PRP Plan | 担当 | 開始 | 完了 | PR |
 |---|-------|-------------|--------|----------|---------|----------|------|------|------|----|
 | 1 | 前提検証と準備 | Drive と Gmail の実機検証、アカウントの用意、未決事項の決定 | in-progress | with 2 | - | `docs/PRPs/plans/phase-1-prerequisites.plan.md` | whisper | 2026-12-22 | - | #3, #4 |
-| 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | complete | with 1 | - | `docs/PRPs/plans/completed/phase-2-app-foundation.plan.md` | whisper | 2026-12-23 | - | - |
+| 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | complete | with 1 | - | `docs/PRPs/plans/completed/phase-2-app-foundation.plan.md` | whisper | 2026-12-23 | - | #5 |
 | 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | pending | with 4 | 1, 2 | - | - | - | - | - |
 | 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | pending | with 3 | 1, 2 | - | - | - | - | - |
 | 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | pending | - | 3, 4 | - | - | - | - | - |
