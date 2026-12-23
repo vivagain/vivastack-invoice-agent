@@ -7,3 +7,7 @@ rules:
   indentation:
     spaces: 2
   trailing-spaces: disable
+
+ignore:
+  - node_modules/
+  - pnpm-lock.yaml

@@ -1,0 +1,45 @@
+import express, { type ErrorRequestHandler, type Express } from 'express';
+import type { Logger } from './utils/logger.ts';
+
+const SERVER_ERROR = 500;
+
+/**
+ * リクエストの誤りだと分かるエラーだけを 4xx で返す。外部の API の 401・403・429 も `status` を持つので、
+ * `status` だけでは決めない。不正な URL は router が URIError に、本文の誤りは body-parser が `expose` と `type` に印を付ける
+ */
+function responseStatus(error: unknown): number {
+  if (!(error instanceof Error)) return SERVER_ERROR;
+  const { status, expose, type } = error as Error & { status?: unknown; expose?: unknown; type?: unknown };
+  const isRequestError = error instanceof URIError || (expose === true && typeof type === 'string');
+  return isRequestError && typeof status === 'number' && status >= 400 && status < SERVER_ERROR ? status : SERVER_ERROR;
+}
+
+/** Express の既定の処理は、エラーのメッセージを標準エラー出力に書く。それを避けて、安全な項目だけを記録する（NFR-06） */
+const handleError =
+  (logger: Logger): ErrorRequestHandler =>
+  (error, _req, res, _next) => {
+    const status = responseStatus(error);
+    if (status === SERVER_ERROR) logger.error('http.unhandled_error', { error });
+    else logger.warn('http.bad_request', { status });
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    res.status(status).json({ error: status === SERVER_ERROR ? 'internal_error' : 'bad_request' });
+  };
+
+/** `addRoutes` には、Phase 4 以降の Slack と内部のルートを渡す */
+export function createApp(logger: Logger, addRoutes: (app: Express) => void = () => {}): Express {
+  const app = express();
+  app.disable('x-powered-by');
+  app.get('/healthz', (_req, res) => {
+    res.json({ status: 'ok' });
+  });
+  addRoutes(app);
+  // Express の既定の 404 は HTML で、パスの中身を写す。ログは足さない（Cloud Run のリクエストのログに残る）
+  app.use((_req, res) => {
+    res.status(404).json({ error: 'not_found' });
+  });
+  app.use(handleError(logger));
+  return app;
+}

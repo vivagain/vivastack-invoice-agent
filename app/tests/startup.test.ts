@@ -1,0 +1,94 @@
+import { type ChildProcess, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { type AddressInfo, createServer } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, test } from 'vitest';
+import { validEnv } from './helpers.ts';
+
+const entryPoint = fileURLToPath(new URL('../src/index.ts', import.meta.url));
+const TEST_TIMEOUT_MS = 30_000;
+const START_TIMEOUT_MS = 20_000;
+
+const children: ChildProcess[] = [];
+afterEach(() => {
+  for (const child of children.splice(0)) child.kill('SIGKILL');
+});
+
+function start(env: Record<string, string>) {
+  const child = spawn(process.execPath, [entryPoint], { env: { PATH: process.env.PATH ?? '', ...env } });
+  children.push(child);
+  let output = '';
+  const append = (chunk: Buffer) => {
+    output += chunk.toString();
+  };
+  child.stdout.on('data', append);
+  child.stderr.on('data', append);
+  return { child, exited: once(child, 'close'), output: () => output };
+}
+
+/** 空いているポートを 1 つ選んで塞ぐ。閉じる関数も返す */
+async function occupyPort() {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, () => resolve());
+  });
+  const { port } = server.address() as AddressInfo;
+  const release = () => new Promise<void>(resolve => server.close(() => resolve()));
+  return { port, release };
+}
+
+describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
+  test.each([
+    ['TC-FR-05-10', 'INVOICE_FILE_PREFIXES', ''],
+    ['TC-FR-07-05', 'APPROVER_USER_IDS', ''],
+    ['TC-NFR-02-03', 'ALLOWED_RECIPIENT_EMAILS', ''],
+    ['TC-NFR-02-03', 'APP_ENV', ''],
+    ['NFR-06', 'ALLOWED_RECIPIENT_EMAILS', 'allowed@example.com,wrong-person']
+  ])('%s: exits with a failure when %s is %j', async (_id, name, value) => {
+    const { exited, output } = start({ ...validEnv, [name]: value });
+    const [code] = await exited;
+    expect(code).toBe(1);
+    expect(output()).toContain('config.invalid');
+    expect(output()).toContain(name);
+    expect(output()).not.toMatch(/allowed@example\.com|wrong-person/);
+  });
+
+  test.each([
+    ['dev', validEnv.ALLOWED_RECIPIENT_EMAILS, { recipient_policy: 'allowlist', allowed_recipient_count: 1 }],
+    ['prod', '', { recipient_policy: 'unrestricted' }]
+  ])('logs the policies in %s, serves /healthz and stops on SIGTERM', async (appEnv, emails, policy) => {
+    // 0 番を渡すと、空いているポートを OS が選ぶ。実際の番号はログから読む
+    const { child, exited, output } = start({
+      ...validEnv,
+      APP_ENV: appEnv,
+      ALLOWED_RECIPIENT_EMAILS: emails,
+      PORT: '0'
+    });
+    await expect.poll(output, { timeout: START_TIMEOUT_MS }).toContain('server.started');
+    const started = JSON.parse(output().split('\n')[0] ?? '');
+    expect(started).toMatchObject({ severity: 'INFO', app_env: appEnv, approver_policy: 'users', ...policy });
+    expect(output()).not.toContain('allowed@example.com');
+
+    const response = await fetch(`http://127.0.0.1:${started.port}/healthz`, { headers: { connection: 'close' } });
+    expect(response.status).toBe(200);
+
+    child.kill('SIGTERM');
+    const [code] = await exited;
+    expect(code).toBe(0);
+    expect(output()).toContain('server.stopping');
+  });
+
+  test('exits with a failure and logs process.crashed when the port is already in use', async () => {
+    const occupied = await occupyPort();
+    try {
+      const { exited, output } = start({ ...validEnv, PORT: String(occupied.port) });
+      const [code] = await exited;
+      expect(code).toBe(1);
+      expect(output()).toContain('process.crashed');
+      expect(output()).toContain('EADDRINUSE');
+    } finally {
+      await occupied.release();
+    }
+  });
+});
