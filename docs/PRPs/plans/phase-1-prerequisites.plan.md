@@ -237,7 +237,7 @@ test('oneLine: collapses newlines and runs of whitespace', () => {
 | # | タスク | 内容 | 見込み（本番コード） | ブランチ | Status | PR |
 |---|---|---|---|---|---|---|
 | 1 | 1, 2, 3, 5a | Terraform の bootstrap と Drive の検証の道具。マージすればすぐに T6・T7 を始められる | 約 510 行・10 ファイル | `feat/phase-1` | complete | #3 |
-| 2 | 4, 5b | Gmail の検証の道具と Slack の manifest | 約 420 行・4 ファイル | `feat/phase-1-s2` | complete | - |
+| 2 | 4, 5b | Gmail の検証の道具と Slack の manifest | 約 420 行・4 ファイル | `feat/phase-1-s2` | complete | #4 |
 | 3 | 6, 7, 8, 9, 10, 11, 12 | 実機での検証・人の作業・記録（受入スライス）。**T6・T7 の実行はスライス 1 のマージの直後に先行する** | 0 行・0 ファイル（問題が見つかれば、その修正だけ） | `feat/phase-1-s3` | pending | - |
 
 内訳の見込み：スライス 1 は Terraform 153・`.gitignore` 15・`common.js` 80・Drive 260。スライス 2 は `common.js` の追加 60・Gmail 330・manifest 34。どちらも入口から検証の実行まで単独で動く。実装後に上限を超えていたら、機能を削らず、GATE 2 で大きさを報告する。
