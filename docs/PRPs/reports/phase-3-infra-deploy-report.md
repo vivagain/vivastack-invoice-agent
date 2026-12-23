@@ -203,3 +203,12 @@ GitHub Actions と GCP の上でしか確かめられないものは、確かめ
 
 - [ ] スライス 2 のレビューと PR（メインのセッション。PR で `terraform-plan.yml` が初めて動く）
 - [ ] マージの後、`deploy-dev.yml` の成功までを見届ける（スライス 3 の Task 7）
+
+### マージの後（2026-12-23）と、`plan` 用の権限の修正
+
+- PR #10 のマージ（main `52c1a57`）で `deploy-dev.yml` が成功し、`/health` が `52c1a57` の版を返した。手元の `terraform plan` は差分なし。起動のログは `allowlist`・2 件。
+- `terraform-plan.yml` は、PR でも main でも 403 で失敗した。`…-plan` のロールに `iam.workloadIdentityPools.getAttestationRules` がない。provider は、プールを読むときに `:listAttestationRules` も呼ぶ。鍵なし認証と state の読み取りは通っている。
+- 修正（`fix/phase-3-infra-plan-permission`）：`plan-access.tf` に `iam.googleapis.com/workloadIdentityPools.getAttestationRules` を足した。`TF_LOG=DEBUG` で見た、プールとプロバイダーの読み取りの呼び出しは 3 つで、足りないのはこの 1 つだけ。
+- テスト：権限の一覧の完全一致と、`plan_list` のロール・バケットの検査を足した（スライス 1 のレビューの R2-2）。禁止する接頭辞の検査は残し、鍵の読み取り・アカウントの借用を足した。権限を足す前は 12 件成功・1 件失敗、足した後は 13 件成功。
+- レビュー（security-reviewer、1 回）：CRITICAL・HIGH は 0 件。MEDIUM 2 件のうち、権限の名前とカスタムロールで使えるかは `gcloud iam list-testable-permissions` で確かめた（GA）。禁止する接頭辞の検査がなくなっていた点は、上のとおり戻した。
+- main から適用した後、`terraform-plan.yml` を再実行して確かめる（結果はスライス 3 に記録する）。
