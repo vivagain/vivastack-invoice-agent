@@ -9,6 +9,17 @@ tmp/
 # logs
 logs/
 
+# Environment variables, keys and certificates
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*service-account*.json
+*credentials*.json
+
 # Node.js
 node_modules/
 npm-debug.log

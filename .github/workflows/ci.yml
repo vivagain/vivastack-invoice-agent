@@ -1,0 +1,93 @@
+---
+name: CI
+
+"on":
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    name: App checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Lint and format
+        run: pnpm lint
+      - name: Type check
+        run: pnpm typecheck
+      - name: Test with coverage
+        run: pnpm test:coverage
+      - name: Build the image
+        run: docker build --tag vivastack-invoice-app:ci .
+      - name: Refuse to start without settings
+        run: |
+          status=0
+          output=$(timeout 30 docker run --rm vivastack-invoice-app:ci 2>&1) || status=$?
+          echo "$output"
+          if [ "$status" -ne 1 ] || ! grep --quiet '"message":"config.invalid"' <<< "$output"; then
+            echo "::error::Expected exit code 1 with config.invalid, but got exit code $status."
+            exit 1
+          fi
+      - name: Answer the health check
+        run: |
+          docker run --detach --name app --publish 8080:8080 \
+            --env APP_ENV=dev --env APPROVER_USER_IDS=U0000001 \
+            --env ALLOWED_RECIPIENT_EMAILS=ci@example.com --env INVOICE_FILE_PREFIXES=VS \
+            vivastack-invoice-app:ci
+          curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:8080/healthz || { docker logs app; exit 1; }
+
+  tooling:
+    name: Hook and script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          # The secret scan reads the whole history
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      # Used by the secret scan and by the hooks (a Codex hook test fails when it is missing)
+      - name: Install gitleaks
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          sudo tar --extract --gzip --file "$RUNNER_TEMP/gitleaks.tar.gz" --directory /usr/local/bin gitleaks
+      - name: Scan the history for secrets
+        run: gitleaks git --redact --no-banner .
+      - name: Claude Code hooks
+        run: npm test
+        working-directory: .claude/hooks
+      - name: Codex and Antigravity hooks
+        run: node --test .codex/hooks/run.test.js .agents/hooks/run.test.js .agents/*.test.js
+      - name: Repository scripts
+        run: node --test .claude/scripts/lib/viva-knowledge.test.js "scripts/**/*.test.js"

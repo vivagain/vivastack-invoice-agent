@@ -4,7 +4,7 @@ Claude Code と Codex が共有する指示。Claude Code 固有の内容は CLA
 
 ## このリポジトリ
 
-- Claude Code（と Codex）で開発するための環境の雛形。アプリのソースはなく、`.claude/`・`.codex/` の設定・フック・agent・skill・command・rules そのものが成果物。
+- Claude Code（と Codex）で開発するための環境の設定（`.claude/`・`.codex/`・`.agents/`。フック・agent・skill・command・rules）と、請求書送信エージェントのアプリ（`app/`）・インフラ（`infra/`）を置くリポジトリ。
 - agent・skill・command・rules の多くは ECC からのコピー。ECC との対応と、コピー後に書き換えた箇所は `docs/ecc/check-report.md` にまとめてある。
 - 同じ仕組みを 3 つのツール向けに持つ。agent・skill・command を変えたら、対応するコピーも確かめる（内容はツールごとに調整してあるので、上書きコピーはしない）。
 - Codex と `agy` のフックは `.claude/hooks/scripts/`・`lib/` を呼び出す。ここを変えたら、3 つのツールのフックのテストをすべて実行する。
@@ -22,7 +22,7 @@ Claude Code と Codex が共有する指示。Claude Code 固有の内容は CLA
 - 実装は PRD の Implementation Phases の順に、1 フェーズずつ `/dev-workflow`（Codex は `$dev-workflow`）で進める（main の同期 → 着手の宣言 → `/prp-plan` → 実装 → レビュー（記録は `docs/PRPs/reviews/`）→ `/verify`・commit → `/prp-pr`）。進捗（Status・担当・開始・完了・PR）も同じ表で追う。並行して進めるときは、リモートのブランチ `feat/phase-<n>` を着手の印にする。
 - 対象の PRD は `docs/PRPs/prds/vivastack-invoice.prd.md`（請求書送信エージェント）。元の要件書・設計書（`.claude/docs/invoice-agent_*.md`）と食い違うときは PRD を優先する。
 - 設計書のうち、次は PRD で変わっている（全体は PRD の「元の文書からの変更」）：メールは Resend でなく Gmail API の下書き送信、Cloudflare は使わない、`develop` ブランチはない（`main` へのマージで `dev`、`v*` タグからの手動実行で `prod`）、共有期間は 30 日。
-- アプリは `app/` に作る（Node.js 26・pnpm・TypeScript・Slack Bolt・Zod・Biome・Vitest。Phase 2 から）。
+- アプリは `app/` にある（Node.js 26・pnpm・TypeScript・Express・Zod・Biome・Vitest）。ビルドの工程はなく、Node.js が TypeScript を直接動かす（`erasableSyntaxOnly`。`enum` などは使えず、import には拡張子 `.ts` を付ける）。Slack Bolt は Phase 4 で足す。アプリのログは `app/src/utils/logger.ts` だけを使い、`console` は使わない（NFR-06。Biome の `noConsole` で止める）。
 
 ## 環境構築（IaC）
 
@@ -54,11 +54,14 @@ node --test .codex/hooks/run.test.js           # Codex 用フック
 node --test .agents/hooks/run.test.js          # agy 用フック
 node --test .agents/*.test.js                  # agy の設定・ステータスライン
 node --test .claude/scripts/lib/viva-knowledge.test.js
-markdownlint-cli2 "**/*.md"
+cd app && pnpm check                           # アプリ：静的検査・型検査・カバレッジ付きテスト（行 80%）
+cd app && pnpm format                          # アプリ：Biome で整形（`biome ci` が通る形にする）
+cd app && pnpm dev                             # アプリを起動（先に `.env.example` を `.env` に写す）
+markdownlint-cli2 "**/*.md" "#**/node_modules"   # app/ で pnpm install した後は、node_modules の文書を除く
 yamllint .
 ```
 
-テストを動かす CI はまだない（Phase 2 で `ci.yml` を作る）。それまでは、commit の前に手元で実行する。
+PR では `.github/workflows/ci.yml` が、アプリの検査（静的検査・型検査・カバレッジ付きテスト・イメージのビルドと起動）と、フック・スクリプトのテスト・秘密の値の検査を動かす。markdownlint と yamllint は CI にないので、commit の前に手元で実行する。**GitHub Free の private リポジトリでは、CI が失敗してもマージのボタンは止まらない。マージの前に、CI が成功していることを人が確かめる。**
 
 ## フックの仕組み
 
