@@ -1,6 +1,6 @@
 # レビュー記録: 前提検証と準備（phase 1、スライス 1）
 
-- 計画: docs/PRPs/plans/phase-1-prerequisites.plan.md
+- 計画: docs/PRPs/plans/completed/phase-1-prerequisites.plan.md
 - レポート: docs/PRPs/reports/phase-1-prerequisites-report.md
 - ブランチ: feat/phase-1
 - スライス: 1 / 3
