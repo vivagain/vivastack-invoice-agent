@@ -1,5 +1,11 @@
 # Runs offline. `apply` against the mock provider creates nothing.
 mock_provider "google" {
+  mock_data "google_project" {
+    defaults = {
+      number = "123456789012"
+    }
+  }
+
   mock_resource "google_service_account" {
     defaults = {
       name   = "projects/p/serviceAccounts/mock@p.iam.gserviceaccount.com"
@@ -16,10 +22,17 @@ mock_provider "google" {
 }
 
 variables {
-  project_id                 = "vivastack-invoice-dev-000000"
-  environment                = "dev"
-  approver_user_ids          = ["*"]
-  allowed_recipients_version = "1"
+  project_id                      = "vivastack-invoice-dev-000000"
+  project_number                  = "123456789012"
+  environment                     = "dev"
+  approver_user_ids               = ["*"]
+  allowed_channel_id              = "C0123456789"
+  allowed_recipients_version      = "1"
+  gemini_api_key_version          = "1"
+  slack_bot_token_version         = "1"
+  slack_signing_secret_version    = "1"
+  drive_invoice_folder_id_version = "1"
+  spreadsheet_id_version          = "1"
 }
 
 run "dev_accepts_only_known_workflows" {
@@ -81,20 +94,57 @@ run "prod_deploys_from_version_tags_only" {
 run "dev_service_settings" {
   assert {
     condition = {
-      for e in google_cloud_run_v2_service.app.template[0].containers[0].env : e.name => e.value if e.name != "ALLOWED_RECIPIENT_EMAILS"
+      for e in google_cloud_run_v2_service.app.template[0].containers[0].env : e.name => e.value if length(e.value_source) == 0
       } == {
-      APP_ENV               = "dev"
-      APPROVER_USER_IDS     = "*"
-      INVOICE_FILE_PREFIXES = "VS,VG"
+      ALLOWED_CHANNEL_ID     = "C0123456789"
+      APP_ENV                = "dev"
+      APPROVER_USER_IDS      = "*"
+      CLOUD_TASKS_QUEUE      = "vivastack-invoice-dev-app"
+      FIRESTORE_DATABASE_ID  = "vivastack-invoice-dev-db"
+      GCP_PROJECT_ID         = "vivastack-invoice-dev-000000"
+      GCP_REGION             = "asia-northeast1"
+      GEMINI_MODEL           = "gemini-3.5-flash-lite"
+      INVOICE_FILE_PREFIXES  = "VS,VG"
+      SERVICE_URL            = "https://vivastack-invoice-dev-app-123456789012.asia-northeast1.run.app"
+      SHARE_TTL_DAYS         = "30"
+      TASKS_INVOKER_SA_EMAIL = google_service_account.tasks.email
     }
     error_message = "The service must receive the settings that the app requires at startup."
   }
 
   assert {
-    condition = one([
-      for e in google_cloud_run_v2_service.app.template[0].containers[0].env : e.value_source[0].secret_key_ref[0].version if e.name == "ALLOWED_RECIPIENT_EMAILS"
-    ]) == "1"
-    error_message = "The recipient addresses must come from a pinned secret version."
+    condition = {
+      for e in google_cloud_run_v2_service.app.template[0].containers[0].env : e.name => {
+        secret  = e.value_source[0].secret_key_ref[0].secret
+        version = e.value_source[0].secret_key_ref[0].version
+      } if length(e.value_source) > 0
+      } == {
+      ALLOWED_RECIPIENT_EMAILS = {
+        secret  = "vivastack-invoice-dev-allowed-recipient-emails"
+        version = "1"
+      }
+      DRIVE_INVOICE_FOLDER_ID = {
+        secret  = "vivastack-invoice-dev-drive-invoice-folder-id"
+        version = "1"
+      }
+      GEMINI_API_KEY = {
+        secret  = "vivastack-invoice-dev-gemini-api-key"
+        version = "1"
+      }
+      SLACK_BOT_TOKEN = {
+        secret  = "vivastack-invoice-dev-slack-bot-token"
+        version = "1"
+      }
+      SLACK_SIGNING_SECRET = {
+        secret  = "vivastack-invoice-dev-slack-signing-secret"
+        version = "1"
+      }
+      SPREADSHEET_ID = {
+        secret  = "vivastack-invoice-dev-spreadsheet-id"
+        version = "1"
+      }
+    }
+    error_message = "All Phase 4 secrets must come from pinned secret versions."
   }
 
   assert {
@@ -103,21 +153,34 @@ run "dev_service_settings" {
   }
 
   assert {
-    condition     = keys(google_secret_manager_secret_iam_member.app) == ["allowed-recipient-emails"]
-    error_message = "The app must read only the secrets that it uses."
+    condition = keys(google_secret_manager_secret_iam_member.app) == [
+      "allowed-recipient-emails",
+      "drive-invoice-folder-id",
+      "gemini-api-key",
+      "slack-bot-token",
+      "slack-signing-secret",
+      "spreadsheet-id",
+    ] && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-oauth-client") && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-refresh-token")
+    error_message = "The app must read only the 6 secrets used through Phase 4 (excluding gmail-*)."
+  }
+
+  assert {
+    condition = keys(google_secret_manager_secret.this) == [
+      "allowed-recipient-emails",
+      "drive-invoice-folder-id",
+      "gemini-api-key",
+      "gmail-oauth-client",
+      "gmail-refresh-token",
+      "slack-bot-token",
+      "slack-signing-secret",
+      "spreadsheet-id",
+    ]
+    error_message = "All 8 secret containers must exist."
   }
 
   assert {
     condition     = google_artifact_registry_repository.app.docker_config[0].immutable_tags
     error_message = "Image tags must be immutable, because deploy.yml reuses them."
-  }
-
-  # The secret that the app reads is the one for recipients, and nothing else.
-  assert {
-    condition = one([
-      for e in google_cloud_run_v2_service.app.template[0].containers[0].env : e.value_source[0].secret_key_ref[0].secret if e.name == "ALLOWED_RECIPIENT_EMAILS"
-    ]) == "vivastack-invoice-dev-allowed-recipient-emails"
-    error_message = "ALLOWED_RECIPIENT_EMAILS must come from the allowed-recipient-emails secret."
   }
 
   assert {
@@ -296,4 +359,174 @@ run "refuses_malformed_file_prefixes" {
   }
 
   expect_failures = [var.invoice_file_prefixes]
+}
+
+run "refuses_malformed_project_number" {
+  command = plan
+
+  variables {
+    project_number = "123abc"
+  }
+
+  expect_failures = [var.project_number]
+}
+
+run "refuses_leading_zero_project_number" {
+  command = plan
+
+  variables {
+    project_number = "012345678901"
+  }
+
+  expect_failures = [var.project_number]
+}
+
+run "refuses_zero_project_number" {
+  command = plan
+
+  variables {
+    project_number = "0"
+  }
+
+  expect_failures = [var.project_number]
+}
+
+run "refuses_mismatched_project_number" {
+  command = plan
+
+  variables {
+    project_number = "999999999999"
+  }
+
+  expect_failures = [google_cloud_run_v2_service.app]
+}
+
+run "refuses_malformed_region" {
+  command = plan
+
+  variables {
+    region = "asia-northeast"
+  }
+
+  expect_failures = [var.region]
+}
+
+run "refuses_malformed_allowed_channel_id" {
+  command = plan
+
+  variables {
+    allowed_channel_id = "D0123456"
+  }
+
+  expect_failures = [var.allowed_channel_id]
+}
+
+run "refuses_malformed_gemini_model" {
+  command = plan
+
+  variables {
+    gemini_model = "Gemini-Pro"
+  }
+
+  expect_failures = [var.gemini_model]
+}
+
+run "refuses_consecutive_dots_gemini_model" {
+  command = plan
+
+  variables {
+    gemini_model = "gemini-3..5-flash"
+  }
+
+  expect_failures = [var.gemini_model]
+}
+
+run "refuses_trailing_symbol_gemini_model" {
+  command = plan
+
+  variables {
+    gemini_model = "gemini-3.5-flash-"
+  }
+
+  expect_failures = [var.gemini_model]
+}
+
+run "refuses_zero_share_ttl_days" {
+  command = plan
+
+  variables {
+    share_ttl_days = 0
+  }
+
+  expect_failures = [var.share_ttl_days]
+}
+
+run "refuses_too_large_share_ttl_days" {
+  command = plan
+
+  variables {
+    share_ttl_days = 366
+  }
+
+  expect_failures = [var.share_ttl_days]
+}
+
+run "refuses_fractional_share_ttl_days" {
+  command = plan
+
+  variables {
+    share_ttl_days = 30.5
+  }
+
+  expect_failures = [var.share_ttl_days]
+}
+
+run "refuses_latest_gemini_api_key_version" {
+  command = plan
+
+  variables {
+    gemini_api_key_version = "latest"
+  }
+
+  expect_failures = [var.gemini_api_key_version]
+}
+
+run "refuses_latest_slack_bot_token_version" {
+  command = plan
+
+  variables {
+    slack_bot_token_version = "latest"
+  }
+
+  expect_failures = [var.slack_bot_token_version]
+}
+
+run "refuses_latest_slack_signing_secret_version" {
+  command = plan
+
+  variables {
+    slack_signing_secret_version = "latest"
+  }
+
+  expect_failures = [var.slack_signing_secret_version]
+}
+
+run "refuses_latest_drive_invoice_folder_id_version" {
+  command = plan
+
+  variables {
+    drive_invoice_folder_id_version = "latest"
+  }
+
+  expect_failures = [var.drive_invoice_folder_id_version]
+}
+
+run "refuses_latest_spreadsheet_id_version" {
+  command = plan
+
+  variables {
+    spreadsheet_id_version = "latest"
+  }
+
+  expect_failures = [var.spreadsheet_id_version]
 }

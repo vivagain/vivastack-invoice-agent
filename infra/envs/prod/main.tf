@@ -1,4 +1,4 @@
-# The prod project does not exist yet. Phase 7 creates it and gives the three variables in prod.tfvars.
+# The prod project does not exist yet. Phase 7 creates it and gives the ten variables in prod.tfvars.
 terraform {
   required_version = ">= 1.14.0"
 
@@ -35,9 +35,19 @@ variable "project_id" {
   type        = string
 }
 
+variable "project_number" {
+  description = "GCP project number of prod."
+  type        = string
+}
+
 variable "approver_user_ids" {
   description = "Slack user IDs allowed to approve in prod."
   type        = list(string)
+}
+
+variable "allowed_channel_id" {
+  description = "Slack channel ID where mentions are accepted in prod."
+  type        = string
 }
 
 variable "allowed_recipients_version" {
@@ -46,13 +56,45 @@ variable "allowed_recipients_version" {
   nullable    = true
 }
 
+variable "gemini_api_key_version" {
+  description = "Version number of the gemini-api-key secret in prod."
+  type        = string
+}
+
+variable "slack_bot_token_version" {
+  description = "Version number of the slack-bot-token secret in prod."
+  type        = string
+}
+
+variable "slack_signing_secret_version" {
+  description = "Version number of the slack-signing-secret secret in prod."
+  type        = string
+}
+
+variable "drive_invoice_folder_id_version" {
+  description = "Version number of the drive-invoice-folder-id secret in prod."
+  type        = string
+}
+
+variable "spreadsheet_id_version" {
+  description = "Version number of the spreadsheet-id secret in prod."
+  type        = string
+}
+
 module "app" {
   source = "../../modules/gcp-app"
 
-  project_id                 = var.project_id
-  environment                = local.environment
-  approver_user_ids          = var.approver_user_ids
-  allowed_recipients_version = var.allowed_recipients_version
+  project_id                      = var.project_id
+  project_number                  = var.project_number
+  environment                     = local.environment
+  approver_user_ids               = var.approver_user_ids
+  allowed_channel_id              = var.allowed_channel_id
+  allowed_recipients_version      = var.allowed_recipients_version
+  gemini_api_key_version          = var.gemini_api_key_version
+  slack_bot_token_version         = var.slack_bot_token_version
+  slack_signing_secret_version    = var.slack_signing_secret_version
+  drive_invoice_folder_id_version = var.drive_invoice_folder_id_version
+  spreadsheet_id_version          = var.spreadsheet_id_version
 }
 
 output "app_service_account_email" {

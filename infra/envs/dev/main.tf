@@ -33,10 +33,17 @@ provider "google" {
 module "app" {
   source = "../../modules/gcp-app"
 
-  project_id                 = local.project_id
-  environment                = local.environment
-  approver_user_ids          = ["*"]
-  allowed_recipients_version = "1"
+  project_id                      = local.project_id
+  project_number                  = "1089256227774"
+  environment                     = local.environment
+  approver_user_ids               = ["*"]
+  allowed_channel_id              = "C0CV1D0H1MY"
+  allowed_recipients_version      = "1"
+  gemini_api_key_version          = "1"
+  slack_bot_token_version         = "1"
+  slack_signing_secret_version    = "1"
+  drive_invoice_folder_id_version = "1"
+  spreadsheet_id_version          = "1"
 }
 
 output "app_service_account_email" {
