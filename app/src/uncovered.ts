@@ -1,0 +1,34 @@
+export function uncovered(value: number): number {
+  let total = value;
+  total += value * 1;
+  total += value * 2;
+  total += value * 3;
+  total += value * 4;
+  total += value * 5;
+  total += value * 6;
+  total += value * 7;
+  total += value * 8;
+  total += value * 9;
+  total += value * 10;
+  total += value * 11;
+  total += value * 12;
+  total += value * 13;
+  total += value * 14;
+  total += value * 15;
+  total += value * 16;
+  total += value * 17;
+  total += value * 18;
+  total += value * 19;
+  total += value * 20;
+  total += value * 21;
+  total += value * 22;
+  total += value * 23;
+  total += value * 24;
+  total += value * 25;
+  total += value * 26;
+  total += value * 27;
+  total += value * 28;
+  total += value * 29;
+  total += value * 30;
+  return total;
+}
