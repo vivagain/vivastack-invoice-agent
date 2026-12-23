@@ -21,7 +21,7 @@ Claude Code と Codex が共有する指示。Claude Code 固有の内容は CLA
 - PRP の成果物（PRD・計画・レポート・レビュー記録）は、Claude Code と Codex で共有するため `docs/PRPs/{prds,plans,reports,reviews}/` に置く（`.claude/` は Codex から読み取り専用）。
 - 実装は PRD の Implementation Phases の順に、1 フェーズずつ `/dev-workflow`（Codex は `$dev-workflow`）で進める（main の同期 → 着手の宣言 → `/prp-plan` → 実装 → レビュー（記録は `docs/PRPs/reviews/`）→ `/verify`・commit → `/prp-pr`）。進捗（Status・担当・開始・完了・PR）も同じ表で追う。並行して進めるときは、リモートのブランチ `feat/phase-<n>` を着手の印にする。
 - 対象の PRD は `docs/PRPs/prds/vivastack-invoice.prd.md`（請求書送信エージェント）。元の要件書・設計書（`.claude/docs/invoice-agent_*.md`）と食い違うときは PRD を優先する。
-- 設計書のうち、次は PRD で変わっている（全体は PRD の「元の文書からの変更」）：メールは Resend でなく Gmail API の下書き送信、Cloudflare は使わない、`develop` ブランチはない（`main` へのマージで `dev`、`v*` タグからの手動実行で `prod`）、共有期間は 30 日。
+- 設計書のうち、次は PRD で変わっている（全体は PRD の「元の文書からの変更」）：メールは Resend でなく Gmail API の下書き送信、Cloudflare は使わない、`develop` ブランチはない（`app/` を変える `main` へのマージで `dev`、`v*` タグからの手動実行で `prod`）、共有期間は 30 日。
 - アプリは `app/` にある（Node.js 26・pnpm・TypeScript・Express・Zod・Biome・Vitest）。ビルドの工程はなく、Node.js が TypeScript を直接動かす（`erasableSyntaxOnly`。`enum` などは使えず、import には拡張子 `.ts` を付ける）。Slack Bolt は Phase 4 で足す。アプリのログは `app/src/utils/logger.ts` だけを使い、`console` は使わない（NFR-06。Biome の `noConsole` で止める）。
 
 ## 環境構築（IaC）
@@ -63,7 +63,7 @@ markdownlint-cli2 "**/*.md" "#**/node_modules"   # app/ で pnpm install した�
 yamllint .
 ```
 
-PR では `.github/workflows/ci.yml` が、アプリの検査（静的検査・型検査・カバレッジ付きテスト・イメージのビルドと起動）と、Terraform の検査（整形・`validate`・モジュールのテスト）と、フック・スクリプトのテスト・秘密の値の検査を動かす。main へのマージでは、`deploy-dev.yml` が同じ検査をもう一度行い、通ったときだけ `dev` へデプロイする（鍵なし認証。`prod` は `v*` タグからの手動実行）。マージした人が、`deploy-dev.yml` の成功まで見届ける。infra の変更は、コードと分けた小さい PR で先にマージし、main から適用する（`infra/README.md` の 8・10）。`terraform-plan.yml` は、PR で `dev` の `plan` を見せ、main では未適用の差分があると失敗する。markdownlint と yamllint は CI にないので、commit の前に手元で実行する。**GitHub Free の private リポジトリでは、CI が失敗してもマージのボタンは止まらない。マージの前に、CI が成功していることを人が確かめる。**
+PR では `.github/workflows/ci.yml` が、アプリの検査（静的検査・型検査・カバレッジ付きテスト・イメージのビルドと起動）と、Terraform の検査（整形・`validate`・モジュールのテスト）と、フック・スクリプトのテスト・秘密の値の検査を動かす。`app/` を変える main へのマージでは、`deploy-dev.yml` が同じ検査をもう一度行い、通ったときだけ `dev` へデプロイする（鍵なし認証。`prod` は `v*` タグからの手動実行）。ほかの変更だけのマージでは動かない。マージした人が、`deploy-dev.yml` の成功まで見届ける。infra の変更は、コードと分けた小さい PR で先にマージし、main から適用する（`infra/README.md` の 8・10）。`terraform-plan.yml` は、PR で `dev` の `plan` を見せ、main では未適用の差分があると失敗する。markdownlint と yamllint は CI にないので、commit の前に手元で実行する。**GitHub Free の private リポジトリでは、CI が失敗してもマージのボタンは止まらない。マージの前に、CI が成功していることを人が確かめる。**
 
 ## フックの仕組み
 

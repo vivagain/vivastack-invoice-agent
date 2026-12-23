@@ -19,6 +19,13 @@ jobs:
     name: Deploy to ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # One deployment at a time per environment, whichever ref started it (the callers group by ref).
+    # `queue: max` keeps a waiting deployment from being replaced by a run on another ref.
+    # The name must differ from the groups of the callers, or a run would wait for itself.
+    concurrency:
+      group: deploy-to-${{ inputs.environment }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       id-token: write
