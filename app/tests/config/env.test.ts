@@ -2,6 +2,13 @@ import { describe, expect, test } from 'vitest';
 import { ConfigError, loadConfig } from '../../src/config/env.ts';
 import { validEnv } from '../helpers.ts';
 
+const validProdEnv = {
+  ...validEnv,
+  APP_ENV: 'prod',
+  GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
+  TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
+} as const;
+
 const without = (name: string): Record<string, string> => {
   const { [name as keyof typeof validEnv]: _removed, ...rest } = validEnv;
   return rest;
@@ -27,7 +34,22 @@ describe('loadConfig', () => {
       version: 'unknown',
       approvers: { kind: 'users', userIds: ['U0000001'] },
       recipients: { kind: 'allowlist', emails: ['allowed@example.com'] },
-      invoiceFilePrefixes: ['VS', 'VG']
+      invoiceFilePrefixes: ['VS', 'VG'],
+      gcpProjectId: 'vivastack-invoice-dev-000001',
+      gcpRegion: 'asia-northeast1',
+      firestoreDatabaseId: 'vivastack-invoice-dev-db',
+      cloudTasksQueue: 'vivastack-invoice-dev-app',
+      tasksInvokerSaEmail: 'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
+      serviceUrl: 'https://invoice-dev.example.com',
+      allowedChannelId: 'C0000001',
+      slackBotToken: 'xoxb-dummy',
+      slackSigningSecret: 'test-secret-0000',
+      geminiApiKey: 'dummy-gemini-key-0001',
+      driveInvoiceFolderId: 'dummy-folder-id',
+      spreadsheetId: 'dummy-spreadsheet-id',
+      geminiModel: 'gemini-3.5-flash-lite',
+      shareTtlDays: 30,
+      mailSignature: undefined
     });
   });
 
@@ -98,11 +120,12 @@ describe('loadConfig', () => {
     expect(problems[0]).toContain('APP_ENV');
   });
 
-  describe.each(['dev', 'prod'])('allowlist values in %s', appEnv => {
+  describe.each(['dev', 'prod'] as const)('allowlist values in %s', appEnv => {
     test.each(['*', '@example.com', 'example.com', 'a@example.com，b@example.com', 'allowed@example.com,wrong-person'])(
       'rejects %j',
       value => {
-        const problems = problemsOf({ ...validEnv, APP_ENV: appEnv, ALLOWED_RECIPIENT_EMAILS: value });
+        const base = appEnv === 'prod' ? validProdEnv : validEnv;
+        const problems = problemsOf({ ...base, ALLOWED_RECIPIENT_EMAILS: value });
         expect(problems).toEqual([expect.stringContaining('ALLOWED_RECIPIENT_EMAILS')]);
       }
     );
@@ -113,19 +136,30 @@ describe('loadConfig', () => {
     test.each(['', '   ', ',', ' , ,'])(
       'fails at startup and names the variable when it is set but empty (%j)',
       value => {
-        const problems = problemsOf({ ...validEnv, APP_ENV: 'prod', ALLOWED_RECIPIENT_EMAILS: value });
+        const problems = problemsOf({ ...validProdEnv, ALLOWED_RECIPIENT_EMAILS: value });
         expect(problems).toHaveLength(1);
         expect(problems[0]).toContain('ALLOWED_RECIPIENT_EMAILS');
       }
     );
 
     test('still restricts to the listed addresses when values are set', () => {
-      const config = loadConfig({ ...validEnv, APP_ENV: 'prod', ALLOWED_RECIPIENT_EMAILS: 'Ops@Example.com' });
+      const config = loadConfig({
+        ...validEnv,
+        APP_ENV: 'prod',
+        GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
+        TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
+        ALLOWED_RECIPIENT_EMAILS: 'Ops@Example.com'
+      });
       expect(config.recipients).toEqual({ kind: 'allowlist', emails: ['ops@example.com'] });
     });
 
     test('means no restriction only when ALLOWED_RECIPIENT_EMAILS is not set at all', () => {
-      const config = loadConfig({ ...without('ALLOWED_RECIPIENT_EMAILS'), APP_ENV: 'prod' });
+      const config = loadConfig({
+        ...without('ALLOWED_RECIPIENT_EMAILS'),
+        APP_ENV: 'prod',
+        GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
+        TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
+      });
       expect(config.appEnv).toBe('prod');
       expect(config.recipients).toEqual({ kind: 'unrestricted' });
     });
@@ -179,20 +213,182 @@ describe('loadConfig', () => {
           ...validEnv,
           APPROVER_USER_IDS: 'not-a-user',
           INVOICE_FILE_PREFIXES: 'lower',
-          ALLOWED_RECIPIENT_EMAILS: `${secret},wrong-person`
+          ALLOWED_RECIPIENT_EMAILS: `${secret},wrong-person`,
+          SLACK_BOT_TOKEN: 'secret-bot-token-value',
+          GEMINI_API_KEY: 'short'
         });
       } catch (error) {
         caught = error;
       }
       expect(caught).toBeInstanceOf(ConfigError);
       const error = caught as ConfigError;
-      expect(error.problems).toHaveLength(3);
+      expect(error.problems).toHaveLength(5);
       const text = `${error.message} ${error.problems.join(' ')}`;
       expect(text).toContain('APPROVER_USER_IDS');
       expect(text).toContain('INVOICE_FILE_PREFIXES');
       expect(text).toContain('ALLOWED_RECIPIENT_EMAILS');
-      expect(text).not.toMatch(/private-person|wrong-person|not-a-user|lower/);
+      expect(text).toContain('SLACK_BOT_TOKEN');
+      expect(text).toContain('GEMINI_API_KEY');
+      expect(text).not.toMatch(/private-person|wrong-person|not-a-user|lower|secret-bot-token-value|short/);
       expect(error.name).toBe('ConfigError');
+    });
+  });
+
+  describe.each([
+    'GCP_PROJECT_ID',
+    'GCP_REGION',
+    'FIRESTORE_DATABASE_ID',
+    'CLOUD_TASKS_QUEUE',
+    'TASKS_INVOKER_SA_EMAIL',
+    'SERVICE_URL',
+    'ALLOWED_CHANNEL_ID',
+    'SLACK_BOT_TOKEN',
+    'SLACK_SIGNING_SECRET',
+    'GEMINI_API_KEY',
+    'DRIVE_INVOICE_FOLDER_ID',
+    'SPREADSHEET_ID'
+  ] as const)('required Phase 4 variable %s', name => {
+    test.each([undefined, '', '   '])('fails at startup when %s is %j', value => {
+      const problems = problemsOf({ ...validEnv, [name]: value });
+      expect(problems).toContainEqual(expect.stringContaining(name));
+    });
+  });
+
+  describe('GCP_PROJECT_ID and TASKS_INVOKER_SA_EMAIL', () => {
+    test.each([
+      'vivastack-invoice-prod-000001',
+      'vivastack-invoice-dev-',
+      'other-project-dev-000001',
+      'vivastack-invoice-dev-UPPER'
+    ])('rejects GCP_PROJECT_ID %j when APP_ENV is dev', projectId => {
+      const problems = problemsOf({ ...validEnv, GCP_PROJECT_ID: projectId });
+      expect(problems).toContainEqual(expect.stringContaining('GCP_PROJECT_ID'));
+    });
+
+    test.each([
+      'not-an-email',
+      'vivastack-invoice-dev-app@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
+      'vivastack-invoice-dev-tasks@vivastack-invoice-dev-999999.iam.gserviceaccount.com',
+      'vivastack-invoice-prod-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
+      'someone@example.com'
+    ])('rejects TASKS_INVOKER_SA_EMAIL %j when outside expected project SA', email => {
+      const problems = problemsOf({ ...validEnv, TASKS_INVOKER_SA_EMAIL: email });
+      expect(problems).toEqual([expect.stringContaining('TASKS_INVOKER_SA_EMAIL')]);
+    });
+
+    test('normalizes uppercase TASKS_INVOKER_SA_EMAIL to lowercase when matching', () => {
+      const config = loadConfig({
+        ...validEnv,
+        TASKS_INVOKER_SA_EMAIL: 'VIVASTACK-INVOICE-DEV-TASKS@vivastack-invoice-dev-000001.iam.gserviceaccount.com'
+      });
+      expect(config.tasksInvokerSaEmail).toBe(
+        'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com'
+      );
+    });
+  });
+
+  describe('SERVICE_URL', () => {
+    test.each([
+      'http://invoice-dev.example.com',
+      'https://invoice-dev.example.com/',
+      'https://invoice-dev.example.com/path',
+      'https://invoice-dev.example.com/a/..',
+      'https://invoice-dev.example.com\\',
+      'https://invoice-dev.example.com/%2e%2e',
+      'https://invoice-dev.example.com?query=1',
+      'https://invoice-dev.example.com?',
+      'https://invoice-dev.example.com#frag',
+      'https://invoice-dev.example.com#',
+      'https://@invoice-dev.example.com',
+      'https://user@invoice-dev.example.com',
+      'https://user:pass@invoice-dev.example.com',
+      'https://invoice-dev.example.com:443',
+      'https://invoice-dev.example.com:8443',
+      'https://INVOICE-DEV.example.com',
+      'https://invoice-dev.example.com.',
+      ' https://invoice-dev.example.com',
+      'not-a-url'
+    ])('rejects %j', url => {
+      expect(problemsOf({ ...validEnv, SERVICE_URL: url })).toEqual([expect.stringContaining('SERVICE_URL')]);
+    });
+  });
+
+  describe('ALLOWED_CHANNEL_ID and SLACK_BOT_TOKEN', () => {
+    test('accepts C and G channel IDs', () => {
+      expect(loadConfig({ ...validEnv, ALLOWED_CHANNEL_ID: 'C123ABC' }).allowedChannelId).toBe('C123ABC');
+      expect(loadConfig({ ...validEnv, ALLOWED_CHANNEL_ID: 'G123ABC' }).allowedChannelId).toBe('G123ABC');
+    });
+
+    test.each(['D123ABC', 'c123ABC', 'C123_ABC'])('rejects channel ID %j', channelId => {
+      expect(problemsOf({ ...validEnv, ALLOWED_CHANNEL_ID: channelId })).toEqual([
+        expect.stringContaining('ALLOWED_CHANNEL_ID')
+      ]);
+    });
+
+    test.each(['xoxp-dummy', 'dummy', 'xoxb-', 'xoxb-dummy token'])('rejects bot token %j', token => {
+      expect(problemsOf({ ...validEnv, SLACK_BOT_TOKEN: token })).toEqual([expect.stringContaining('SLACK_BOT_TOKEN')]);
+    });
+  });
+
+  describe('SLACK_SIGNING_SECRET and GEMINI_API_KEY', () => {
+    test.each(['short-secret', '123456789012345', 'abcd efgh ijkl mnop'])('rejects secret/key %j', value => {
+      expect(problemsOf({ ...validEnv, SLACK_SIGNING_SECRET: value })).toEqual([
+        expect.stringContaining('SLACK_SIGNING_SECRET')
+      ]);
+      expect(problemsOf({ ...validEnv, GEMINI_API_KEY: value })).toEqual([expect.stringContaining('GEMINI_API_KEY')]);
+    });
+
+    test('trims outer whitespace when value has at least 16 non-space characters', () => {
+      const config = loadConfig({
+        ...validEnv,
+        SLACK_SIGNING_SECRET: '  test-secret-0000\n',
+        GEMINI_API_KEY: '  dummy-gemini-key-0001\n'
+      });
+      expect(config.slackSigningSecret).toBe('test-secret-0000');
+      expect(config.geminiApiKey).toBe('dummy-gemini-key-0001');
+    });
+  });
+
+  describe('GEMINI_MODEL', () => {
+    test('defaults to gemini-3.5-flash-lite only when undefined', () => {
+      expect(loadConfig({ ...validEnv, GEMINI_MODEL: undefined }).geminiModel).toBe('gemini-3.5-flash-lite');
+    });
+
+    test('accepts custom model IDs', () => {
+      expect(loadConfig({ ...validEnv, GEMINI_MODEL: 'gemini-3.8-flash' }).geminiModel).toBe('gemini-3.8-flash');
+    });
+
+    test.each(['', '   ', 'Gemini-3.5', 'gemini..flash', 'gemini-'])('rejects %j', model => {
+      expect(problemsOf({ ...validEnv, GEMINI_MODEL: model })).toEqual([expect.stringContaining('GEMINI_MODEL')]);
+    });
+  });
+
+  describe('SHARE_TTL_DAYS', () => {
+    test('defaults to 30 only when undefined', () => {
+      expect(loadConfig({ ...validEnv, SHARE_TTL_DAYS: undefined }).shareTtlDays).toBe(30);
+    });
+
+    test.each([
+      ['1', 1],
+      ['365', 365]
+    ])('accepts %s', (value, expected) => {
+      expect(loadConfig({ ...validEnv, SHARE_TTL_DAYS: value }).shareTtlDays).toBe(expected);
+    });
+
+    test.each(['', '   ', '0', '366', '30.5', '030', '-1', 'abc', ' 30 '])('rejects %j', value => {
+      expect(problemsOf({ ...validEnv, SHARE_TTL_DAYS: value })).toEqual([expect.stringContaining('SHARE_TTL_DAYS')]);
+    });
+  });
+
+  describe('MAIL_SIGNATURE', () => {
+    test.each([undefined, '', '   '])('treats %j as undefined', value => {
+      expect(loadConfig({ ...validEnv, MAIL_SIGNATURE: value }).mailSignature).toBeUndefined();
+    });
+
+    test('preserves trimmed multi-line signature', () => {
+      expect(loadConfig({ ...validEnv, MAIL_SIGNATURE: '  Test Org\nSupport  ' }).mailSignature).toBe(
+        'Test Org\nSupport'
+      );
     });
   });
 });

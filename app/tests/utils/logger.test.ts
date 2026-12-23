@@ -169,4 +169,67 @@ describe('createLogger', () => {
 
     expect(parse(lines)[0]).toMatchObject({ severity: 'INFO', message: 'server.stopping' });
   });
+
+  test('writes Phase 4 safe fields when valid', () => {
+    const { logger, lines } = createCapturingLogger();
+
+    logger.info('prepare.received', {
+      eventId: 'Ev12345',
+      targetMonth: '2026-10',
+      outcome: 'stub',
+      fileCount: 2,
+      durationMs: 120,
+      retryCount: 1,
+      component: 'prepare'
+    });
+
+    expect(parse(lines)[0]).toMatchObject({
+      event_id: 'Ev12345',
+      target_month: '2026-10',
+      outcome: 'stub',
+      file_count: 2,
+      duration_ms: 120,
+      retry_count: 1,
+      component: 'prepare'
+    });
+  });
+
+  test('NFR-06: replaces invalid Phase 4 enum, month, eventId, and numeric values with [invalid]', () => {
+    const { logger, lines } = createCapturingLogger();
+
+    logger.warn('oidc.rejected', {
+      eventId: 'ev taro@example.com',
+      targetMonth: '2026-10-01',
+      outcome: 'taro@example.com',
+      fileCount: Number.NaN,
+      durationMs: Number.POSITIVE_INFINITY,
+      retryCount: '1',
+      component: 'unknown-component'
+    } as unknown as LogFields);
+
+    expect(parse(lines)[0]).toMatchObject({
+      event_id: '[invalid]',
+      target_month: '[invalid]',
+      outcome: '[invalid]',
+      file_count: '[invalid]',
+      duration_ms: '[invalid]',
+      retry_count: '[invalid]',
+      component: '[invalid]'
+    });
+    expect(lines[0]).not.toContain('taro');
+  });
+
+  test.each([
+    ['Japanese text', '株式会社テスト'],
+    ['empty string', ''],
+    ['over 128 characters', 'a'.repeat(129)],
+    ['non-string', 123]
+  ])('NFR-06: replaces invalid eventId (%s) with [invalid]', (_label, value) => {
+    const { logger, lines } = createCapturingLogger();
+
+    logger.warn('prepare.invalid_payload', { eventId: value as string });
+
+    expect(parse(lines)[0]).toMatchObject({ event_id: '[invalid]' });
+    expect(lines[0]).not.toContain('株式会社');
+  });
 });

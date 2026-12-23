@@ -262,7 +262,7 @@ Slack の許可チャンネルでの `@viva-worker` メンションを受け付�
 | # | タスク | 内容 | 見込み（本番コード） | ブランチ | Status | PR |
 |---|---|---|---|---|---|---|
 | 1 | 1, 2 | インフラ結線（Secret コンテナ 2 件追加・最小権限 IAM・Cloud Run 環境変数・`infra/README.md`） | 215 行・6 ファイル | `feat/phase-4` | complete | #15 |
-| 2 | 3, 4 | 起動設定検証（15 項目）・プロジェクト ID 照合・`/internal/*` OIDC ガード・暫定 `/internal/tasks/prepare`・`ci.yml` | 325 行・9 ファイル（lockfile 除く） | `feat/phase-4-s2` | pending | - |
+| 2 | 3, 4 | 起動設定検証（15 項目）・プロジェクト ID 照合・`/internal/*` OIDC ガード・暫定 `/internal/tasks/prepare`・`ci.yml` | 325 行・9 ファイル（lockfile 除く） | `feat/phase-4-s2` | complete | #16 |
 | 3 | 5, 6 | `/slack/events`（Bolt 安全ロガー・署名・チャンネル制限）・`slack_events` 排他リース・Cloud Tasks 登録・`SIGTERM` close | 290 行・6 ファイル（lockfile 除く） | `feat/phase-4-s3` | pending | - |
 | 4 | 7, 8 | 抽出プロンプト YAML・`Dockerfile` 同梱・純粋ドメイン 4 モジュール（ファイル名/年月・顧客照合・PDF マッチング・プレビュー/案内文） | 547 行・6 ファイル | `feat/phase-4-s4` | pending | - |
 | 5 | 9, 10 | Gemini・Sheets・Slack 投稿・`prepare` リーストークン/`POST_UNKNOWN`・エラー分類・聞き返し経路の本配線 | 479 行・8 ファイル（lockfile 除く） | `feat/phase-4-s5` | pending | - |
