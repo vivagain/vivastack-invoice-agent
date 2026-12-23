@@ -304,7 +304,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 |---|-------|-------------|--------|----------|---------|----------|------|------|------|----|
 | 1 | 前提検証と準備 | Drive と Gmail の実機検証、アカウントの用意、未決事項の決定 | complete | with 2 | - | `docs/PRPs/plans/completed/phase-1-prerequisites.plan.md` | whisper | 2026-12-22 | 2026-12-23 | #3, #4, #8 |
 | 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | complete | with 1 | - | `docs/PRPs/plans/completed/phase-2-app-foundation.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #5 |
-| 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | in-progress | with 4 | 1, 2 | `docs/PRPs/plans/phase-3-infra-deploy.plan.md` | whisper | 2026-12-23 | - | #9 |
+| 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | in-progress | with 4 | 1, 2 | `docs/PRPs/plans/phase-3-infra-deploy.plan.md` | whisper | 2026-12-23 | - | #9, #10 |
 | 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | pending | with 3 | 1, 2 | - | - | - | - | - |
 | 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | pending | - | 3, 4 | - | - | - | - | - |
 | 6 | 自動解除と失効 | 日次バッチ、再試行、警告 | pending | - | 5 | - | - | - | - | - |
@@ -333,7 +333,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 - **Goal**: main へのマージで `dev` に自動でデプロイされるようにする
 - **Scope**: `infra/`（GCP のモジュール、`dev` / `prod`）、鍵なし認証、`deploy-dev.yml`、`deploy-prod.yml`
 - **対象の要件**: NFR-04
-- **Success signal**: main へのマージの後、`dev` の `/healthz` が新しい版で応答する
+- **Success signal**: main へのマージの後、`dev` の `/health` が新しい版で応答する
 
 **Phase 4: 依頼からプレビューまで**
 
@@ -409,6 +409,12 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | 21 | 要件書 3.3・3.5、設計書 3.3 | スプレッドシートを正本とし、送信済みと解除の判定にも使う | 判定の正本は Firestore。`send_logs` は監査用の台帳とする | 人が編集できるシートで判定すると、誤って書き換えたときに解除もれや二重送信になる |
 | 22 | 設計書 4.1 | 担当者名が空欄なら「経理ご担当者様」 | 「ご担当者様」 | 「メールの文面」の文言に揃える |
 | 23 | 設計書 5.1 | `temperature: 0` を指定する | 指定しない | 使うモデル（`gemini-3.5-flash-lite`）で廃止予定で、指定しても効かないため |
+| 24 | 設計書 1.2 | `tsup`・`tsx` でビルドして動かす | ビルドの工程を置かず、Node.js で TypeScript を直接動かす（Phase 2 の D1） | 工程と依存が減り、Node.js 26 で足りるため |
+| 25 | 設計書 1.2 | Slack Bolt を最初から使う | Phase 4 で足す（Phase 2 の D2） | Phase 2 には Slack の入口がなく、使わない依存を入れないため |
+| 26 | 設計書 8 | `paths` で絞って CI を動かす | すべての PR で検査する（Phase 2 の D8） | 絞ると、検査が動かないまま変更が入るため |
+| 27 | 設計書 2 | ヘルスチェックは `/healthz` | `/health` に変え、`{"status":"ok","version":"<commit の SHA>"}` を返す（Phase 3 の D1・D2） | 末尾が `z` のパスは Cloud Run の予約に当たりうる。版を返すと、デプロイのたびに新しい版で応答することを機械で確かめられる |
+| 28 | 設計書 8 | GitHub の Secrets に `DEV_*`・`PROD_*` を置く | 使わない。秘密の値は Secret Manager だけに置く。GitHub Actions は鍵なし認証（Workload Identity 連携）で入る | 鍵や秘密の値を GitHub に置かず、漏れる場所を減らすため |
+| 29 | 設計書 8 | PR の `ci.yml` で `terraform plan` を動かす | 別のワークフロー `terraform-plan.yml` にする。読み取り専用のアカウントで動かし、main では未適用の差分を失敗にする（Phase 3 の D8） | `ci.yml` に GCP の認証の権限を持たせないため |
 
 ---
 

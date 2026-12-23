@@ -24,10 +24,30 @@ describe('loadConfig', () => {
     expect(loadConfig(validEnv)).toEqual({
       appEnv: 'dev',
       port: 8080,
+      version: 'unknown',
       approvers: { kind: 'users', userIds: ['U0000001'] },
       recipients: { kind: 'allowlist', emails: ['allowed@example.com'] },
       invoiceFilePrefixes: ['VS', 'VG']
     });
+  });
+
+  test.each(BLANK_VALUES)('reports the version as unknown when APP_VERSION is %j', value => {
+    expect(loadConfig({ ...validEnv, APP_VERSION: value }).version).toBe('unknown');
+  });
+
+  test('reports the commit SHA that is set as the version', () => {
+    const sha = '0123456789abcdef0123456789abcdef01234567';
+    expect(loadConfig({ ...validEnv, APP_VERSION: sha }).version).toBe(sha);
+  });
+
+  test.each([
+    ['an email address', 'allowed@example.com'],
+    ['a short SHA', '0123456'],
+    ['a 39-digit SHA', '0123456789abcdef0123456789abcdef0123456'],
+    ['a 41-digit SHA', '0123456789abcdef0123456789abcdef012345678'],
+    ['an upper-case 40-digit SHA', '0123456789ABCDEF0123456789ABCDEF01234567']
+  ])('refuses an APP_VERSION that is %s, without echoing it', (_label, value) => {
+    expect(problemsOf({ ...validEnv, APP_VERSION: value })).toEqual(['APP_VERSION must be a full commit SHA']);
   });
 
   test('accepts several values with spaces around the commas', () => {
@@ -89,19 +109,24 @@ describe('loadConfig', () => {
   });
 
   describe('prod allowlist', () => {
-    test.each(BLANK_VALUES)('means no restriction when it is %j', value => {
-      const config = loadConfig({ ...validEnv, APP_ENV: 'prod', ALLOWED_RECIPIENT_EMAILS: value });
-      expect(config.appEnv).toBe('prod');
-      expect(config.recipients).toEqual({ kind: 'unrestricted' });
-    });
+    // R1-6: 変数があるのに中身が空なら、黙って制限なしにせず、起動しない
+    test.each(['', '   ', ',', ' , ,'])(
+      'fails at startup and names the variable when it is set but empty (%j)',
+      value => {
+        const problems = problemsOf({ ...validEnv, APP_ENV: 'prod', ALLOWED_RECIPIENT_EMAILS: value });
+        expect(problems).toHaveLength(1);
+        expect(problems[0]).toContain('ALLOWED_RECIPIENT_EMAILS');
+      }
+    );
 
     test('still restricts to the listed addresses when values are set', () => {
       const config = loadConfig({ ...validEnv, APP_ENV: 'prod', ALLOWED_RECIPIENT_EMAILS: 'Ops@Example.com' });
       expect(config.recipients).toEqual({ kind: 'allowlist', emails: ['ops@example.com'] });
     });
 
-    test('does not need ALLOWED_RECIPIENT_EMAILS at all', () => {
+    test('means no restriction only when ALLOWED_RECIPIENT_EMAILS is not set at all', () => {
       const config = loadConfig({ ...without('ALLOWED_RECIPIENT_EMAILS'), APP_ENV: 'prod' });
+      expect(config.appEnv).toBe('prod');
       expect(config.recipients).toEqual({ kind: 'unrestricted' });
     });
   });

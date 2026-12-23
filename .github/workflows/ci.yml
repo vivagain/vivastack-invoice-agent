@@ -3,12 +3,14 @@ name: CI
 
 "on":
   pull_request:
+  # deploy-*.yml runs the same checks before a deployment
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -39,7 +41,7 @@ jobs:
       - name: Test with coverage
         run: pnpm test:coverage
       - name: Build the image
-        run: docker build --tag vivastack-invoice-app:ci .
+        run: docker build --build-arg "APP_VERSION=$GITHUB_SHA" --tag vivastack-invoice-app:ci .
       - name: Refuse to start without settings
         run: |
           status=0
@@ -55,8 +57,10 @@ jobs:
             --env APP_ENV=dev --env APPROVER_USER_IDS=U0000001 \
             --env ALLOWED_RECIPIENT_EMAILS=ci@example.com --env INVOICE_FILE_PREFIXES=VS \
             vivastack-invoice-app:ci
-          curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-all-errors \
-            http://127.0.0.1:8080/healthz || { docker logs app; exit 1; }
+          body=$(curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:8080/health) || { docker logs app; exit 1; }
+          echo "$body"
+          [ "$(jq --raw-output .version <<< "$body")" = "$GITHUB_SHA" ]
 
   infra:
     name: Terraform checks
@@ -76,7 +80,7 @@ jobs:
       - run: terraform fmt -check -recursive -diff
       - name: Validate
         run: |
-          for dir in bootstrap envs/dev modules/gcp-app; do
+          for dir in bootstrap envs/dev envs/prod modules/gcp-app; do
             echo "== $dir"
             terraform -chdir="$dir" init -backend=false -input=false -lockfile=readonly
             terraform -chdir="$dir" validate
@@ -88,7 +92,9 @@ jobs:
       - name: No secret values in Terraform
         run: |
           status=0
-          grep -rnE --include='*.tf' 'google_secret_manager_secret_version|secret_data' modules envs || status=$?
+          # -l prints the file names only, so that a value is never written to the log
+          grep -rlE --exclude-dir=.terraform --include='*.tf' --include='*.tf.json' \
+            'google_secret_manager(_regional)?_secret_version|secret_data' bootstrap modules envs || status=$?
           case "$status" in
             1) echo "No secret values are written in Terraform." ;;
             0) echo "::error::Do not write a secret value in Terraform. It would be kept in the state."; exit 1 ;;

@@ -1,0 +1,112 @@
+---
+name: Deploy
+
+# deploy-dev.yml and deploy-prod.yml call this file as it is on main (@main), and GCP accepts no other
+# version. The callers can be edited on a branch or a tag, so nothing here trusts their input:
+# `environment` only selects a fixed target, and the commit is always the one that started the run.
+"on":
+  workflow_call:
+    inputs:
+      environment:
+        description: dev or prod
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        # Turns on pipefail
+        shell: bash
+    env:
+      REGION: asia-northeast1
+    steps:
+      - name: Choose the project
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          # Phase 7 creates the project and sets both repository variables
+          PROD_PROJECT_ID: ${{ vars.PROD_PROJECT_ID }}
+          PROD_PROJECT_NUMBER: ${{ vars.PROD_PROJECT_NUMBER }}
+        run: |
+          case "$ENVIRONMENT" in
+            dev) id=vivastack-invoice-dev-518512 number=1089256227774 ;;
+            prod) id=$PROD_PROJECT_ID number=$PROD_PROJECT_NUMBER ;;
+            *) echo "::error::The environment must be dev or prod."; exit 1 ;;
+          esac
+          if ! [[ "$id" =~ ^vivastack-invoice-$ENVIRONMENT-[0-9]+$ && "$number" =~ ^[0-9]+$ ]]; then
+            echo "::error::The project ID or the project number of $ENVIRONMENT is not set correctly."
+            exit 1
+          fi
+          {
+            echo "PROJECT_ID=$id"
+            echo "PROJECT_NUMBER=$number"
+            echo "NAME=vivastack-invoice-$ENVIRONMENT"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          # The next step needs the history of main
+          fetch-depth: 0
+      # A tag can point to any commit. This applies to every environment, before any credentials exist.
+      - name: Require a commit that is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Commit $GITHUB_SHA is not on main."
+            exit 1
+          fi
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77  # v3.1.0
+        with:
+          # yamllint disable-line rule:line-length
+          workload_identity_provider: projects/${{ env.PROJECT_NUMBER }}/locations/global/workloadIdentityPools/${{ env.NAME }}-github/providers/github-actions
+          service_account: ${{ env.NAME }}-deploy@${{ env.PROJECT_ID }}.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db  # v3.0.1
+        with:
+          version: 596.0.1
+      # Tags are immutable, so a run that is started again must reuse the image of its commit.
+      # If the lookup fails for another reason, the push of an existing tag is refused.
+      - name: Build the image, unless this commit already has one
+        run: |
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          repository="$REGION-docker.pkg.dev/$PROJECT_ID/$NAME-app/app"
+          find_digest() {
+            docker buildx imagetools inspect "$repository:$GITHUB_SHA" --format '{{json .Manifest}}' |
+              jq --raw-output .digest
+          }
+          digest=$(find_digest) || digest=
+          if [ -z "$digest" ]; then
+            # The credentials file is in the root of the repository, outside this build context
+            docker build --build-arg "APP_VERSION=$GITHUB_SHA" --tag "$repository:$GITHUB_SHA" app
+            docker push "$repository:$GITHUB_SHA"
+            digest=$(find_digest)
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "IMAGE=$repository@$digest" >> "$GITHUB_ENV"
+      - name: Deploy the image
+        run: |
+          gcloud run services update "$NAME-app" --image "$IMAGE" \
+            --project "$PROJECT_ID" --region "$REGION" --quiet
+      - name: Check that the new version answers
+        run: |
+          url="https://$NAME-app-$PROJECT_NUMBER.$REGION.run.app/health"
+          version=
+          for _ in $(seq 12); do
+            # Print the version only, and only when it looks like one
+            version=$(curl --fail --silent --max-time 10 "$url" | jq --raw-output .version) || version=
+            [[ "$version" =~ ^[0-9a-f]{40}$ ]] || version=
+            if [ "$version" = "$GITHUB_SHA" ]; then
+              echo "$NAME-app answers with version $version" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Expected version $GITHUB_SHA, but the service answered with '${version:-unknown}'."
+          exit 1

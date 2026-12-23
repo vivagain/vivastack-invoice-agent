@@ -3,6 +3,7 @@ import { z } from 'zod';
 const DEFAULT_PORT = 8080;
 const MAX_PORT = 65535;
 const ANYONE = '*';
+const UNKNOWN_VERSION = 'unknown';
 
 export type ApproverPolicy = { kind: 'anyone' } | { kind: 'users'; userIds: readonly string[] };
 export type RecipientPolicy = { kind: 'unrestricted' } | { kind: 'allowlist'; emails: readonly string[] };
@@ -10,6 +11,7 @@ export type RecipientPolicy = { kind: 'unrestricted' } | { kind: 'allowlist'; em
 export type Config = Readonly<{
   appEnv: 'dev' | 'prod';
   port: number;
+  version: string;
   approvers: ApproverPolicy;
   recipients: RecipientPolicy;
   invoiceFilePrefixes: readonly string[];
@@ -52,6 +54,14 @@ const blankToUndefined = (value: unknown): unknown =>
 const common = {
   // 0 なら、空いているポートを OS が選ぶ（テストで使う）
   PORT: z.preprocess(blankToUndefined, z.coerce.number().int().min(0).max(MAX_PORT).default(DEFAULT_PORT)),
+  // イメージを作るときに埋め込む commit の SHA。手元では付かない
+  APP_VERSION: z.preprocess(
+    blankToUndefined,
+    z
+      .string()
+      .regex(/^[0-9a-f]{40}$/)
+      .default(UNKNOWN_VERSION)
+  ),
   APPROVER_USER_IDS: approvers,
   INVOICE_FILE_PREFIXES: list(z.string().regex(/^[A-Z]+$/))
 };
@@ -60,10 +70,10 @@ const envSchema = z.discriminatedUnion('APP_ENV', [
   z.object({ APP_ENV: z.literal('dev'), ALLOWED_RECIPIENT_EMAILS: allowlist, ...common }),
   z.object({
     APP_ENV: z.literal('prod'),
-    ALLOWED_RECIPIENT_EMAILS: z.preprocess(
-      blankToUndefined,
-      allowlist.optional().transform((policy): RecipientPolicy => policy ?? { kind: 'unrestricted' })
-    ),
+    // 制限なしは、変数が未設定のときだけ。あるのに空（空白・コンマだけを含む）なら起動しない
+    ALLOWED_RECIPIENT_EMAILS: allowlist
+      .optional()
+      .transform((policy): RecipientPolicy => policy ?? { kind: 'unrestricted' }),
     ...common
   })
 ]);
@@ -71,8 +81,9 @@ const envSchema = z.discriminatedUnion('APP_ENV', [
 const REQUIREMENTS: Readonly<Record<string, string>> = {
   APP_ENV: 'must be "dev" or "prod"',
   PORT: 'must be a port number',
+  APP_VERSION: 'must be a full commit SHA',
   APPROVER_USER_IDS: 'must list one or more Slack user IDs, or be "*" to allow everyone',
-  ALLOWED_RECIPIENT_EMAILS: 'must list one or more email addresses (may be empty only when APP_ENV is "prod")',
+  ALLOWED_RECIPIENT_EMAILS: 'must list one or more email addresses (may be unset only when APP_ENV is "prod")',
   INVOICE_FILE_PREFIXES: 'must list one or more prefixes of uppercase letters'
 };
 
@@ -86,6 +97,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   return {
     appEnv: data.APP_ENV,
     port: data.PORT,
+    version: data.APP_VERSION,
     approvers: data.APPROVER_USER_IDS,
     recipients: data.ALLOWED_RECIPIENT_EMAILS,
     invoiceFilePrefixes: data.INVOICE_FILE_PREFIXES

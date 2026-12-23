@@ -14,7 +14,7 @@ process.on('unhandledRejection', exitOnCrash);
 
 function start(): void {
   const config = loadConfig(process.env);
-  const server = createApp(logger).listen(config.port, error => {
+  const server = createApp(logger, config.version).listen(config.port, error => {
     if (error) return exitOnCrash(error);
     logger.info('server.started', {
       appEnv: config.appEnv,

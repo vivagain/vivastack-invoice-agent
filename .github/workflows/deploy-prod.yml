@@ -1,0 +1,51 @@
+---
+name: Deploy to prod
+
+# Start it on a tag: gh workflow run deploy-prod.yml --ref v1.0.0 -f confirm=prod
+# The first job, `confirm`, fails unless the input is "prod" (the other jobs wait for it).
+# It only prevents a slip of the hand. The controls are in deploy.yml on main and in GCP,
+# because this file can be edited on the tag. It does not check the ref, so that GCP refuses it.
+"on":
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type "prod" to deploy to prod
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-prod-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  confirm:
+    name: Confirm
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Stop unless the input is "prod"
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [ "$CONFIRM" != prod ]; then
+            echo "::error::Type \"prod\" in confirm to deploy to prod."
+            exit 1
+          fi
+
+  check:
+    needs: confirm
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: check
+    permissions:
+      contents: read
+      id-token: write
+    # @main, not ./: GCP accepts only the version on main
+    uses: vivagain/vivastack-invoice-agent/.github/workflows/deploy.yml@main
+    with:
+      environment: prod
