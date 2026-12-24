@@ -104,7 +104,7 @@ run "dev_service_settings" {
       GCP_PROJECT_ID         = "vivastack-invoice-dev-000000"
       GCP_REGION             = "asia-northeast1"
       GEMINI_MODEL           = "gemini-3.5-flash-lite"
-      INVOICE_FILE_PREFIXES  = "VS,VG"
+      INVOICE_FILE_PREFIXES  = "VS"
       SERVICE_URL            = "https://vivastack-invoice-dev-app-123456789012.asia-northeast1.run.app"
       SHARE_TTL_DAYS         = "30"
       TASKS_INVOKER_SA_EMAIL = google_service_account.tasks.email
