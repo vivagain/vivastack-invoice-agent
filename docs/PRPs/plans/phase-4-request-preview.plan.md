@@ -265,7 +265,7 @@ Slack の許可チャンネルでの `@viva-worker` メンションを受け付�
 | 2 | 3, 4 | 起動設定検証（15 項目）・プロジェクト ID 照合・`/internal/*` OIDC ガード・暫定 `/internal/tasks/prepare`・`ci.yml` | 325 行・9 ファイル（lockfile 除く） | `feat/phase-4-s2` | complete | #16 |
 | 3 | 5, 6 | `/slack/events`（Bolt 安全ロガー・署名・チャンネル制限）・`slack_events` 排他リース・Cloud Tasks 登録・`SIGTERM` close | 290 行・6 ファイル（lockfile 除く） | `feat/phase-4-s3` | complete | #17 |
 | 4 | 7, 8 | 抽出プロンプト YAML・`Dockerfile` 同梱・純粋ドメイン 4 モジュール（ファイル名/年月・顧客照合・PDF マッチング・プレビュー/案内文） | 547 行・6 ファイル | `feat/phase-4-s4` | complete | #19 |
-| 5 | 9, 10 | Gemini・Sheets・Slack 投稿・`prepare` リーストークン/`POST_UNKNOWN`・エラー分類・聞き返し経路の本配線 | 479 行・8 ファイル（lockfile 除く） | `feat/phase-4-s5` | pending | - |
+| 5 | 9, 10 | Gemini・Sheets・Slack 投稿・`prepare` リーストークン/`POST_UNKNOWN`・エラー分類・聞き返し経路の本配線 | 479 行・8 ファイル（lockfile 除く） | `feat/phase-4-s5` | in-progress | - |
 | 6 | 11, 12 | Drive PDF 検索・`file_states` Zod/履歴警告・前月未送信/不明案内・`approval_requests`（`POSTING`→`PENDING`）・プレビュー投稿完成 | 250 行・4 ファイル | `feat/phase-4-s6` | pending | - |
 | 7 | 13, 14 | `promptfoo` 評価（28 件）・`.gitignore`・`slack/manifest.dev.yaml`・`dev` 実機受入と記録（受入スライス） | 213 行・4 ファイル | `feat/phase-4-s7` | pending | - |
 
