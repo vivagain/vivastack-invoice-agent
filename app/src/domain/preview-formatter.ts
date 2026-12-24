@@ -237,6 +237,9 @@ ${sig}`;
   return { subject, body };
 }
 
+/** 1 行の見出しに入れる値の改行・タブ類（U+2028・U+2029 を含む）を空白にし、偽の行を作らせない。 */
+const toSingleLine = (value: string): string => value.replace(/[\r\n\t\v\f\u0085\u2028\u2029]/g, ' ');
+
 function formatFileLine(file: FilePreviewState): string {
   const url = sanitizeDriveUrl(file.webViewLink);
   const name = url ? `<${url}|${escapeMrkdwn(file.fileName)}>` : escapeMrkdwn(file.fileName);
@@ -247,8 +250,9 @@ function formatFileLine(file: FilePreviewState): string {
       `  ⚠️ 送信済み（前回送信: ${escapeMrkdwn(file.lastSentAtJst ?? '不明')} / 共有状態: ${file.shareStatus ?? '不明'}${exp}）`
     );
   } else if (file.lastSendStatus === 'SEND_UNKNOWN') {
+    const exp = file.shareExpiresAt ? ` / 期限: ${escapeMrkdwn(file.shareExpiresAt)}` : '';
     warnings.push(
-      '  ⚠️ 送信結果不明（送信済みの可能性があります。送信元 Gmail の「送信済み」を確認してから承認してください）'
+      `  ⚠️ 送信結果不明（送信済みの可能性があります。送信元 Gmail の「送信済み」を確認してから承認してください / 共有状態: ${file.shareStatus ?? '不明'}${exp}）`
     );
   }
   if (file.shareStatus === 'REVOKE_FAILED') warnings.push('  🚨 前回の共有解除に失敗しています（REVOKE_FAILED）');
@@ -265,7 +269,7 @@ export function buildPreviewMessage(input: PreviewMessageInput): SlackMessagePay
   const email = buildEmailPreview(input);
   const toLine = formatAddressLines('To', input.customer.toEmails.map(escapeMrkdwn));
   const ccLine = formatAddressLines('CC', input.customer.ccEmails.map(escapeMrkdwn));
-  const contactName = input.customer.contactName.trim();
+  const contactName = toSingleLine(input.customer.contactName).trim();
   const contact = contactName ? `（${escapeMrkdwn(contactName)} 様）` : '';
   const requester = SLACK_USER_ID_RE.test(input.requestedBy)
     ? `<@${input.requestedBy}>`
@@ -273,7 +277,7 @@ export function buildPreviewMessage(input: PreviewMessageInput): SlackMessagePay
   const header = [
     '*請求書送信の承認プレビュー*',
     `申請者: ${requester}`,
-    `取引先: ${escapeMrkdwn(input.customer.companyName)}（\`${escapeInlineCode(input.customer.customerId)}\`）${contact}`,
+    `取引先: ${escapeMrkdwn(toSingleLine(input.customer.companyName))}（\`${escapeInlineCode(input.customer.customerId)}\`）${contact}`,
     `対象月: ${jpYm(input.targetMonth)}`,
     toLine,
     ccLine,

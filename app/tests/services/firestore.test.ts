@@ -1,59 +1,14 @@
-import { type Firestore, Timestamp } from '@google-cloud/firestore';
+import { Timestamp } from '@google-cloud/firestore';
 import { describe, expect, test, vi } from 'vitest';
-import { createEventStore, createPrepareStore, LeaseLostError } from '../../src/services/firestore.ts';
-
-type StoredDoc = Record<string, unknown>;
-
-function createFakeFirestore(initialDocs: Record<string, StoredDoc> = {}, options: { txDelayMs?: number } = {}) {
-  const docs = new Map<string, StoredDoc>(Object.entries(initialDocs).map(([k, v]) => [k, { ...v }]));
-  const terminate = vi.fn(async () => {});
-  const txOptionsHistory: unknown[] = [];
-
-  const makeDocRef = (path: string) => ({ path });
-
-  const db = {
-    collection: (name: string) => ({
-      doc: (id: string) => makeDocRef(`${name}/${id}`)
-    }),
-    runTransaction: async <T>(fn: (tx: unknown) => Promise<T>, txOptions?: unknown): Promise<T> => {
-      txOptionsHistory.push(txOptions);
-      if (options.txDelayMs !== undefined) {
-        await new Promise(resolve => setTimeout(resolve, options.txDelayMs));
-      }
-      const staged = new Map<string, StoredDoc>();
-      const tx = {
-        get: async (ref: { path: string }) => {
-          const data = docs.get(ref.path);
-          return {
-            exists: data !== undefined,
-            data: () => (data ? { ...data } : undefined)
-          };
-        },
-        set: (ref: { path: string }, data: StoredDoc) => {
-          staged.set(ref.path, { ...data });
-        },
-        update: (ref: { path: string }, patch: StoredDoc) => {
-          const current = staged.get(ref.path) ?? docs.get(ref.path);
-          if (!current) throw new Error(`NOT_FOUND: ${ref.path}`);
-          staged.set(ref.path, { ...current, ...patch });
-        }
-      };
-      const result = await fn(tx);
-      for (const [key, value] of staged.entries()) {
-        docs.set(key, value);
-      }
-      return result;
-    },
-    terminate
-  };
-
-  return {
-    db: db as unknown as Firestore,
-    docs,
-    terminate,
-    txOptionsHistory
-  };
-}
+import {
+  type ApprovalRequestDraft,
+  createApprovalStore,
+  createEventStore,
+  createPrepareStore,
+  FileStateSchemaError,
+  LeaseLostError
+} from '../../src/services/firestore.ts';
+import { createFakeFirestore } from '../fake-firestore.ts';
 
 describe('createEventStore (slack_events)', () => {
   const NOW = new Date('2026-12-24T01:00:00.000Z');
@@ -494,5 +449,330 @@ describe('createPrepareStore (prepare lease & POST_UNKNOWN)', () => {
 
     await expect(store.markPostAttempted('EvMissing', 'tok')).rejects.toBeInstanceOf(LeaseLostError);
     await expect(store.markPrepareDone('EvMissing', 'tok')).rejects.toBeInstanceOf(LeaseLostError);
+  });
+});
+
+describe('createApprovalStore (file_states / approval_requests)', () => {
+  const NOW = new Date('2026-12-24T01:00:00.000Z');
+  const RUNNING_EVENT = {
+    eventId: 'Ev9',
+    prepareState: 'RUNNING',
+    prepareLeaseToken: 'L1',
+    prepareLeaseUntil: Timestamp.fromDate(new Date('2026-12-24T01:04:00.000Z')),
+    postAttempted: false
+  };
+  const DRAFT: ApprovalRequestDraft = {
+    requestId: 'Ev9',
+    eventId: 'Ev9',
+    channelId: 'C0000001',
+    threadTs: '1700000000.000100',
+    requestedBy: 'U0000001',
+    customer: {
+      customerId: 'CLS',
+      companyName: 'Example Co',
+      contactName: 'Taro',
+      toEmails: ['to@example.com'],
+      ccEmails: []
+    },
+    targetMonth: '2026-10',
+    files: [
+      {
+        fileId: 'f1',
+        fileName: 'VS26-1031-01_CLS.pdf',
+        webViewLink: 'https://drive.google.com/file/d/f1/view',
+        alreadySent: false,
+        lastSentAt: null,
+        lastSendStatus: null,
+        shareStatus: 'PRIVATE',
+        shareExpiresAt: null
+      }
+    ],
+    previewEstimatedExpiresAt: '2027-01-23'
+  };
+  const validFileState = {
+    fileId: 'f1',
+    fileName: 'VS26-1031-01_CLS.pdf',
+    lastSentAt: Timestamp.fromDate(new Date('2026-11-01T00:00:00.000Z')),
+    lastSendStatus: 'SENT',
+    shareStatus: 'REVOKE_FAILED',
+    shareExpiresAt: '2026-12-01',
+    revokedAt: null,
+    lastRequestId: 'Prev1'
+  };
+
+  test('getFileStates makes no Firestore call for an empty list', async () => {
+    const { db, getAllCalls } = createFakeFirestore();
+
+    const states = await createApprovalStore(db, () => NOW).getFileStates([]);
+
+    expect(states.size).toBe(0);
+    expect(getAllCalls).toEqual([]);
+  });
+
+  test('getFileStates reads unique ids in one batch and returns only existing documents', async () => {
+    const { db, getAllCalls } = createFakeFirestore({ 'file_states/f1': validFileState });
+
+    const states = await createApprovalStore(db, () => NOW).getFileStates(['f1', 'f2', 'f1']);
+
+    expect(getAllCalls).toEqual([['file_states/f1', 'file_states/f2']]);
+    expect([...states.keys()]).toEqual(['f1']);
+    expect(states.get('f1')).toMatchObject({ lastSendStatus: 'SENT', shareStatus: 'REVOKE_FAILED' });
+  });
+
+  test.each([
+    ['unknown lastSendStatus', { ...validFileState, lastSendStatus: 'MAYBE' }],
+    ['unknown shareStatus', { ...validFileState, shareStatus: 'OPEN' }],
+    ['non-Timestamp lastSentAt', { ...validFileState, lastSentAt: '2026-11-01' }],
+    ['non-JST-date shareExpiresAt', { ...validFileState, shareExpiresAt: '2026/12/01' }],
+    ['non-existent shareExpiresAt', { ...validFileState, shareExpiresAt: '2026-02-30' }],
+    ['fileId differing from the document id', { ...validFileState, fileId: 'f2' }],
+    ['missing shareStatus', { ...validFileState, shareStatus: undefined }]
+  ])('getFileStates fails closed with FileStateSchemaError on %s', async (_name, doc) => {
+    const { db } = createFakeFirestore({ 'file_states/f1': doc });
+
+    await expect(createApprovalStore(db, () => NOW).getFileStates(['f1'])).rejects.toBeInstanceOf(FileStateSchemaError);
+  });
+
+  test('getFileStates rejects unsafe Drive file ids without reading Firestore', async () => {
+    const { db, getAllCalls } = createFakeFirestore();
+
+    await expect(createApprovalStore(db, () => NOW).getFileStates(['a/b'])).rejects.toBeInstanceOf(
+      FileStateSchemaError
+    );
+    expect(getAllCalls).toEqual([]);
+  });
+
+  test('getFileStates times out instead of hanging', async () => {
+    const { db } = createFakeFirestore();
+    (db as unknown as { getAll: () => Promise<never> }).getAll = () => new Promise(() => {});
+
+    await expect(
+      createApprovalStore(db, { clock: () => NOW, transactionTimeoutMs: 10 }).getFileStates(['f1'])
+    ).rejects.toThrow(/timeout/i);
+  });
+
+  test('beginApprovalPosting creates a POSTING request and sets postAttempted atomically', async () => {
+    const { db, docs } = createFakeFirestore({ 'slack_events/Ev9': RUNNING_EVENT });
+
+    await createApprovalStore(db, () => NOW).beginApprovalPosting({
+      eventId: 'Ev9',
+      leaseToken: 'L1',
+      request: DRAFT
+    });
+
+    const request = docs.get('approval_requests/Ev9');
+    expect(request).toMatchObject({
+      requestId: 'Ev9',
+      eventId: 'Ev9',
+      status: 'POSTING',
+      previewMessageTs: null,
+      approvedBy: null,
+      targetMonth: '2026-10',
+      previewEstimatedExpiresAt: '2027-01-23'
+    });
+    expect((request?.createdAt as Timestamp | undefined)?.toDate()).toEqual(NOW);
+    expect((request?.expiresAt as Timestamp | undefined)?.toDate()).toEqual(new Date('2026-12-27T01:00:00.000Z'));
+    expect(docs.get('slack_events/Ev9')).toMatchObject({ postAttempted: true, prepareState: 'RUNNING' });
+  });
+
+  test.each([
+    ['lease token mismatch', { ...RUNNING_EVENT, prepareLeaseToken: 'other' }],
+    ['postAttempted already true', { ...RUNNING_EVENT, postAttempted: true }],
+    ['not RUNNING', { ...RUNNING_EVENT, prepareState: 'POST_UNKNOWN' }]
+  ])('beginApprovalPosting throws LeaseLostError and writes nothing on %s', async (_name, event) => {
+    const { db, docs } = createFakeFirestore({ 'slack_events/Ev9': event });
+
+    await expect(
+      createApprovalStore(db, () => NOW).beginApprovalPosting({ eventId: 'Ev9', leaseToken: 'L1', request: DRAFT })
+    ).rejects.toBeInstanceOf(LeaseLostError);
+
+    expect(docs.has('approval_requests/Ev9')).toBe(false);
+    expect(docs.get('slack_events/Ev9')).toEqual(event);
+  });
+
+  test('beginApprovalPosting overwrites a leftover POSTING request when a retry follows a definite rejection', async () => {
+    const leftover = { ...DRAFT, status: 'POSTING', previewMessageTs: null, threadTs: '1.1' };
+    const { db, docs } = createFakeFirestore({ 'slack_events/Ev9': RUNNING_EVENT, 'approval_requests/Ev9': leftover });
+
+    await createApprovalStore(db, () => NOW).beginApprovalPosting({ eventId: 'Ev9', leaseToken: 'L1', request: DRAFT });
+
+    expect(docs.get('approval_requests/Ev9')).toMatchObject({ status: 'POSTING', threadTs: '1700000000.000100' });
+  });
+
+  test('beginApprovalPosting never overwrites a request that already left POSTING', async () => {
+    const pending = { ...DRAFT, status: 'PENDING', previewMessageTs: '1700000001.000100' };
+    const { db, docs } = createFakeFirestore({ 'slack_events/Ev9': RUNNING_EVENT, 'approval_requests/Ev9': pending });
+
+    await expect(
+      createApprovalStore(db, () => NOW).beginApprovalPosting({ eventId: 'Ev9', leaseToken: 'L1', request: DRAFT })
+    ).rejects.toBeInstanceOf(LeaseLostError);
+
+    expect(docs.get('approval_requests/Ev9')).toEqual(pending);
+    expect(docs.get('slack_events/Ev9')).toEqual(RUNNING_EVENT);
+  });
+
+  test('beginApprovalPosting rejects a request whose ids differ from the Slack event id', async () => {
+    const { db, docs } = createFakeFirestore({ 'slack_events/Ev9': RUNNING_EVENT });
+
+    await expect(
+      createApprovalStore(db, () => NOW).beginApprovalPosting({
+        eventId: 'Ev9',
+        leaseToken: 'L1',
+        request: { ...DRAFT, requestId: 'Other' }
+      })
+    ).rejects.toThrow(/must equal/);
+    expect(docs.has('approval_requests/Other')).toBe(false);
+  });
+
+  test.each([
+    ['targetMonth with month 13', { targetMonth: '2026-13' }],
+    ['targetMonth with month 00', { targetMonth: '2026-00' }],
+    ['non-existent previewEstimatedExpiresAt', { previewEstimatedExpiresAt: '2027-02-30' }]
+  ])('beginApprovalPosting rejects %s and writes nothing', async (_name, patch) => {
+    const { db, docs } = createFakeFirestore({ 'slack_events/Ev9': RUNNING_EVENT });
+
+    await expect(
+      createApprovalStore(db, () => NOW).beginApprovalPosting({
+        eventId: 'Ev9',
+        leaseToken: 'L1',
+        request: { ...DRAFT, ...patch }
+      })
+    ).rejects.toThrow();
+    expect(docs.has('approval_requests/Ev9')).toBe(false);
+    expect(docs.get('slack_events/Ev9')).toEqual(RUNNING_EVENT);
+  });
+
+  test('beginApprovalPosting rejects a request id that is not a safe document id', async () => {
+    const { db } = createFakeFirestore({ 'slack_events/Ev9': RUNNING_EVENT });
+
+    await expect(
+      createApprovalStore(db, () => NOW).beginApprovalPosting({
+        eventId: '__bad__',
+        leaseToken: 'L1',
+        request: { ...DRAFT, requestId: '__bad__', eventId: '__bad__' }
+      })
+    ).rejects.toThrow(/Invalid eventId/);
+  });
+
+  test('saveApprovalPreview moves the request to PENDING and the event to DONE in one transaction', async () => {
+    const posting = { ...DRAFT, status: 'POSTING', previewMessageTs: null };
+    const { db, docs } = createFakeFirestore({
+      'slack_events/Ev9': { ...RUNNING_EVENT, postAttempted: true },
+      'approval_requests/Ev9': posting
+    });
+
+    await createApprovalStore(db, () => NOW).saveApprovalPreview({
+      eventId: 'Ev9',
+      leaseToken: 'L1',
+      requestId: 'Ev9',
+      previewMessageTs: '1700000001.000100'
+    });
+
+    expect(docs.get('approval_requests/Ev9')).toMatchObject({
+      status: 'PENDING',
+      previewMessageTs: '1700000001.000100'
+    });
+    expect(docs.get('slack_events/Ev9')).toMatchObject({
+      prepareState: 'DONE',
+      prepareLeaseToken: null,
+      prepareLeaseUntil: null,
+      replyMessageTs: '1700000001.000100',
+      postAttempted: true
+    });
+  });
+
+  test.each([
+    ['lease token mismatch', { ...RUNNING_EVENT, postAttempted: true, prepareLeaseToken: 'other' }, 'POSTING'],
+    ['request not POSTING', { ...RUNNING_EVENT, postAttempted: true }, 'PENDING']
+  ])('saveApprovalPreview throws LeaseLostError and changes nothing on %s', async (_name, event, status) => {
+    const request = { ...DRAFT, status, previewMessageTs: null };
+    const { db, docs } = createFakeFirestore({ 'slack_events/Ev9': event, 'approval_requests/Ev9': request });
+
+    await expect(
+      createApprovalStore(db, () => NOW).saveApprovalPreview({
+        eventId: 'Ev9',
+        leaseToken: 'L1',
+        requestId: 'Ev9',
+        previewMessageTs: '1700000001.000100'
+      })
+    ).rejects.toBeInstanceOf(LeaseLostError);
+
+    expect(docs.get('approval_requests/Ev9')).toEqual(request);
+    expect(docs.get('slack_events/Ev9')).toEqual(event);
+  });
+
+  test('saveApprovalPreview throws LeaseLostError when either document is missing', async () => {
+    const { db } = createFakeFirestore({ 'slack_events/Ev9': { ...RUNNING_EVENT, postAttempted: true } });
+
+    await expect(
+      createApprovalStore(db, () => NOW).saveApprovalPreview({
+        eventId: 'Ev9',
+        leaseToken: 'L1',
+        requestId: 'Ev9',
+        previewMessageTs: '1700000001.000100'
+      })
+    ).rejects.toBeInstanceOf(LeaseLostError);
+  });
+
+  describe('saveApprovalPreview idempotency (a timed-out first attempt may still have committed)', () => {
+    const TS = '1700000001.000100';
+    const saved = () => ({
+      'slack_events/Ev9': {
+        ...RUNNING_EVENT,
+        postAttempted: true,
+        prepareState: 'DONE',
+        prepareLeaseToken: null,
+        prepareLeaseUntil: null,
+        replyMessageTs: TS
+      },
+      'approval_requests/Ev9': { ...DRAFT, status: 'PENDING', previewMessageTs: TS }
+    });
+    const save = (db: Parameters<typeof createApprovalStore>[0], previewMessageTs = TS) =>
+      createApprovalStore(db, () => NOW).saveApprovalPreview({
+        eventId: 'Ev9',
+        leaseToken: 'L1',
+        requestId: 'Ev9',
+        previewMessageTs
+      });
+
+    test('succeeds without writing when the same preview ts is already saved', async () => {
+      const { db, docs } = createFakeFirestore(saved());
+      const before = structuredClone([...docs.entries()]);
+
+      await expect(save(db)).resolves.toBeUndefined();
+
+      expect([...docs.entries()]).toEqual(before);
+    });
+
+    test.each([
+      ['a different ts is requested', saved(), '1700000009.000900'],
+      [
+        'the event holds a different reply ts',
+        { ...saved(), 'slack_events/Ev9': { ...saved()['slack_events/Ev9'], replyMessageTs: 'other' } },
+        TS
+      ],
+      [
+        'the request holds a different preview ts',
+        { ...saved(), 'approval_requests/Ev9': { ...DRAFT, status: 'PENDING', previewMessageTs: 'other' } },
+        TS
+      ],
+      [
+        'the request is no longer PENDING',
+        { ...saved(), 'approval_requests/Ev9': { ...DRAFT, status: 'PROCESSING', previewMessageTs: TS } },
+        TS
+      ],
+      [
+        'the event is not DONE',
+        { ...saved(), 'slack_events/Ev9': { ...saved()['slack_events/Ev9'], prepareState: 'TERMINAL_FAILED' } },
+        TS
+      ]
+    ])('still throws LeaseLostError when %s', async (_name, initial, ts) => {
+      const { db, docs } = createFakeFirestore(initial);
+      const before = structuredClone([...docs.entries()]);
+
+      await expect(save(db, ts)).rejects.toBeInstanceOf(LeaseLostError);
+
+      expect([...docs.entries()]).toEqual(before);
+    });
   });
 });

@@ -138,6 +138,53 @@ describe('buildPreviewMessage', () => {
     expect(serialized).toContain('https://drive.google.com/file/d/f2/view');
   });
 
+  it.each([
+    ['LF', 'A社\nTo: ok@example.com'],
+    ['CRLF', 'A社\r\nTo: ok@example.com'],
+    ['U+2028', 'A社\u2028To: ok@example.com'],
+    ['U+2029', 'A社\u2029To: ok@example.com'],
+    ['tab', 'A社\tTo: ok@example.com']
+  ])('R1-9: a %s in the company or contact name cannot forge a header line', (_name, hostile) => {
+    const msg = buildPreviewMessage({
+      ...basePreviewInput,
+      customer: { ...basePreviewInput.customer, companyName: hostile, contactName: hostile }
+    });
+
+    const header = JSON.stringify(msg.blocks[0]);
+    const text = (msg.blocks[0] as { text: { text: string } }).text.text;
+    expect(text.split(/[\n\r\u2028\u2029]/).filter(line => line.startsWith('To:'))).toHaveLength(1);
+    expect(text.split('\n').filter(line => line.startsWith('取引先:'))).toHaveLength(1);
+    expect(header).toMatch(/A社 {1,2}To: ok@example\.com/);
+    expect(header).not.toContain('\\t');
+  });
+
+  it.each([
+    ['PUBLIC', '2026-11-30', '共有状態: PUBLIC / 期限: 2026-11-30'],
+    ['PRIVATE', null, '共有状態: PRIVATE']
+  ] as const)(
+    'R1-10: SEND_UNKNOWN also shows the share status (%s) and expiry like SENT',
+    (shareStatus, expires, shown) => {
+      const msg = buildPreviewMessage({
+        ...basePreviewInput,
+        files: [
+          {
+            fileId: 'f1',
+            fileName: 'VS26-0731-01_CLS.pdf',
+            lastSentAtJst: null,
+            lastSendStatus: 'SEND_UNKNOWN',
+            shareStatus,
+            shareExpiresAt: expires
+          }
+        ]
+      });
+
+      const serialized = JSON.stringify(msg.blocks);
+      expect(serialized).toContain('送信結果不明（送信済みの可能性があります');
+      expect(serialized).toContain(shown);
+      if (expires === null) expect(serialized).not.toContain('期限:');
+    }
+  );
+
   it('escapes mrkdwn in customer fields, signature, and keeps blocks <= 50 and section text <= 3000', () => {
     const manyFiles = Array.from({ length: 80 }, (_, idx) => ({
       fileId: `f-${idx}`,

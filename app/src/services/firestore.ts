@@ -1,10 +1,12 @@
 /**
  * @module services/firestore
  * Firestore 上の `slack_events` コレクションを用いたイベント重複排除、エンキューリース管理、
- * および `prepare` タスク実行リース・`postAttempted` / `POST_UNKNOWN` 管理を提供する。
+ * `prepare` タスク実行リース・`postAttempted` / `POST_UNKNOWN` 管理、および Phase 5・6 と共有する
+ * `file_states`・`approval_requests` の契約（Zod スキーマとストア）を提供する。
  */
 import { randomUUID } from 'node:crypto';
-import { Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
+import { type DocumentSnapshot, Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
+import { z } from 'zod';
 
 const SLACK_EVENTS_COLLECTION = 'slack_events';
 const ENQUEUE_LEASE_TTL_MS = 30_000;
@@ -14,6 +16,10 @@ const TRANSACTION_MAX_ATTEMPTS = 2;
 const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const FIRESTORE_RESERVED_ID_PATTERN = /^__.*__$/;
 const TERMINAL_PREPARE_STATES = new Set(['DONE', 'TERMINAL_FAILED', 'POST_UNKNOWN']);
+const FILE_STATES_COLLECTION = 'file_states';
+const APPROVAL_REQUESTS_COLLECTION = 'approval_requests';
+const APPROVAL_TTL_MS = 72 * 60 * 60 * 1000;
+const DRIVE_FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** `prepare` リーストークン不一致または状態競合を表すエラー。 */
 export class LeaseLostError extends Error {
@@ -127,22 +133,26 @@ function isLeaseActive(leaseUntil: unknown, now: Date): boolean {
   return untilMs !== undefined && now.getTime() < untilMs;
 }
 
-async function runTransactionWithTimeout<T>(
+async function withTimeout<T>(timeoutMs: number, operation: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('Firestore operation timeout'));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([operation, timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function runTransactionWithTimeout<T>(
   db: Firestore,
   timeoutMs: number,
   fn: (tx: Transaction) => Promise<T>
 ): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error('Firestore transaction timeout'));
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([db.runTransaction(fn, { maxAttempts: TRANSACTION_MAX_ATTEMPTS }), timeoutPromise]);
-  } finally {
-    clearTimeout(timer);
-  }
+  return withTimeout(timeoutMs, db.runTransaction(fn, { maxAttempts: TRANSACTION_MAX_ATTEMPTS }));
 }
 
 function resolveStoreConfig(clockOrOptions?: (() => Date) | EventStoreOptions): {
@@ -394,4 +404,239 @@ export function createPrepareStore(db: Firestore, clockOrOptions?: (() => Date) 
         updatedAt: nowTs
       }))
   };
+}
+
+/** `file_states` の文書が契約（{@link FileStateSchema}）に合わない、または Drive ファイル ID が不正なことを表すエラー。値は含めない。 */
+export class FileStateSchemaError extends Error {
+  constructor() {
+    super('Invalid file_states document');
+    this.name = 'FileStateSchemaError';
+  }
+}
+
+/** 実在する日付だけを通す JST の `YYYY-MM-DD`。 */
+const jstDateString = z.iso.date();
+/** 月が 01〜12 の `YYYY-MM`。 */
+const yearMonthString = z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])$/);
+const shareStatusSchema = z.enum(['PRIVATE', 'PUBLIC', 'REVOKED', 'REVOKE_FAILED']);
+const sendStatusSchema = z.enum(['SENT', 'SEND_UNKNOWN']);
+const timestampSchema = z.instanceof(Timestamp);
+
+/**
+ * `file_states/{driveFileId}` の正本契約（Phase 5・6 が更新、Phase 4 は読み取りのみ）。
+ * 瞬時は Firestore `Timestamp`、期限日は JST `YYYY-MM-DD` 文字列。
+ * Phase 5 不変条件: 送信前に失敗した再送では `lastSentAt`・`lastSendStatus`・`shareStatus`・`shareExpiresAt` を上書きしない。
+ */
+export const FileStateSchema = z.object({
+  fileId: z.string(),
+  fileName: z.string(),
+  lastSentAt: timestampSchema.nullable(),
+  lastSendStatus: sendStatusSchema.nullable(),
+  shareStatus: shareStatusSchema,
+  shareExpiresAt: jstDateString.nullable(),
+  revokedAt: timestampSchema.nullable(),
+  lastRequestId: z.string().nullable()
+});
+
+/** 検証済みの `file_states` 文書。 */
+export type FileState = z.infer<typeof FileStateSchema>;
+
+/**
+ * `approval_requests/{requestId}`（`requestId === eventId`）の正本契約。
+ * Phase 5・6 が承認・失効の対象にするのは `PENDING` のみ。`POSTING` は Slack 投稿の前に作り、投稿の確定後に `PENDING` へ進める。
+ * `files[].alreadySent` は `lastSendStatus` が `null` でない（`SENT` または結果不明の `SEND_UNKNOWN`）ときに `true`。
+ */
+export const ApprovalRequestSchema = z.object({
+  requestId: z.string(),
+  eventId: z.string(),
+  channelId: z.string(),
+  threadTs: z.string(),
+  previewMessageTs: z.string().nullable(),
+  requestedBy: z.string(),
+  approvedBy: z.string().nullable(),
+  status: z.enum(['POSTING', 'PENDING', 'PROCESSING', 'SENT', 'REJECTED', 'FAILED', 'EXPIRED', 'SEND_UNKNOWN']),
+  customer: z.object({
+    customerId: z.string(),
+    companyName: z.string(),
+    contactName: z.string(),
+    toEmails: z.array(z.string()),
+    ccEmails: z.array(z.string())
+  }),
+  targetMonth: yearMonthString,
+  files: z.array(
+    z.object({
+      fileId: z.string(),
+      fileName: z.string(),
+      webViewLink: z.string().nullable(),
+      alreadySent: z.boolean(),
+      lastSentAt: timestampSchema.nullable(),
+      lastSendStatus: sendStatusSchema.nullable(),
+      shareStatus: shareStatusSchema,
+      shareExpiresAt: jstDateString.nullable()
+    })
+  ),
+  previewEstimatedExpiresAt: jstDateString,
+  createdAt: timestampSchema,
+  expiresAt: timestampSchema,
+  updatedAt: timestampSchema
+});
+
+/** 検証済みの `approval_requests` 文書。 */
+export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
+
+/** {@link ApprovalStore.beginApprovalPosting} に渡す、ストアが状態・時刻を補う前の承認依頼。 */
+export type ApprovalRequestDraft = Omit<
+  ApprovalRequest,
+  'status' | 'previewMessageTs' | 'approvedBy' | 'createdAt' | 'expiresAt' | 'updatedAt'
+>;
+
+/** 送信履歴の参照と、承認依頼の投稿前後の保存を行うストア。更新はすべて `prepare` 実行リースを検証する。 */
+export type ApprovalStore = Readonly<{
+  /**
+   * `file_states` を一括取得して Zod 検証する。存在しない文書は結果に含めない。空配列は通信しない。
+   *
+   * @param fileIds - Drive ファイル ID（重複は除く）。
+   * @returns ファイル ID をキーとする検証済み文書。
+   * @throws {FileStateSchemaError} ID が不正、または文書が契約に合わない場合（フェイルクローズ）。
+   * @throws {Error} タイムアウトまたは Firestore 通信失敗時。
+   */
+  getFileStates: (fileIds: readonly string[]) => Promise<ReadonlyMap<string, FileState>>;
+  /**
+   * Slack 投稿の直前に、`POSTING` の承認依頼を作り同時に `postAttempted: true` を設定する（トランザクション）。
+   * 前回の確定拒否で残った `POSTING` 文書は上書きする。
+   *
+   * @throws {LeaseLostError} リース不一致・`postAttempted` が既に `true`・既存文書が `POSTING` 以外の場合（何も書かない）。
+   */
+  beginApprovalPosting: (params: {
+    eventId: string;
+    leaseToken: string;
+    request: ApprovalRequestDraft;
+  }) => Promise<void>;
+  /**
+   * 投稿の確定後に、承認依頼を `PENDING`（`previewMessageTs` 付き）、イベントを `DONE` に同時に更新する（トランザクション）。
+   * 冪等：時間切れで結果が不明だった前回の試行がコミット済みで、イベントが `DONE`・`replyMessageTs` が一致し、承認依頼が
+   * `PENDING`・`previewMessageTs` 一致のときは、何も書かずに成功とする。
+   *
+   * @throws {LeaseLostError} リース不一致・`postAttempted` が `true` でない・承認依頼が `POSTING` でない場合（何も書かない）。
+   *   保存済みでも `ts` が一致しない場合は同様に投げる。
+   */
+  saveApprovalPreview: (params: {
+    eventId: string;
+    leaseToken: string;
+    requestId: string;
+    previewMessageTs: string;
+  }) => Promise<void>;
+}>;
+
+function readHeldLease(snap: DocumentSnapshot, leaseToken: string): Record<string, unknown> {
+  const data: Record<string, unknown> = snap.data() ?? {};
+  if (!snap.exists || data.prepareState !== 'RUNNING' || data.prepareLeaseToken !== leaseToken) {
+    throw new LeaseLostError();
+  }
+  return data;
+}
+
+/**
+ * `file_states` の参照と `approval_requests` の保存を行う {@link ApprovalStore} を生成する。
+ *
+ * @param db - 使用する Firestore クライアントインスタンス。
+ * @param clockOrOptions - 現在時刻関数または {@link EventStoreOptions}。
+ * @returns {@link ApprovalStore} 実装オブジェクト。
+ */
+export function createApprovalStore(db: Firestore, clockOrOptions?: (() => Date) | EventStoreOptions): ApprovalStore {
+  const { clock, transactionTimeoutMs } = resolveStoreConfig(clockOrOptions);
+
+  const eventDoc = (eventId: string) => {
+    assertValidEventId(eventId);
+    return db.collection(SLACK_EVENTS_COLLECTION).doc(eventId);
+  };
+  const requestDoc = (requestId: string) => {
+    assertValidEventId(requestId);
+    return db.collection(APPROVAL_REQUESTS_COLLECTION).doc(requestId);
+  };
+
+  async function getFileStates(fileIds: readonly string[]): Promise<ReadonlyMap<string, FileState>> {
+    const ids = [...new Set(fileIds)];
+    const states = new Map<string, FileState>();
+    if (ids.length === 0) return states;
+    if (!ids.every(id => DRIVE_FILE_ID_PATTERN.test(id))) throw new FileStateSchemaError();
+    const refs = ids.map(id => db.collection(FILE_STATES_COLLECTION).doc(id));
+    for (const snap of await withTimeout(transactionTimeoutMs, db.getAll(...refs))) {
+      if (!snap.exists) continue;
+      const parsed = FileStateSchema.safeParse(snap.data());
+      if (!parsed.success || parsed.data.fileId !== snap.id) throw new FileStateSchemaError();
+      states.set(snap.id, parsed.data);
+    }
+    return states;
+  }
+
+  async function beginApprovalPosting(params: {
+    eventId: string;
+    leaseToken: string;
+    request: ApprovalRequestDraft;
+  }): Promise<void> {
+    const { eventId, leaseToken, request } = params;
+    if (request.requestId !== eventId || request.eventId !== eventId) {
+      throw new Error('requestId and eventId must equal the Slack event id');
+    }
+    const eventRef = eventDoc(eventId);
+    const requestRef = requestDoc(request.requestId);
+    await runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
+      const [eventSnap, requestSnap] = await Promise.all([tx.get(eventRef), tx.get(requestRef)]);
+      const event = readHeldLease(eventSnap, leaseToken);
+      if (event.postAttempted === true || (requestSnap.exists && requestSnap.data()?.status !== 'POSTING')) {
+        throw new LeaseLostError();
+      }
+      const now = clock();
+      const nowTs = Timestamp.fromDate(now);
+      tx.set(
+        requestRef,
+        ApprovalRequestSchema.parse({
+          ...request,
+          status: 'POSTING',
+          previewMessageTs: null,
+          approvedBy: null,
+          createdAt: nowTs,
+          expiresAt: Timestamp.fromMillis(now.getTime() + APPROVAL_TTL_MS),
+          updatedAt: nowTs
+        })
+      );
+      tx.update(eventRef, { postAttempted: true, updatedAt: nowTs });
+    });
+  }
+
+  async function saveApprovalPreview(params: {
+    eventId: string;
+    leaseToken: string;
+    requestId: string;
+    previewMessageTs: string;
+  }): Promise<void> {
+    const eventRef = eventDoc(params.eventId);
+    const requestRef = requestDoc(params.requestId);
+    await runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
+      const [eventSnap, requestSnap] = await Promise.all([tx.get(eventRef), tx.get(requestRef)]);
+      const saved = requestSnap.data();
+      const alreadySaved =
+        eventSnap.data()?.prepareState === 'DONE' &&
+        eventSnap.data()?.replyMessageTs === params.previewMessageTs &&
+        saved?.status === 'PENDING' &&
+        saved.previewMessageTs === params.previewMessageTs;
+      if (alreadySaved) return;
+      const event = readHeldLease(eventSnap, params.leaseToken);
+      if (event.postAttempted !== true || !requestSnap.exists || saved?.status !== 'POSTING') {
+        throw new LeaseLostError();
+      }
+      const nowTs = Timestamp.fromDate(clock());
+      tx.update(requestRef, { status: 'PENDING', previewMessageTs: params.previewMessageTs, updatedAt: nowTs });
+      tx.update(eventRef, {
+        prepareState: 'DONE',
+        prepareLeaseToken: null,
+        prepareLeaseUntil: null,
+        replyMessageTs: params.previewMessageTs,
+        updatedAt: nowTs
+      });
+    });
+  }
+
+  return { getFileStates, beginApprovalPosting, saveApprovalPreview };
 }
