@@ -25,6 +25,7 @@ Claude Code と Codex が共有する指示。Claude Code 固有の内容は CLA
 - アプリは `app/` にある（Node.js 26・pnpm・TypeScript・Express・Zod・Biome・Vitest）。ビルドの工程はなく、Node.js が TypeScript を直接動かす（`erasableSyntaxOnly`。`enum` などは使えず、import には拡張子 `.ts` を付ける）。Slack の受け口は Slack Bolt（`ExpressReceiver`）。アプリのログは `app/src/utils/logger.ts` だけを使い、`console` は使わない（NFR-06。Biome の `noConsole` で止める）。
 - Google の API は、API ごとのパッケージ（`@googleapis/drive`・`@googleapis/sheets` など）を使う。全 API 入りの `googleapis` は読み込みが重く、停止した状態からの起動が遅くなるので使わない（待機料金をかけないため、Cloud Run の最小のインスタンスは 0 のまま）。
 - コードを書くときは、言語に応じたドキュメントコメント（TypeScript / JavaScript の JSDoc、Python の docstring など）を必須とする。モジュール・公開関数・クラス・型に、役割・引数・戻り値・例外などの契約を明記する。
+- `dev` の実機での確認は、MCP（Slack・Drive・Sheets・Gmail など）やコマンドでできるものなら、ユーザーに頼まず、エージェントが自分で行う（例：`dev` の Slack チャンネルで `@viva-worker` に依頼を投稿し、プレビューとログを確かめる）。使うのは、テスト用の取引先・宛先・PDF だけにする。ユーザーに頼むのは、MCP でできない操作（Slack のボタンを押す、管理画面の設定など）だけにする。`prod` での操作と、テスト用でない宛先への送信は、必ず先に了承を得る。
 
 ## 環境構築（IaC）
 
