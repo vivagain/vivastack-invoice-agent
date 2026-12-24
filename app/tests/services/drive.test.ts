@@ -1,4 +1,4 @@
-import { google } from 'googleapis';
+import { auth, drive } from '@googleapis/drive';
 import { describe, expect, test, vi } from 'vitest';
 import {
   createDriveFolderReader,
@@ -8,14 +8,12 @@ import {
   DriveSchemaError
 } from '../../src/services/drive.ts';
 
-vi.mock('googleapis', () => ({
-  google: {
-    drive: vi.fn(() => ({ files: { list: vi.fn(async () => ({ data: { files: [] } })) } })),
-    auth: {
-      GoogleAuth: vi.fn(function GoogleAuth(this: { scopes?: unknown }, options: { scopes?: unknown }) {
-        this.scopes = options.scopes;
-      })
-    }
+vi.mock('@googleapis/drive', () => ({
+  drive: vi.fn(() => ({ files: { list: vi.fn(async () => ({ data: { files: [] } })) } })),
+  auth: {
+    GoogleAuth: vi.fn(function GoogleAuth(this: { scopes?: unknown }, options: { scopes?: unknown }) {
+      this.scopes = options.scopes;
+    })
   }
 }));
 
@@ -61,11 +59,11 @@ describe('createDriveFolderReader', () => {
   test('uses a GoogleAuth limited to the read-only scope when no client is injected', async () => {
     createDriveFolderReader({ folderId: 'F1' });
 
-    const authOptions = vi.mocked(google.auth.GoogleAuth).mock.calls.at(-1)?.[0];
+    const authOptions = vi.mocked(auth.GoogleAuth).mock.calls.at(-1)?.[0];
     expect(authOptions).toEqual({ scopes: [DRIVE_READONLY_SCOPE] });
-    const driveOptions = vi.mocked(google.drive).mock.calls.at(-1)?.[0] as { version: string; auth: unknown };
+    const driveOptions = vi.mocked(drive).mock.calls.at(-1)?.[0] as { version: string; auth: unknown };
     expect(driveOptions.version).toBe('v3');
-    expect(driveOptions.auth).toBeInstanceOf(google.auth.GoogleAuth);
+    expect(driveOptions.auth).toBeInstanceOf(auth.GoogleAuth);
     expect(driveOptions.auth).toMatchObject({ scopes: [DRIVE_READONLY_SCOPE] });
   });
 

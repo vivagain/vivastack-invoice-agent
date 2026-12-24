@@ -194,6 +194,12 @@ importers:
       '@google/genai':
         specifier: ^3.12.0
         version: 3.12.0
+      '@googleapis/drive':
+        specifier: ^28.0.0
+        version: 28.0.0
+      '@googleapis/sheets':
+        specifier: ^18.3.0
+        version: 18.3.0
       '@slack/bolt':
         specifier: ^5.2.1
         version: 5.2.1(@types/express@5.0.6)(undici@8.14.1)
@@ -206,9 +212,6 @@ importers:
       google-auth-library:
         specifier: ^11.4.1
         version: 11.4.1
-      googleapis:
-        specifier: ^191.0.0
-        version: 191.0.0
       pino:
         specifier: ^10.4.0
         version: 10.4.0
@@ -350,6 +353,14 @@ packages:
     peerDependenciesMeta:
       '@modelcontextprotocol/sdk':
         optional: true
+
+  '@googleapis/drive@28.0.0':
+    resolution: {integrity: sha512-GoQ153rwqsGl6Xc3mqxARVKgJmSusC+AfZdnyasRdjADsvjK6VvEuHHT9uQ/uQxVvlyxk5d4yQ+r+oT4GMBc4A==}
+    engines: {node: '>=22.0.0'}
+
+  '@googleapis/sheets@18.3.0':
+    resolution: {integrity: sha512-4Yj2MSnUPzPbAXIZeH6T9ULaMGkNs1T9RMziHOZIEJFEcop397tkmqzSuIcsX/2LHMk8nSj7xt1Drp/psq8Omw==}
+    engines: {node: '>=22.0.0'}
 
   '@grpc/grpc-js@1.14.7':
     resolution: {integrity: sha512-W4W/fcBMGRVtG6dW2c7cw2mnpS3hvbBd+oQXjh2iYFTZDk1JJmcNqkM5KSaPubQpamlUUurrlb7G1s9NJeERmQ==}
@@ -1018,10 +1029,6 @@ packages:
   googleapis-common@9.4.2:
     resolution: {integrity: sha512-IyNrnXE17Xw/Vye1sl+A3e54ecmxzXTY4rmhWEzggLMnzwMaaO7mmRT1fZHtJCBfecvFk/7Oan90Rn5Zr9K4pg==}
     engines: {node: '>=22'}
-
-  googleapis@191.0.0:
-    resolution: {integrity: sha512-Zf0oyCPWJAk3x0BWamOnlwp5BVNIaE2BNlxq0M4wNgCy0F6YbPj+8cl6xc7EdFsf/SKmO52S9Juo9jNahAuI1Q==}
-    engines: {node: '>=22.0.0'}
 
   gopd@1.2.0:
     resolution: {integrity: sha512-ZUKRh6/kUFoAiTAtTYPZJ3hw9wNxx+BIBOijnlG9PnrJsCcSjs1wyyD6vJpaYtgnzDrKYRSqf3OO6Rfa93xsRg==}
@@ -1715,6 +1722,18 @@ snapshots:
       - supports-color
       - utf-8-validate
 
+  '@googleapis/drive@28.0.0':
+    dependencies:
+      googleapis-common: 9.4.2
+    transitivePeerDependencies:
+      - supports-color
+
+  '@googleapis/sheets@18.3.0':
+    dependencies:
+      googleapis-common: 9.4.2
+    transitivePeerDependencies:
+      - supports-color
+
   '@grpc/grpc-js@1.14.7':
     dependencies:
       '@grpc/proto-loader': 0.8.1
@@ -2332,13 +2351,6 @@ snapshots:
       google-logging-utils: 2.4.0
       qs: 6.17.2
       url-template: 2.0.8
-    transitivePeerDependencies:
-      - supports-color
-
-  googleapis@191.0.0:
-    dependencies:
-      google-auth-library: 11.4.1
-      googleapis-common: 9.4.2
     transitivePeerDependencies:
       - supports-color
 

@@ -1,5 +1,15 @@
+import { auth, sheets as createSheetsClient } from '@googleapis/sheets';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createCustomerSheetReader, SHEETS_READONLY_SCOPE, SheetsSchemaError } from '../../src/services/sheets.ts';
+
+vi.mock('@googleapis/sheets', () => ({
+  sheets: vi.fn(() => ({ spreadsheets: { values: { get: vi.fn(async () => ({ data: { values: [] } })) } } })),
+  auth: {
+    GoogleAuth: vi.fn(function GoogleAuth(this: { scopes?: unknown }, options: { scopes?: unknown }) {
+      this.scopes = options.scopes;
+    })
+  }
+}));
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -23,6 +33,17 @@ function createFakeSheets(values: unknown[][] | undefined, delayMs?: number) {
 describe('createCustomerSheetReader', () => {
   test('uses spreadsheets.readonly scope constant', () => {
     expect(SHEETS_READONLY_SCOPE).toBe('https://www.googleapis.com/auth/spreadsheets.readonly');
+  });
+
+  test('uses a GoogleAuth limited to the read-only scope when no client is injected', () => {
+    createCustomerSheetReader({ spreadsheetId: 'S1' });
+
+    const authOptions = vi.mocked(auth.GoogleAuth).mock.calls.at(-1)?.[0];
+    expect(authOptions).toEqual({ scopes: [SHEETS_READONLY_SCOPE] });
+    const sheetsOptions = vi.mocked(createSheetsClient).mock.calls.at(-1)?.[0] as { version: string; auth: unknown };
+    expect(sheetsOptions.version).toBe('v4');
+    expect(sheetsOptions.auth).toBeInstanceOf(auth.GoogleAuth);
+    expect(sheetsOptions.auth).toMatchObject({ scopes: [SHEETS_READONLY_SCOPE] });
   });
 
   test('resolves columns by header name regardless of column order and preserves raw email strings', async () => {
