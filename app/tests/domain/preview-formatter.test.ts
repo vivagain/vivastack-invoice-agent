@@ -331,6 +331,8 @@ describe('buildClarificationMessage & buildSystemErrorMessage', () => {
       { kind: 'request_too_long', maxLength: 1000 },
       { kind: 'missing_customer' },
       { kind: 'missing_month', targetYear: 2026 },
+      { kind: 'relative_year_unresolved' },
+      { kind: 'relative_month_unresolved' },
       { kind: 'inconsistent_filenames' },
       { kind: 'conflict_with_filename', conflictReason: 'customer' },
       { kind: 'conflict_with_filename', conflictReason: 'year_or_month' },
@@ -347,6 +349,14 @@ describe('buildClarificationMessage & buildSystemErrorMessage', () => {
       const msg = buildClarificationMessage(c);
       expect(msg.text).toBe('請求書送信依頼の確認事項があります');
       expect(msg.blocks.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('asks for an explicit year and month with an example, for relative year/month words', () => {
+    for (const kind of ['relative_year_unresolved', 'relative_month_unresolved'] as const) {
+      const text = JSON.stringify(buildClarificationMessage({ kind }).blocks);
+      expect(text).toContain('2026年10月');
+      expect(text).toContain('例');
     }
   });
 });

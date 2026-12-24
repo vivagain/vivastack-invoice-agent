@@ -2,7 +2,7 @@
 
 ## Summary
 
-Slack の許可チャンネルでの `@viva-worker` メンションを受け付け（3 秒以内応答・署名検証・`event_id` トランザクション重複排除）、Cloud Tasks 経由の非同期処理（OIDC 検証・既定拒否）で Gemini による依頼解釈・正規表現によるファイル名解析・顧客マスタ照合（Sheets）・PDF 検索（Drive 読み取り専用）・送信履歴確認（Firestore `file_states`）を行い、対象ファイルと送信済み警告・承認/拒否ボタン付きのプレビューをスレッドに投稿する。計画レビュー（`P-1`〜`P-14`）の反映により安全境界と再分割を見直し、**全 7 スライス**（1 スライス = 1 PR、上限 600 行・15 ファイル以内）として、先にインフラ結線 PR をマージ・適用してから段階実装し、最後の受入スライスで `promptfoo` 評価（28 件）と `dev` 実機確認を完了する。
+Slack の許可チャンネルでの `@viva-worker` メンションを受け付け（3 秒以内応答・署名検証・`event_id` トランザクション重複排除）、Cloud Tasks 経由の非同期処理（OIDC 検証・既定拒否）で Gemini による依頼解釈・正規表現によるファイル名解析・顧客マスタ照合（Sheets）・PDF 検索（Drive 読み取り専用）・送信履歴確認（Firestore `file_states`）を行い、対象ファイルと送信済み警告・承認/拒否ボタン付きのプレビューをスレッドに投稿する。計画レビュー（`P-1`〜`P-14`）の反映により安全境界と再分割を見直し、**全 7 スライス**（1 スライス = 1 PR、上限 600 行・15 ファイル以内）として、先にインフラ結線 PR をマージ・適用してから段階実装し、最後の受入スライスで `promptfoo` 評価（30 件）と `dev` 実機確認を完了する。
 
 ## User Story
 
@@ -232,8 +232,8 @@ Slack の許可チャンネルでの `@viva-worker` メンションを受け付�
 | `app/src/services/slack-poster.ts` | CREATE | 5 | `WebClient` 安全ロガー・`retries: 0`・`rejectRateLimitedCalls: true`・10s timeout | +50 行 |
 | `app/src/services/prepare-service.ts` | CREATE/UPDATE | 5, 6 | S5: 統一エラー分類＋聞き返し経路 / S6: Drive・`file_states`・前月未送信/不明案内・プレビュー投稿完成 | +105 / +85 行 |
 | `app/src/services/drive.ts` | CREATE | 6 | `drive.readonly`・ページング全体締切 40s・上限/締切残トークン時フェイルクローズ | +75 行 |
-| `app/evals/prompt-adapter.mjs` | CREATE | 7 | `app/prompts/extract-invoice-request.yaml` 読込アダプター（Biome 対象） | +35 行 |
-| `app/evals/extract-invoice-request.yaml` | CREATE | 7 | `promptfoo` 評価ケース 28 件（ダミー顧客名・`temperature` なし） | +165 行 |
+| `app/evals/extractor-provider.ts` | CREATE | 7 | 本番の `createGeminiExtractor` を呼ぶ promptfoo のカスタムプロバイダー（Biome 対象） | +50 行 |
+| `app/evals/extract-invoice-request.yaml` | CREATE | 7 | `promptfoo` 評価ケース 30 件（ダミー顧客名・`temperature` なし） | +165 行 |
 | `slack/manifest.dev.yaml` | UPDATE | 7 | `event_subscriptions`（`request_url`, `bot_events: [app_mention]`）追加 | +10 行 |
 | `.gitignore` | UPDATE | 7 | `.promptfoo/`・`*.sqlite` 追加 | +3 行 |
 | `app/tests/**/*.test.ts` | CREATE/UPDATE（テスト） | 2〜6 | 各モジュールの単体・結合テスト | 除外 |
@@ -267,7 +267,7 @@ Slack の許可チャンネルでの `@viva-worker` メンションを受け付�
 | 4 | 7, 8 | 抽出プロンプト YAML・`Dockerfile` 同梱・純粋ドメイン 4 モジュール（ファイル名/年月・顧客照合・PDF マッチング・プレビュー/案内文） | 547 行・6 ファイル | `feat/phase-4-s4` | complete | #19 |
 | 5 | 9, 10 | Gemini・Sheets・Slack 投稿・`prepare` リーストークン/`POST_UNKNOWN`・エラー分類・聞き返し経路の本配線 | 479 行・8 ファイル（lockfile 除く） | `feat/phase-4-s5` | complete | #20 |
 | 6 | 11, 12 | Drive PDF 検索・`file_states` Zod/履歴警告・前月未送信/不明案内・`approval_requests`（`POSTING`→`PENDING`）・プレビュー投稿完成 | 250 行・4 ファイル | `feat/phase-4-s6` | complete | #21 |
-| 7 | 13, 14 | `promptfoo` 評価（28 件）・`.gitignore`・`slack/manifest.dev.yaml`・`dev` 実機受入と記録（受入スライス） | 213 行・4 ファイル | `feat/phase-4-s7` | pending | - |
+| 7 | 13, 14 | `promptfoo` 評価（30 件）・`.gitignore`・`slack/manifest.dev.yaml`・`dev` 実機受入と記録（受入スライス） | 213 行・4 ファイル | `feat/phase-4-s7` | complete | #25 |
 
 ### 順番と依存の注意
 
@@ -536,15 +536,17 @@ Slack の許可チャンネルでの `@viva-worker` メンションを受け付�
 
 ### スライス 7（受入スライス：`promptfoo` 評価・Slack manifest・`dev` 実機受入）
 
-#### Task 13: `promptfoo` 評価ケース（28 件）と `.gitignore`
+#### Task 13: `promptfoo` 評価ケース（30 件）と `.gitignore`
 
-- **ACTION**: CREATE `app/evals/prompt-adapter.mjs`, `app/evals/extract-invoice-request.yaml`; UPDATE `.gitignore`
+- **ACTION**: CREATE `app/evals/extractor-provider.ts`, `app/evals/extract-invoice-request.yaml`; UPDATE `.gitignore`
+- **評価で分かった変更（2026-12-24）**: 年の記載がない依頼の年（前年にするか）は、モデルに補わせず `resolveRequestTarget` だけで決める。プロンプトは、本文に書かれた年（「去年」などを含む）だけを取り出す。「先月」「今月」は月だけを求める。詳しくはレポートのスライス 7
+- **GATE 1 の変更（2026-12-24 承認）**: `prompt-adapter.mjs` でプロンプトとスキーマを書き写すのをやめ、本番の `createGeminiExtractor` をそのまま呼ぶ promptfoo のカスタムプロバイダーにする。写しが本番とずれると、評価に通っても本番の動作を確かめたことにならないため
 - **DETAILS**:
   - `.gitignore`: `.promptfoo/`・`*.sqlite` を追加。
-  - `prompt-adapter.mjs`: `app/prompts/extract-invoice-request.yaml` を直接読み込み、本番と同じ `systemInstruction`・Few-shot・`<request_text>` 分離を組み立てる（`app/biome.json` の対象なので Biome 整形に合わせる）。
-  - `extract-invoice-request.yaml`: `providers: [{ id: 'google:gemini-3.5-flash-lite', config: { responseMimeType: 'application/json', responseSchema: <z.toJSONSchema(ExtractedRequestSchema) と一致させた定義> } }]`（**`temperature`/`topP`/`topK` 不指定**）。**ダミー顧客名のみ**で 28 ケース定義（月指定、年+月、月なし、年のみ、年跨ぎ Dec/Jan、単一/複数ファイル名、不正ファイル名、別名/カナ/全角/接尾辞、顧客欠落、非請求書/挨拶/ヘルプ/否定、ファイル名と年/月/取引先の食い違い）。
-  - 手元で `PROMPTFOO_DISABLE_TELEMETRY=1 npx promptfoo@<検証済み固定版> eval -c app/evals/extract-invoice-request.yaml` を実行し 28/28 pass を確認（不合格ならプロンプト修正、通らなければ `gemini-3.8-flash` 切替をユーザーに諮る）。`GEMINI_API_KEY` と出力一時ファイルは git・ログに残さない。
-- **VALIDATE**: `cd app && pnpm lint` + 28/28 pass 記録
+  - `extractor-provider.ts`: promptfoo のカスタムプロバイダー。`app/src/services/gemini.ts` の `createGeminiExtractor` を import し、ケースの変数（依頼文と基準日時）を `extract(text, now)` に渡して、抽出結果の JSON を返す。プロンプト・Few-shot・スキーマ・サニタイズを書き写さない。API キーは環境変数 `GEMINI_API_KEY` だけから読み、エラーには値と生の応答を含めない（`app/biome.json` の対象）。
+  - `extract-invoice-request.yaml`: 上のプロバイダーを `file://` で指定する。モデルは本番の既定（`gemini-3.5-flash-lite`）（**`temperature`/`topP`/`topK` 不指定**）。**ダミー顧客名のみ**で 30 ケース定義（月指定、年+月、月なし、年のみ、年跨ぎ Dec/Jan、単一/複数ファイル名、不正ファイル名、別名/カナ/全角/接尾辞、顧客欠落、非請求書/挨拶/ヘルプ/否定、ファイル名と年/月/取引先の食い違い）。
+  - 手元で `PROMPTFOO_DISABLE_TELEMETRY=1 npx promptfoo@<検証済み固定版> eval -c app/evals/extract-invoice-request.yaml` を実行し 30/30 pass を確認（不合格ならプロンプト修正、通らなければ `gemini-3.8-flash` 切替をユーザーに諮る）。`GEMINI_API_KEY` と出力一時ファイルは git・ログに残さない。
+- **VALIDATE**: `cd app && pnpm lint` + 30/30 pass 記録
 
 #### Task 14: `slack/manifest.dev.yaml` 更新と `dev` 実機受入・完了記録
 
@@ -564,6 +566,7 @@ Slack の許可チャンネルでの `@viva-worker` メンションを受け付�
     9. Gemini 有料枠確認（NFR-03）。
     10. Cloud Logging 検査（NFR-06）: 成功時・エラー時に禁止値なし。
     11. `terraform-plan.yml`（main）と `deploy-dev.yml` 成功。
+    12. （GATE 1 で追加）請求書フォルダの中の `旧版` フォルダに同じ名前の PDF を置いて依頼（TC-FR-05-12）→ 重複にならず、プレビューが出る。
   - 発見した不具合の最小修正を含め、全件パス後に PRD を `complete`、計画を `completed/` へ移動。
 - **VALIDATE**: `cd app && pnpm check`, `yamllint slack/manifest.dev.yaml app/prompts/extract-invoice-request.yaml app/evals/extract-invoice-request.yaml .github/workflows/ci.yml`, `markdownlint-cli2 "**/*.md" "#**/node_modules"`
 
@@ -666,7 +669,7 @@ docker build --build-arg "APP_VERSION=$(git rev-parse HEAD)" --tag vivastack-inv
 ```bash
 # 1. promptfoo 評価（手元実行。ダミー顧客名のみ、テレメトリ無効）
 PROMPTFOO_DISABLE_TELEMETRY=1 npx promptfoo@<検証済み固定版> eval -c app/evals/extract-invoice-request.yaml
-# 2. 静的検査・YAML・Markdown（Biome は app/evals/prompt-adapter.mjs も検査）
+# 2. 静的検査・YAML・Markdown（Biome は app/evals/extractor-provider.ts も検査）
 cd app && pnpm check
 yamllint slack/manifest.dev.yaml app/prompts/extract-invoice-request.yaml app/evals/extract-invoice-request.yaml .github/workflows/ci.yml
 markdownlint-cli2 "**/*.md" "#**/node_modules"
@@ -686,7 +689,7 @@ curl --silent --output /dev/null --write-out '%{http_code}\n' -X POST \
 
 - [ ] 全 7 スライスの PR が個別に CI 通過し、スライス 1 の `dev` 適用後に `terraform-plan.yml`（main）が成功する
 - [ ] `cd app && pnpm check`（Biome・`tsc --noEmit`・Vitest 行カバレッジ >= 80%）と `pnpm audit --audit-level=high` が通る
-- [ ] `promptfoo` 評価（28 件・ダミー顧客名のみ）が全件合格する（不合格なら `gemini-3.8-flash` 切替判断済み）
+- [ ] `promptfoo` 評価（30 件・ダミー顧客名のみ）が全件合格する（不合格なら `gemini-3.8-flash` 切替判断済み）
 - [ ] `dev` 実機で代表的な依頼のプレビュー / 聞き返しが正しく出て、Drive 権限は不変（`drive.readonly`＋実機 `permissions` 確認）
 - [ ] `/internal/*` が既定拒否（パス変形含む）で、トークンなし・別 SA・`aud` 違い・期限切れが拒否される（テスト＋実機）
 - [ ] Slack 署名なし/不正（未署名 `url_verification` 含む）・許可外チャンネル・重複 `event_id`・リース中 503・登録失敗 500 再送・3 秒以内応答が検証済み

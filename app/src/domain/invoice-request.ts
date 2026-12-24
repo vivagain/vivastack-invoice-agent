@@ -51,6 +51,8 @@ export type RequestTargetResult =
   | { kind: 'explicit_files'; customerId: string; targetMonth: string; filenames: readonly string[] }
   | { kind: 'missing_customer' }
   | { kind: 'missing_month'; targetYear: number }
+  | { kind: 'relative_year_unresolved' }
+  | { kind: 'relative_month_unresolved' }
   | { kind: 'by_month'; customerQuery: string; targetMonth: string; monthWasInferred: boolean };
 
 const isInvisibleOrControlCode = (code: number): boolean =>
@@ -80,12 +82,19 @@ function stripInvisibleAndControl(text: string): { cleaned: string; found: boole
 
 const CANDIDATE_RE =
   /[A-Za-z0-9_./\\-]*\.pdf[A-Za-z0-9_./\\-]*|(?:[A-Za-z0-9_.-]+\/)*[A-Za-z]+\d{2,4}-\d{3,4}(?:-\d+)?(?:_[A-Za-z0-9_-]+)?(?:\.[A-Za-z0-9_-]+)*/gi;
+/**
+ * 年を表す相対的な言葉。モデルが `targetYear` を取りこぼしたとき、別の年を黙って探さないために使う（「再来年」は「来年」を含む）。
+ * 「前年比」「来月末までに10月分」のように、対象の年月と関係のない語でも聞き返す。取り違えより聞き返しを選ぶためで、年を書けば進める。
+ */
+const RELATIVE_YEAR_WORD_RE = /去年|昨年|前年|一昨年|おととし|今年|本年|来年|翌年|きょねん|さくねん|ことし|らいねん/;
+/** 未来の月を表す言葉。年の補完で 1 年前の月になるのを防ぐために使う（「再来月」は「来月」を含む）。 */
+const FUTURE_MONTH_WORD_RE = /来月|翌月|翌々月|次月|らいげつ/;
 const STRICT_FILENAME_RE = /^([A-Za-z]+)(\d{2})-(\d{2})(\d{2})-(\d+)_([A-Za-z0-9_-]+)\.pdf$/i;
 const formatYm = (year: number, month: number): string => `${year}-${String(month).padStart(2, '0')}`;
 
-/** 許可プレフィックス群から命名規則案内文字列を生成する。@param prefixes 許可プレフィックス配列 @returns 形式案内 */
+/** 許可プレフィックス群から命名規則案内文字列を生成する。1 つだけなら `VS{YY}…`、複数なら `{VS|VG}{YY}…`。@param prefixes 許可プレフィックス配列 @returns 形式案内 */
 export const formatExpectedFilenameFormat = (prefixes: readonly string[]): string =>
-  `{${prefixes.join('|')}}{YY}-{MMDD}-{採番}_{請求先コード}.pdf`;
+  `${prefixes.length === 1 ? prefixes[0] : `{${prefixes.join('|')}}`}{YY}-{MMDD}-{採番}_{請求先コード}.pdf`;
 
 /**
  * `YYYY-MM` 形式（例: `2026-10`）の文字列から前月を返す（年跨ぎ対応）。呼び出し元で `YYYY-MM` 形式を保証すること。
@@ -125,6 +134,8 @@ export function parseInvoiceFilename(token: string, prefixes: readonly string[])
 
 /**
  * 依頼文と Gemini 抽出結果から対象ファイル・取引先・対象年月を決定的に解決する。
+ * ファイル名のない依頼で `targetYear` が `null` なのに、年を表す相対的な言葉（去年・今年など）か
+ * 未来の月を表す言葉（来月・翌月など）が本文にあるときは、別の年月を推測せず聞き返す。
  * @param input 依頼文・抽出結果・許可プレフィックス・実行時刻 @returns 解決結果
  */
 export function resolveRequestTarget(input: ResolveRequestTargetInput): RequestTargetResult {
@@ -176,6 +187,11 @@ export function resolveRequestTarget(input: ResolveRequestTargetInput): RequestT
   const customerQuery = input.extracted.customerQuery?.trim() ?? '';
   if (customerQuery === '') return { kind: 'missing_customer' };
   const { targetYear, targetMonth } = input.extracted;
+  const normalized = cleaned.normalize('NFKC');
+  if (targetYear === null) {
+    if (RELATIVE_YEAR_WORD_RE.test(normalized)) return { kind: 'relative_year_unresolved' };
+    if (FUTURE_MONTH_WORD_RE.test(normalized)) return { kind: 'relative_month_unresolved' };
+  }
   if (targetYear !== null && targetMonth === null) return { kind: 'missing_month', targetYear };
 
   const current = jstYearMonth(input.now);

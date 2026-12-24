@@ -11,6 +11,10 @@ oauth_config:
       - app_mentions:read
       - chat:write
 settings:
+  event_subscriptions:
+    request_url: https://vivastack-invoice-dev-app-1089256227774.asia-northeast1.run.app/slack/events
+    bot_events:
+      - app_mention
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: false

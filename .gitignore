@@ -28,6 +28,10 @@ yarn-error.log
 yarn.lock
 coverage/
 
+# promptfoo evaluation output (cache, local DB)
+.promptfoo/
+*.sqlite
+
 # Exceptions: plugin lock files must be committed for CI caching
 !plugins/*/package-lock.json
 !plugins/*/hooks/package-lock.json
