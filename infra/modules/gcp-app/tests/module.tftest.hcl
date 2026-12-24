@@ -21,6 +21,53 @@ mock_provider "google" {
   }
 }
 
+# The mock gives every service account the same name. Distinct values let an assertion tell the accounts
+# apart, so that a role granted to the wrong account fails a test.
+override_resource {
+  target = google_service_account.app
+  values = {
+    name   = "projects/p/serviceAccounts/app@p.iam.gserviceaccount.com"
+    email  = "app@p.iam.gserviceaccount.com"
+    member = "serviceAccount:app@p.iam.gserviceaccount.com"
+  }
+}
+
+override_resource {
+  target = google_service_account.tasks
+  values = {
+    name   = "projects/p/serviceAccounts/tasks@p.iam.gserviceaccount.com"
+    email  = "tasks@p.iam.gserviceaccount.com"
+    member = "serviceAccount:tasks@p.iam.gserviceaccount.com"
+  }
+}
+
+override_resource {
+  target = google_service_account.slack
+  values = {
+    name   = "projects/p/serviceAccounts/slack@p.iam.gserviceaccount.com"
+    email  = "slack@p.iam.gserviceaccount.com"
+    member = "serviceAccount:slack@p.iam.gserviceaccount.com"
+  }
+}
+
+override_resource {
+  target = google_service_account.intake
+  values = {
+    name   = "projects/p/serviceAccounts/intake@p.iam.gserviceaccount.com"
+    email  = "intake@p.iam.gserviceaccount.com"
+    member = "serviceAccount:intake@p.iam.gserviceaccount.com"
+  }
+}
+
+override_resource {
+  target = google_service_account.deploy
+  values = {
+    name   = "projects/p/serviceAccounts/deploy@p.iam.gserviceaccount.com"
+    email  = "deploy@p.iam.gserviceaccount.com"
+    member = "serviceAccount:deploy@p.iam.gserviceaccount.com"
+  }
+}
+
 variables {
   project_id                      = "vivastack-invoice-dev-000000"
   project_number                  = "123456789012"
@@ -33,6 +80,7 @@ variables {
   slack_signing_secret_version    = "1"
   drive_invoice_folder_id_version = "1"
   spreadsheet_id_version          = "1"
+  alert_notification_channel      = "projects/vivastack-invoice-dev-000000/notificationChannels/1234567890123456789"
 }
 
 run "dev_accepts_only_known_workflows" {
@@ -68,6 +116,7 @@ run "prod_deploys_from_version_tags_only" {
     environment                = "prod"
     approver_user_ids          = ["U0000001"]
     allowed_recipients_version = null
+    alert_notification_channel = "projects/vivastack-invoice-prod-000000/notificationChannels/1234567890123456789"
   }
 
   assert {
@@ -107,7 +156,8 @@ run "dev_service_settings" {
       INVOICE_FILE_PREFIXES  = "VS"
       SERVICE_URL            = "https://vivastack-invoice-dev-app-123456789012.asia-northeast1.run.app"
       SHARE_TTL_DAYS         = "30"
-      TASKS_INVOKER_SA_EMAIL = google_service_account.tasks.email
+      TASKS_INTAKE_SA_EMAIL  = "intake@p.iam.gserviceaccount.com"
+      TASKS_INVOKER_SA_EMAIL = "tasks@p.iam.gserviceaccount.com"
     }
     error_message = "The service must receive the settings that the app requires at startup."
   }
@@ -347,6 +397,7 @@ run "dev_plan_access_is_narrow" {
       "iam.roles.get",
       "iam.serviceAccounts.get",
       "iam.serviceAccounts.getIamPolicy",
+      "monitoring.alertPolicies.get",
       "resourcemanager.projects.get",
       "resourcemanager.projects.getIamPolicy",
       "run.services.get",
@@ -358,6 +409,226 @@ run "dev_plan_access_is_narrow" {
       "storage.buckets.getIamPolicy",
     ])
     error_message = "The plan role must hold exactly the listed read permissions."
+  }
+}
+
+run "dev_enables_the_apis_that_it_uses" {
+  assert {
+    condition = alltrue([
+      for api in ["monitoring.googleapis.com", "logging.googleapis.com", "run.googleapis.com", "cloudtasks.googleapis.com"] :
+      contains(keys(google_project_service.this), api)
+    ])
+    error_message = "The alert policy needs the Monitoring API and the log filter needs the Logging API."
+  }
+
+  assert {
+    condition     = length(google_project_service.this) == 11
+    error_message = "The module enables 11 APIs; the 5 of infra/bootstrap are not repeated."
+  }
+}
+
+# The receiver answers Slack, so it must be as light as the app and must hold less.
+run "dev_receiver_service_settings" {
+  assert {
+    condition = (
+      google_cloud_run_v2_service.receiver.name == "vivastack-invoice-dev-slack"
+      && google_cloud_run_v2_service.receiver.location == "asia-northeast1"
+      && google_cloud_run_v2_service.receiver.template[0].service_account == "slack@p.iam.gserviceaccount.com"
+    )
+    error_message = "The receiver must be named ...-slack and run as its own account."
+  }
+
+  assert {
+    condition = {
+      for e in google_cloud_run_v2_service.receiver.template[0].containers[0].env : e.name => e.value if length(e.value_source) == 0
+      } == {
+      ALLOWED_CHANNEL_ID     = "C0123456789"
+      APP_ENV                = "dev"
+      CLOUD_TASKS_QUEUE      = "vivastack-invoice-dev-app"
+      GCP_PROJECT_ID         = "vivastack-invoice-dev-000000"
+      GCP_REGION             = "asia-northeast1"
+      SERVICE_URL            = "https://vivastack-invoice-dev-app-123456789012.asia-northeast1.run.app"
+      TASKS_INVOKER_SA_EMAIL = "intake@p.iam.gserviceaccount.com"
+    }
+    error_message = "The receiver must receive the settings of app/src/config/receiver-env.ts: the URL of the app (not its own), and the intake account (not the tasks account)."
+  }
+
+  assert {
+    condition = {
+      for e in google_cloud_run_v2_service.receiver.template[0].containers[0].env : e.name => {
+        secret  = e.value_source[0].secret_key_ref[0].secret
+        version = e.value_source[0].secret_key_ref[0].version
+      } if length(e.value_source) > 0
+      } == {
+      SLACK_SIGNING_SECRET = {
+        secret  = "vivastack-invoice-dev-slack-signing-secret"
+        version = "1"
+      }
+    }
+    error_message = "The receiver must read only the signing secret, from the same pinned version as the app."
+  }
+
+  assert {
+    condition = (
+      google_cloud_run_v2_service.receiver.invoker_iam_disabled
+      && google_cloud_run_v2_service.receiver.ingress == "INGRESS_TRAFFIC_ALL"
+      && google_cloud_run_v2_service.receiver.deletion_protection
+    )
+    error_message = "Slack cannot send a Google token, so the receiver must be open to calls (it verifies the signature), and Terraform must not replace it."
+  }
+
+  assert {
+    condition = (
+      google_cloud_run_v2_service.receiver.template[0].scaling[0].min_instance_count == 0
+      && google_cloud_run_v2_service.receiver.template[0].scaling[0].max_instance_count == 2
+      && google_cloud_run_v2_service.receiver.template[0].containers[0].resources[0].cpu_idle
+      && google_cloud_run_v2_service.receiver.template[0].containers[0].resources[0].startup_cpu_boost
+    )
+    error_message = "No idle instance may be billed (min 0, CPU only during requests), and a stopped receiver must start fast (CPU boost)."
+  }
+
+  assert {
+    condition = (
+      google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].http_get[0].path == "/health"
+      && google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].period_seconds == 1
+      && google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].timeout_seconds == 1
+      && google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].failure_threshold == 60
+    )
+    error_message = "The receiver must be checked on /health every second, so that a started container gets traffic without waiting."
+  }
+
+  # The first apply runs a sample image, which cannot take the receiver's arguments. deploy.yml sets them.
+  assert {
+    condition     = length(coalesce(google_cloud_run_v2_service.receiver.template[0].containers[0].args, [])) == 0
+    error_message = "The receiver must have no args in Terraform."
+  }
+}
+
+# The receiver account holds three things only. The tasks account, which can call every /internal/* path of
+# the app, is not among them.
+run "dev_receiver_roles" {
+  assert {
+    condition = (
+      google_secret_manager_secret_iam_member.slack.secret_id == google_secret_manager_secret.this["slack-signing-secret"].id
+      && google_secret_manager_secret_iam_member.slack.role == "roles/secretmanager.secretAccessor"
+      && google_secret_manager_secret_iam_member.slack.member == "serviceAccount:slack@p.iam.gserviceaccount.com"
+    )
+    error_message = "The receiver account must read the signing secret, and nothing else."
+  }
+
+  assert {
+    condition = (
+      google_cloud_tasks_queue_iam_member.slack_enqueuer.name == google_cloud_tasks_queue.app.name
+      && google_cloud_tasks_queue_iam_member.slack_enqueuer.role == "roles/cloudtasks.enqueuer"
+      && google_cloud_tasks_queue_iam_member.slack_enqueuer.member == "serviceAccount:slack@p.iam.gserviceaccount.com"
+    )
+    error_message = "The receiver account must add tasks to the queue of the app, and nothing more."
+  }
+
+  assert {
+    condition = (
+      google_service_account_iam_member.slack_acts_as_intake.service_account_id == "projects/p/serviceAccounts/intake@p.iam.gserviceaccount.com"
+      && google_service_account_iam_member.slack_acts_as_intake.role == "roles/iam.serviceAccountUser"
+      && google_service_account_iam_member.slack_acts_as_intake.member == "serviceAccount:slack@p.iam.gserviceaccount.com"
+    )
+    error_message = "The receiver account must act as the intake account only, never as the tasks account."
+  }
+
+  assert {
+    condition = (
+      google_service_account_iam_member.app_acts_as_tasks.service_account_id == "projects/p/serviceAccounts/tasks@p.iam.gserviceaccount.com"
+      && google_service_account_iam_member.app_acts_as_tasks.member == "serviceAccount:app@p.iam.gserviceaccount.com"
+    )
+    error_message = "Only the app acts as the tasks account."
+  }
+
+  # The secret that the receiver reads must stay readable by the app too.
+  assert {
+    condition     = contains(keys(google_secret_manager_secret_iam_member.app), "slack-signing-secret")
+    error_message = "The app still verifies Slack signatures until the receiver replaces /slack/events."
+  }
+}
+
+run "dev_deploy_account_reaches_only_the_services" {
+  assert {
+    condition = (
+      google_cloud_run_v2_service_iam_member.deploy_developer.name == "vivastack-invoice-dev-app"
+      && google_cloud_run_v2_service_iam_member.deploy_developer_receiver.name == "vivastack-invoice-dev-slack"
+      && google_cloud_run_v2_service_iam_member.deploy_developer_receiver.role == "roles/run.developer"
+      && google_cloud_run_v2_service_iam_member.deploy_developer_receiver.member == "serviceAccount:deploy@p.iam.gserviceaccount.com"
+    )
+    error_message = "The deploy account must be a Cloud Run developer of the receiver, on that service only."
+  }
+
+  assert {
+    condition = (
+      google_service_account_iam_member.deploy_acts_as_slack.service_account_id == "projects/p/serviceAccounts/slack@p.iam.gserviceaccount.com"
+      && google_service_account_iam_member.deploy_acts_as_slack.role == "roles/iam.serviceAccountUser"
+      && google_service_account_iam_member.deploy_acts_as_slack.member == "serviceAccount:deploy@p.iam.gserviceaccount.com"
+      && google_service_account_iam_member.deploy_acts_as_app.service_account_id == "projects/p/serviceAccounts/app@p.iam.gserviceaccount.com"
+    )
+    error_message = "The deploy account must act as the receiver account to deploy the receiver, and as no other new account."
+  }
+}
+
+# The names of the accounts are the ones that app/src/config/receiver-env.ts expects. The overrides above
+# replace the emails, so the account_id values are checked here.
+run "dev_service_account_ids" {
+  assert {
+    condition     = google_service_account.intake.account_id == "vivastack-invoice-dev-intake" && google_service_account.slack.account_id == "vivastack-invoice-dev-slack"
+    error_message = "The intake and receiver accounts must be named vivastack-invoice-<env>-intake and -slack, as the receiver settings expect."
+  }
+}
+
+# One condition only: each log-match condition is billed. Two filters in one condition cost nothing extra.
+run "dev_alert_policy" {
+  assert {
+    condition     = length(google_monitoring_alert_policy.failures.conditions) == 1 && length(google_monitoring_alert_policy.failures.conditions[0].condition_matched_log) == 1
+    error_message = "The alert must have exactly one log-match condition, to keep its cost down."
+  }
+
+  assert {
+    condition = google_monitoring_alert_policy.failures.conditions[0].condition_matched_log[0].filter == join(" ", [
+      "(resource.type=\"cloud_run_revision\"",
+      "AND (resource.labels.service_name=\"vivastack-invoice-dev-app\" OR resource.labels.service_name=\"vivastack-invoice-dev-slack\")",
+      "AND severity>=ERROR)",
+      "OR (resource.type=\"cloud_run_revision\"",
+      "AND resource.labels.service_name=\"vivastack-invoice-dev-app\"",
+      "AND log_id(\"run.googleapis.com/requests\")",
+      "AND httpRequest.requestUrl:\"/internal/\"",
+      "AND httpRequest.userAgent:\"Google-Cloud-Tasks\"",
+      "AND (httpRequest.status<200 OR httpRequest.status>=300))",
+    ])
+    error_message = "The filter must match ERROR logs of both services, and non-2xx answers of /internal/ to Cloud Tasks. Signature rejections (401 from other callers) must not match."
+  }
+
+  assert {
+    condition = (
+      google_monitoring_alert_policy.failures.combiner == "OR"
+      && google_monitoring_alert_policy.failures.enabled
+      && google_monitoring_alert_policy.failures.notification_channels == tolist(["projects/vivastack-invoice-dev-000000/notificationChannels/1234567890123456789"])
+    )
+    error_message = "The alert must be enabled and notify the channel that the variable names."
+  }
+
+  # A task is tried up to 5 times within about 20 minutes. Without a limit, each try notifies again.
+  assert {
+    condition = (
+      length(google_monitoring_alert_policy.failures.alert_strategy) == 1
+      && google_monitoring_alert_policy.failures.alert_strategy[0].notification_rate_limit[0].period == "1800s"
+    )
+    error_message = "The alert must send at most one notification per 30 minutes."
+  }
+
+  assert {
+    condition = (
+      google_monitoring_alert_policy.failures.documentation[0].mime_type == "text/markdown"
+      && strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "メンション")
+      && strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "1 日 20 件")
+      && strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "前の通知")
+      && !strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "gmail")
+    )
+    error_message = "The notice must say how to start again (mention again) and the notification limits, and must carry no address."
   }
 }
 
@@ -478,7 +749,7 @@ run "refuses_mismatched_project_number" {
     project_number = "999999999999"
   }
 
-  expect_failures = [google_cloud_run_v2_service.app]
+  expect_failures = [google_cloud_run_v2_service.app, google_cloud_run_v2_service.receiver]
 }
 
 run "refuses_malformed_region" {
@@ -609,4 +880,44 @@ run "refuses_latest_spreadsheet_id_version" {
   }
 
   expect_failures = [var.spreadsheet_id_version]
+}
+
+run "refuses_malformed_alert_notification_channel" {
+  command = plan
+
+  variables {
+    alert_notification_channel = "me@example.com"
+  }
+
+  expect_failures = [var.alert_notification_channel]
+}
+
+run "refuses_alert_notification_channel_of_another_project" {
+  command = plan
+
+  variables {
+    alert_notification_channel = "projects/vivastack-invoice-prod-000000/notificationChannels/1234567890"
+  }
+
+  expect_failures = [var.alert_notification_channel]
+}
+
+run "refuses_alert_notification_channel_without_number" {
+  command = plan
+
+  variables {
+    alert_notification_channel = "projects/vivastack-invoice-dev-000000/notificationChannels/"
+  }
+
+  expect_failures = [var.alert_notification_channel]
+}
+
+run "refuses_alert_notification_channel_with_trailing_text" {
+  command = plan
+
+  variables {
+    alert_notification_channel = "projects/vivastack-invoice-dev-000000/notificationChannels/123/extra"
+  }
+
+  expect_failures = [var.alert_notification_channel]
 }

@@ -1,4 +1,4 @@
-# The prod project does not exist yet. Phase 7 creates it and gives the ten variables in prod.tfvars.
+# The prod project does not exist yet. Phase 7 creates it and gives the eleven variables in prod.tfvars.
 terraform {
   required_version = ">= 1.14.0"
 
@@ -81,6 +81,11 @@ variable "spreadsheet_id_version" {
   type        = string
 }
 
+variable "alert_notification_channel" {
+  description = "ID of the notification channel for the failure alert in prod, such as projects/<project_id>/notificationChannels/<number>. Created outside Terraform (infra/README.md 8-(f))."
+  type        = string
+}
+
 module "app" {
   source = "../../modules/gcp-app"
 
@@ -95,6 +100,7 @@ module "app" {
   slack_signing_secret_version    = var.slack_signing_secret_version
   drive_invoice_folder_id_version = var.drive_invoice_folder_id_version
   spreadsheet_id_version          = var.spreadsheet_id_version
+  alert_notification_channel      = var.alert_notification_channel
 }
 
 output "app_service_account_email" {

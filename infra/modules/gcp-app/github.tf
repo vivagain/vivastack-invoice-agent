@@ -87,3 +87,16 @@ resource "google_service_account_iam_member" "deploy_acts_as_app" {
   role               = "roles/iam.serviceAccountUser"
   member             = google_service_account.deploy.member
 }
+
+resource "google_cloud_run_v2_service_iam_member" "deploy_developer_receiver" {
+  name     = google_cloud_run_v2_service.receiver.name
+  location = google_cloud_run_v2_service.receiver.location
+  role     = "roles/run.developer"
+  member   = google_service_account.deploy.member
+}
+
+resource "google_service_account_iam_member" "deploy_acts_as_slack" {
+  service_account_id = google_service_account.slack.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = google_service_account.deploy.member
+}

@@ -107,6 +107,13 @@ resource "google_cloud_run_v2_service" "app" {
         value = google_service_account.tasks.email
       }
 
+      # The account of the receiver's calls. The app does not read this yet; it will accept it for
+      # /internal/tasks/prepare only (slice 3 of Phase 8).
+      env {
+        name  = "TASKS_INTAKE_SA_EMAIL"
+        value = google_service_account.intake.email
+      }
+
       env {
         name  = "SERVICE_URL"
         value = local.service_url

@@ -38,6 +38,7 @@ Claude Code と Codex が共有する指示。Claude Code 固有の内容は CLA
   - OAuth の同意画面・クライアントの作成と、Gmail の利用の許可
   - Drive のフォルダとスプレッドシートの、サービスアカウントへの共有
   - Slack アプリの作成（設定は `slack/manifest.*.yaml` で管理する）
+  - 失敗の警告の通知先（メールアドレスが state に残るため。Terraform には、アドレスを含まない ID だけを変数で渡す）
 - tfstate は GCS に置く。tfstate・秘密の値・個人情報は git に入れない。
 - `terraform apply` の前に `plan` の結果をユーザーに示し、了承を得る。`prod` への適用と、リソースの削除・作り直しを含む適用は、必ず個別に確認する。
 - 全リソースに `owner=vivastack`・`project=vivastack-invoice`・`environment=dev|prod` のラベルを付ける（ラベルに対応しないものは、名前を `vivastack-invoice-{env}-*` にする）。

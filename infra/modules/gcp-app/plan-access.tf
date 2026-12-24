@@ -37,6 +37,8 @@ resource "google_project_iam_custom_role" "plan" {
     "iam.roles.get",
     "iam.serviceAccounts.get",
     "iam.serviceAccounts.getIamPolicy",
+    # Reads the alert policy. The notification channel is created outside Terraform, so it needs no permission.
+    "monitoring.alertPolicies.get",
     "resourcemanager.projects.get",
     "resourcemanager.projects.getIamPolicy",
     "run.services.get",
