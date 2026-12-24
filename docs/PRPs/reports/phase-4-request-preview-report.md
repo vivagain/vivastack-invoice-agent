@@ -190,3 +190,109 @@ Phase 4 で必要となる GCP インフラ設定（Secret Manager コンテナ 
   - `R1-4` (`app/src/app.ts`): `/internal` の OIDC ガードを `addRoutes(app)` より前に移動（`express.json({ limit: '64kb' })` は `/internal` 配下に維持）。
   - `R1-5` (`app/src/utils/oidc-auth.ts`): `typeof payload.email !== 'string'` で 403 に落とすガードを追加。
   - `R1-6` (`app/src/utils/logger.ts`): `eventId` に `/^[A-Za-z0-9_-]{1,128}$/` 検証を追加し、不一致時は `INVALID`（`'[invalid]'`）を出力。
+
+## スライス 3
+
+### 概要
+
+Slack `@viva-worker` メンションの入口（`POST /slack/events`、`@slack/bolt` + `ExpressReceiver`、`processBeforeResponse: true`、安全ロガー、署名・タイムスタンプ検証、許可チャンネル制限）、Firestore `slack_events` 排他リース（`claimSlackEvent` / `markEventEnqueued` / `markEventFailed`、リーストークン検証、`text` 非保存）、Cloud Tasks 登録（決定的 ID `prepare-${eventId}`、OIDC トークン、`dispatchDeadline: 180s`、2000ms timeout、`ALREADY_EXISTS` 成功扱い）、および `SIGTERM` 時のクリーン終了処理をテスト先行（TDD）で実装した。
+
+### 決定事項
+
+- `@slack/bolt` の `App` は `token` を直接渡すと起動時（`tokenVerificationEnabled: true`）または初回イベント時に外部 `auth.test` API 呼び出しが発生し、テストやコールドスタート時の失敗要因となるため、`authorize: async () => ({ botToken })` を渡して外部通信を発生させない構成とした。
+- `ExpressReceiver` の署名検証ミドルウェアは署名不正・タイムスタンプ 5 分超・ヘッダー欠落時に空ボディで HTTP 401 を返すため、`router.use('/slack/events', ...)` で 4xx の空ボディ応答を固定 JSON（401: `{ error: 'unauthorized' }`、400/413: `{ error: 'bad_request' }`）へ正規化した。
+- `EnqueueInProgressError` と `EnqueueTaskError` に `code` プロパティを持たせ、`App.handleError` による `UnknownError` ラップを防いで `processEventErrorHandler` で HTTP 503 / 500 を正確に返し分けられるようにした。
+- 計画 Task 6 の `slack.event_ignored`（`outcome: 'disallowed_channel'`）に合わせ、`app/src/utils/logger.ts` の `LOG_OUTCOMES` に `'disallowed_channel'` を追加した。
+- `app/src/app.ts` はスライス 2 の R1-4 修正により `addRoutes(app)` が `/internal` の OIDC ガード後かつ `express.json({ limit: '64kb' })` より前に配置済みであったため、変更せず `index.ts` から `addRoutes` で `slackEventsRouter` をマウントした。
+
+### タスク一覧
+
+| タスク | 内容 | 状態 | チェックポイント tree |
+|---|---|---|---|
+| Task 5 | Firestore `slack_events` 排他リース（`firestore.ts`）・Cloud Tasks 登録（`tasks.ts`） | 完了 | 未取得（サンドボックス内で `.git/` が読み取り専用のため `Read-only file system` で `checkpoint` 不可） |
+| Task 6 | `@slack/bolt` `/slack/events` ハンドラ（`slack-events.ts`）・`logger.ts` 更新・`index.ts` 結線と `SIGTERM` close | 完了 | 未取得（同上） |
+
+### TDD 記録（RED → GREEN）
+
+- **Task 5 RED**:
+  - 先に `app/tests/services/firestore.test.ts` と `app/tests/services/tasks.test.ts` を作成し、`slack_events` 排他リース（未存在・終了状態・`ENQUEUED`・有効リース中・期限切れ/`FAILED` 再取得と既存フィールド保護・リーストークン検証・`text` 非保存・予約 ID 拒否・`close()`）および Cloud Tasks 登録（決定的 ID・OIDC・`dispatchDeadline: 180s`・2000ms timeout・`ALREADY_EXISTS` 成功扱い・予約 ID 拒否・`close()`）の失敗テストを書いた。
+  - 実行コマンド: `cd app && pnpm test tests/services/firestore.test.ts tests/services/tasks.test.ts`
+  - 失敗要約: 2 ファイルとも `firestore.ts` / `tasks.ts` 未実装により失敗。
+- **Task 5 GREEN**:
+  - `app/src/services/firestore.ts` と `app/src/services/tasks.ts` を実装し（`google-gax` 直接 import 回避と `firestore.test.ts` の Biome 修正後）、同コマンド・`tsc --noEmit`・`biome ci .` を再実行。
+  - 結果: `2 passed (2), Tests 24 passed (24)`、型検査・lint とも PASS。
+- **Task 6 RED**:
+  - 先に `app/tests/handlers/slack-events.test.ts` を作成し、実 HTTP サーバー + HMAC-SHA256 署名で 401 固定 JSON（未署名・不正署名・5 分超・未署名 `url_verification`）・署名付き `url_verification` 200・非 `app_mention` 200・許可外チャンネル 200・`bot_id`/`subtype`/不正 `user`/予約 `event_id`/`ts`・`text` 欠落 200・重複 `event_id` 200・リース中 `ENQUEUING` 503・enqueue 失敗 500→再送 200・`markEventEnqueued` 失敗 WARN+200・3 秒以内応答・`console` 無出力・NFR-06 非漏洩のテストを書いた。
+  - 実行コマンド: `cd app && pnpm test tests/handlers/slack-events.test.ts`
+  - 失敗要約: `slack-events.ts` 未実装により失敗。
+- **Task 6 GREEN**:
+  - `app/src/utils/logger.ts`、`app/src/handlers/slack-events.ts`、`app/src/index.ts` を実装・更新し、初回 `pnpm check` で 503 判定（`App.handleError` の `asCodedError` ラップ）を検出して `code` プロパティ付与で修正後、`slack-events.test.ts`（19 passed → 追加テスト 3 件を加え 22 passed）および `cd app && pnpm check` を再実行。
+  - 結果: `11 passed (11), Tests 388 passed (388)`、行カバレッジ `90%`（閾値 80% 以上）。
+
+### 変更したファイル
+
+- **本番コード（8 ファイル・新規 502 行 + 更新 +49 / -15 行、テスト・文書・`pnpm-lock.yaml` 除く）**:
+  - `app/package.json`（UPDATE, +3 / -0 行、親セッションにて `@google-cloud/firestore` `^9.4.1`, `@google-cloud/tasks` `^7.4.1`, `@slack/bolt` `^5.2.1` を追加）
+  - `app/pnpm-workspace.yaml`（CREATE, 2 行、親セッションにて `allowBuilds: { protobufjs: false }` を追加）
+  - `app/Dockerfile`（UPDATE, +1 / -1 行、親セッションにて `COPY` に `pnpm-workspace.yaml` を追加）
+  - `app/src/services/firestore.ts`（CREATE, 134 行）: `createFirestoreDb`、`createEventStore`（`claimSlackEvent`, `markEventEnqueued`, `markEventFailed`, `close`）、`isValidEventId`/`assertValidEventId` を実装。
+  - `app/src/services/tasks.ts`（CREATE, 111 行）: `createTaskEnqueuer`（決定的 ID `prepare-${eventId}`, OIDC トークン, `dispatchDeadline: 180s`, 2000ms timeout, `ALREADY_EXISTS` 成功扱い, `close`）を実装。
+  - `app/src/handlers/slack-events.ts`（CREATE, 255 行）: `createSafeBoltLogger`、`createSlackEventsRouter`（`ExpressReceiver` + `App`、`processBeforeResponse: true`、401/503/500/200 制御、チャンネル制限・イベント検証）を実装。
+  - `app/src/utils/logger.ts`（UPDATE, +1 / -0 行）: `LOG_OUTCOMES` に `'disallowed_channel'` を追加。
+  - `app/src/index.ts`（UPDATE, +44 / -14 行）: Firestore / Cloud Tasks / `slackEventsRouter` を結線し、`SIGTERM` 時の `server.close()` 完了後 `eventStore.close()`・`taskEnqueuer.close()` を実装。
+- **ロックファイル（生成物、1 ファイル）**:
+  - `app/pnpm-lock.yaml`（UPDATE、親セッションにて更新）
+- **テスト（3 ファイル）**:
+  - `app/tests/services/firestore.test.ts`（CREATE, 226 行）
+  - `app/tests/services/tasks.test.ts`（CREATE, 108 行）
+  - `app/tests/handlers/slack-events.test.ts`（CREATE, 429 行）
+- **計画・レポート（2 ファイル）**:
+  - `docs/PRPs/plans/phase-4-request-preview.plan.md`（UPDATE）: スライス 3 の Status を `complete` に更新。
+  - `docs/PRPs/reports/phase-4-request-preview-report.md`（UPDATE）: 本節を追記。
+
+### Validation Commands 実行結果
+
+| コマンド | 結果 | 備考 |
+|---|---|---|
+| `pnpm --dir app audit --audit-level=high` | PASS | 親セッションにて実行済み（`No known vulnerabilities found`） |
+| `cd app && pnpm check` | PASS | `biome ci .`（28 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage`（11 files, 388 passed, 行カバレッジ `90%`：`firestore.ts` 94.64%, `tasks.ts` 100%, `slack-events.ts` 88.63%） |
+| `gitleaks detect --no-git --redact --no-banner --source .` | PASS | `no leaks found` |
+| `markdownlint-cli2 "docs/PRPs/plans/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md"` | PASS | 下表実行後確認 |
+
+### 確認した受入条件（スライス 3 範囲）
+
+- **TC-FR-01-01**: 許可外チャンネルからの `app_mention` を HTTP 200 で無処理・無投稿終了（`slack.event_ignored` / `outcome: 'disallowed_channel'`）することを結合テストで確認済み。
+- **TC-FR-01-02**: `slack_events/{eventId}` の `ENQUEUED` / 終了状態重複時に HTTP 200 で再登録しないことを単体・結合テストで確認済み。
+- **TC-FR-01-03**: Cloud Tasks 登録失敗時に `markEventFailed`（`FAILED` 遷移）+ `slack.enqueue_failed`（`ERROR`）+ HTTP 500 を返し、続く再送分で再取得・登録成功し HTTP 200 を返すことを結合テストで確認済み。リース有効中競合（`enqueue_in_progress`）は HTTP 503 を返し再送を維持する。
+- **TC-FR-01-04**: `app_mention` 受付で enqueue のみを待ち、実 HTTP 結合テストで 3 秒以内応答と非同期タスク生成を確認済み。
+- **TC-NFR-01-01**: 未署名・署名不正・タイムスタンプ 5 分超・未署名 `url_verification` を HTTP 401 固定 JSON で拒否することを実 HTTP 結合テストで確認済み。
+- **TC-NFR-05-01**: `cd app && pnpm check` で Biome・`tsc --noEmit`・Vitest 行カバレッジ `90%`（>= 80%）達成。
+- **TC-NFR-06-01**: `createSafeBoltLogger` を `ExpressReceiver` と `App` の両方に渡し、`console` 出力がゼロであること、ログに署名・トークン・依頼文・メールアドレスが含まれないこと、Firestore `slack_events/{eventId}` に `text` が保存されないことを確認済み。
+
+### 逸脱・特記事項
+
+- **pnpm 12 ビルド許可設定と Dockerfile 更新**: 親セッションにて `protobufjs@7.6.6` の `ERR_PNPM_IGNORED_BUILDS` 対応として `app/pnpm-workspace.yaml`（`allowBuilds: { protobufjs: false }`）が追加され、`app/Dockerfile` の `COPY` に `pnpm-workspace.yaml` が追加された。
+- **チェックポイント tree**: スライス 1・2 と同様、サンドボックス内で `.git/` が読み取り専用のため `checkpoint()`（`git add -A` / `git write-tree`）は `Read-only file system` で実行不可だった。
+- **`app/src/app.ts` 非変更**: R1-4 修正により既に `addRoutes(app)` の配置が条件を満たしていたため、`app/src/app.ts` は変更せず `index.ts` からルートを注入した。
+
+### 後続工程（Phase 5 / 運用監視）への引き継ぎ
+
+- **監視必須ログ（`slack.enqueue_failed`）**: Cloud Tasks への登録失敗時に Slack が最大 3 回再送しても全敗した場合、依頼が失われ得るため、運用上 `message="slack.enqueue_failed"`（`severity="ERROR"`）を Phase 5 最初に入れるログベースのエラー監視アラート対象に含めること。
+
+### 1 回目レビュー修正（R1-1〜R1-10）
+
+- **対象指摘**: `docs/PRPs/reviews/phase-4-request-preview-s3-review.md` の `R1-1`〜`R1-10`（すべて `fixed`）
+- **TDD 記録**:
+  - RED: `app/tests/services/firestore.test.ts`、`app/tests/handlers/slack-events.test.ts`、`app/tests/index.test.ts` に再現テストを追加・更新し、`cd app && pnpm test tests/services/firestore.test.ts tests/services/tasks.test.ts tests/handlers/slack-events.test.ts tests/index.test.ts` で対象ファイル（`firestore.test.ts` 5 件・`slack-events.test.ts` 21 件・`index.test.ts` 読込エラー）が意図通り失敗することを確認。
+  - GREEN: 5 ファイル（`app/.dockerignore`・`app/src/services/firestore.ts`・`app/src/services/tasks.ts`・`app/src/handlers/slack-events.ts`・`app/src/index.ts`）を修正後、対象 4 テストファイル（`4 passed, 73 passed`）に続き、`cd app && pnpm check` で `biome ci .`（29 files, 0 errors）・`tsc --noEmit`・`vitest run --coverage`（12 ファイル・415/415 テスト通過、行カバレッジ `91.92%`）が PASS することを確認。
+- **修正内容**:
+  - `R1-1` (`app/.dockerignore`): `!pnpm-workspace.yaml` を追加し `Dockerfile` の `COPY` 対象から除外されないよう修正。
+  - `R1-2` (`app/src/handlers/slack-events.ts`): `ExpressReceiver` に `bodyLimit: '64kb'` を明示し、超過時に 413 `{ error: 'payload_too_large' }` を返す結合テストを追加。
+  - `R1-3` (`app/src/services/firestore.ts`): `runTransactionWithTimeout` で `maxAttempts: 2` とアプリ側タイムアウト（既定 `2000ms`、`EventStoreOptions.transactionTimeoutMs` で上書き可、`finally` で `clearTimeout`）を実装し、タイムアウト・タイマー解放テストを追加。
+  - `R1-4` (`app/src/handlers/slack-events.ts`): `EnqueueTaskError` をモジュール上部へ移動して `instanceof` 判定に統一し、`unwrapBoltError` で Bolt の `UnknownError.original` をほどいて `slack.process_error` / `slack.post_ack_error` / 503 判定に渡すよう修正。
+  - `R1-5` (`app/src/handlers/slack-events.ts`): `app_mention` 処理を `parseAppMentionEvent` と `handleAppMention` へ分割して二重 `as` キャストを排除し、`bot_id !== undefined` / `subtype !== undefined` と非文字列・不正形式 `thread_ts` 拒否へ修正。
+  - `R1-6` (`app/src/index.ts`): `closeResources` を抽出し、`SIGTERM` 時の `Promise.allSettled` で `rejected` になった終了処理を `logger.error('server.close_failed', { error: result.reason })` で記録するよう修正（`app/tests/index.test.ts` 追加）。
+  - `R1-7` (`app/src/handlers/slack-events.ts`): `hasValidSlackSignatureHeaders` と `router.post('/slack/events', ...)` 前置検証を追加し、`x-slack-request-timestamp`（`/^\d{1,12}$/` かつ `±300` 秒以内）と `x-slack-signature`（`/^v0=[0-9a-f]{64}$/`）の不一致時に 401 `{ error: 'unauthorized' }` を返すよう修正（単体・結合テスト追加）。
+  - `R1-8` (`app/src/services/firestore.ts`): `claimSlackEvent` で `data.postAttempted === true` および未知 `status`（`undefined` 含む `'ENQUEUED'` / `'ENQUEUING'` / `'FAILED'` 以外）を `{ claimed: false, reason: 'already_handled' }` として拒否するよう修正。
+  - `R1-9` (`app/src/handlers/slack-events.ts`): `markEventEnqueued` が `false` を返した場合も `WARNING slack.enqueue_mark_failed` を記録し、失敗・`false` 分岐では `slack.enqueued` を出さずに `return` するよう修正。
+  - `R1-10` (`app/src/handlers/slack-events.ts`, `app/src/services/firestore.ts`, `app/src/services/tasks.ts`): `emptyErrorCode` で空応答 `>= 500` を `'internal_error'`・`413` を `'payload_too_large'`（401 は `'unauthorized'`、その他 4xx は `'bad_request'`）へ整理し、`new App({ ..., convoStore: false })` を指定、`firestore.ts` の `Record<string, unknown>` 明示と `toMillis` / `tasks.ts` `isAlreadyExistsError` の `in` 絞り込みで `as` キャストを排除。

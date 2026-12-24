@@ -8,6 +8,7 @@ const LOG_OUTCOMES = [
   'stub',
   'accepted',
   'duplicate',
+  'disallowed_channel',
   'ignored_channel',
   'ignored_event',
   'enqueued',
