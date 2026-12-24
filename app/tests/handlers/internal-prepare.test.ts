@@ -1,7 +1,8 @@
 import type { AddressInfo } from 'node:net';
 import express, { type Express } from 'express';
-import { afterEach, describe, expect, test } from 'vitest';
-import { createInternalPrepareHandler } from '../../src/handlers/internal-prepare.ts';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { createInternalPrepareHandler, parseTaskRetryCount } from '../../src/handlers/internal-prepare.ts';
+import type { PrepareService } from '../../src/services/prepare-service.ts';
 import { createCapturingLogger } from '../helpers.ts';
 
 const ALLOWED_CHANNEL = 'C0000001';
@@ -19,25 +20,32 @@ afterEach(async () => {
   );
 });
 
-async function servePrepare() {
+async function servePrepare(handleImpl?: PrepareService['handlePrepareTask']) {
   const { logger, lines } = createCapturingLogger();
+  const handlePrepareTask = vi.fn(
+    handleImpl ?? (async () => ({ httpStatus: 200 as const, status: 'accepted' as const }))
+  );
+  const prepareService: PrepareService = { handlePrepareTask };
   const app = express();
   app.use('/internal', express.json({ limit: '64kb' }));
-  app.post('/internal/tasks/prepare', createInternalPrepareHandler({ allowedChannelId: ALLOWED_CHANNEL, logger }));
+  app.post(
+    '/internal/tasks/prepare',
+    createInternalPrepareHandler({ allowedChannelId: ALLOWED_CHANNEL, prepareService, logger })
+  );
 
   const server = await new Promise<ReturnType<Express['listen']>>(resolve => {
     const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
   });
   servers.push(server);
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const post = (body: unknown) =>
+  const post = (body: unknown, headers: Record<string, string> = {}) =>
     fetch(`${base}/internal/tasks/prepare`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', connection: 'close' },
+      headers: { 'content-type': 'application/json', connection: 'close', ...headers },
       body: JSON.stringify(body)
     });
   const logged = () => lines.map(line => JSON.parse(line) as Record<string, unknown>);
-  return { post, lines, logged };
+  return { post, lines, logged, handlePrepareTask };
 }
 
 const VALID_PAYLOAD = {
@@ -50,25 +58,38 @@ const VALID_PAYLOAD = {
 };
 
 describe('createInternalPrepareHandler', () => {
-  test('returns 200 and logs prepare.received without leaking text on valid payload', async () => {
-    const { post, lines, logged } = await servePrepare();
+  test('delegates valid payload to prepareService with parsed retryCount and propagates status', async () => {
+    const { post, lines, handlePrepareTask } = await servePrepare(async () => ({
+      httpStatus: 503,
+      status: 'retryable_error'
+    }));
 
-    const response = await post(VALID_PAYLOAD);
+    const response = await post(VALID_PAYLOAD, { 'x-cloudtasks-taskretrycount': '3' });
     const body = await response.json();
 
-    expect(response.status).toBe(200);
-    expect(body).toEqual({ status: 'accepted' });
-    expect(logged()).toEqual([
-      expect.objectContaining({
-        severity: 'INFO',
-        message: 'prepare.received',
-        request_id: 'Ev12345_abc-1',
-        outcome: 'stub'
-      })
-    ]);
+    expect(response.status).toBe(503);
+    expect(body).toEqual({ status: 'retryable_error' });
+    expect(handlePrepareTask).toHaveBeenCalledWith(VALID_PAYLOAD, 3);
     expect(lines.join('')).not.toContain('taro@example.com');
-    expect(lines.join('')).not.toContain('請求書');
-    expect(lines.join('')).not.toContain('U0000001');
+  });
+
+  test.each([
+    ['missing header', undefined, 0],
+    ['zero', '0', 0],
+    ['negative', '-1', 0],
+    ['non-numeric', 'abc', 0],
+    ['decimal', '1.5', 0],
+    ['too large', '1000', 0],
+    ['embedded space', '2 3', 0]
+  ])('parses X-CloudTasks-TaskRetryCount safely (%s -> %i)', async (_label, headerValue, expected) => {
+    const { post, handlePrepareTask } = await servePrepare();
+    const headers: Record<string, string> =
+      headerValue === undefined ? {} : { 'x-cloudtasks-taskretrycount': headerValue };
+
+    const response = await post(VALID_PAYLOAD, headers);
+
+    expect(response.status).toBe(200);
+    expect(handlePrepareTask).toHaveBeenCalledWith(VALID_PAYLOAD, expected);
   });
 
   test.each([
@@ -91,22 +112,32 @@ describe('createInternalPrepareHandler', () => {
     ['empty text', { ...VALID_PAYLOAD, text: '' }],
     ['whitespace-only text', { ...VALID_PAYLOAD, text: '   \n\t ' }],
     ['text exceeding 4000 chars', { ...VALID_PAYLOAD, text: 'あ'.repeat(4001) }]
-  ])('returns 200 fixed JSON and logs ERROR on invalid payload (%s)', async (_label, payload) => {
-    const { post, lines, logged } = await servePrepare();
+  ])(
+    'returns 200 fixed JSON and logs ERROR without calling prepareService on invalid payload (%s)',
+    async (_label, payload) => {
+      const { post, lines, logged, handlePrepareTask } = await servePrepare();
 
-    const response = await post(payload);
-    const body = await response.text();
+      const response = await post(payload);
+      const body = await response.text();
 
-    expect(response.status).toBe(200);
-    expect(JSON.parse(body)).toEqual({ status: 'invalid_payload' });
-    expect(body).not.toContain('taro');
-    expect(logged()).toEqual([
-      expect.objectContaining({
-        severity: 'ERROR',
-        message: 'prepare.invalid_payload',
-        component: 'prepare'
-      })
-    ]);
-    expect(lines.join('')).not.toContain('taro');
+      expect(response.status).toBe(200);
+      expect(JSON.parse(body)).toEqual({ status: 'invalid_payload' });
+      expect(handlePrepareTask).not.toHaveBeenCalled();
+      expect(body).not.toContain('taro');
+      expect(logged()).toEqual([
+        expect.objectContaining({
+          severity: 'ERROR',
+          message: 'prepare.invalid_payload',
+          component: 'prepare'
+        })
+      ]);
+      expect(lines.join('')).not.toContain('taro');
+    }
+  );
+
+  test('parseTaskRetryCount rejects non-string and whitespace-padded values directly', () => {
+    expect(parseTaskRetryCount(' 2 ')).toBe(0);
+    expect(parseTaskRetryCount(['2'])).toBe(0);
+    expect(parseTaskRetryCount('4')).toBe(4);
   });
 });

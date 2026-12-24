@@ -1,19 +1,29 @@
 /**
  * @module services/firestore
- * Firestore 上の `slack_events` コレクションを用いたイベント重複排除とエンキューリース管理を提供する。
+ * Firestore 上の `slack_events` コレクションを用いたイベント重複排除、エンキューリース管理、
+ * および `prepare` タスク実行リース・`postAttempted` / `POST_UNKNOWN` 管理を提供する。
  */
 import { randomUUID } from 'node:crypto';
 import { Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
 
 const SLACK_EVENTS_COLLECTION = 'slack_events';
 const ENQUEUE_LEASE_TTL_MS = 30_000;
+const PREPARE_LEASE_TTL_MS = 240_000;
 const DEFAULT_TRANSACTION_TIMEOUT_MS = 2000;
 const TRANSACTION_MAX_ATTEMPTS = 2;
 const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const FIRESTORE_RESERVED_ID_PATTERN = /^__.*__$/;
 const TERMINAL_PREPARE_STATES = new Set(['DONE', 'TERMINAL_FAILED', 'POST_UNKNOWN']);
 
-/** {@link createEventStore} の動作オプション。 */
+/** `prepare` リーストークン不一致または状態競合を表すエラー。 */
+export class LeaseLostError extends Error {
+  constructor() {
+    super('Prepare lease lost or state mismatch');
+    this.name = 'LeaseLostError';
+  }
+}
+
+/** {@link createEventStore} / {@link createPrepareStore} の動作オプション。 */
 export type EventStoreOptions = Readonly<{
   /** 現在時刻を返すクロック関数（テスト差し替え用）。 */
   clock?: () => Date;
@@ -39,6 +49,35 @@ export type EventStore = Readonly<{
   markEventFailed: (eventId: string, leaseToken: string) => Promise<boolean>;
   /** 背後にある Firestore クライアント接続を終了する。 */
   close: () => Promise<void>;
+}>;
+
+/** {@link PrepareStore.claimPrepare} の戻り値型。 */
+export type ClaimPrepareResult =
+  | { claimed: true; leaseToken: string }
+  | { claimed: false; reason: 'already_handled' | 'post_ambiguous' | 'in_progress' };
+
+/** {@link PrepareStore.markPrepareDone} の追加オプション。 */
+export type PrepareDoneOptions = Readonly<{
+  /** 最終状態（既定値 `'DONE'`）。 */
+  state?: 'DONE' | 'TERMINAL_FAILED';
+  /** Slack 投稿成功時の応答メッセージ ts。 */
+  replyMessageTs?: string;
+}>;
+
+/** `prepare` タスクの実行リースおよび `postAttempted` / `POST_UNKNOWN` 状態を Firestore で管理するストア。 */
+export type PrepareStore = Readonly<{
+  /** `prepare` 処理の排他リーストークンを取得する。 */
+  claimPrepare: (eventId: string) => Promise<ClaimPrepareResult>;
+  /** Slack 投稿試行直前に `postAttempted: true` を記録する（`postAttempted !== true` とリース一致を検証）。 */
+  markPostAttempted: (eventId: string, leaseToken: string) => Promise<void>;
+  /** 未投稿確定の Slack 拒否時に `postAttempted: false` へ戻す（リース一致を検証）。 */
+  clearPostAttempted: (eventId: string, leaseToken: string) => Promise<void>;
+  /** 再試行可能エラー時に `prepareState: 'RETRYABLE_FAILED'` へ解放する（リース一致を検証）。 */
+  releasePrepareForRetry: (eventId: string, leaseToken: string) => Promise<void>;
+  /** 終了状態（`DONE` または `TERMINAL_FAILED`）へ遷移させる（リース一致を検証）。 */
+  markPrepareDone: (eventId: string, leaseToken: string, options?: PrepareDoneOptions) => Promise<void>;
+  /** Slack 投稿結果不明時に `POST_UNKNOWN` へ遷移させる（リース一致を検証）。 */
+  markPostUnknown: (eventId: string, leaseToken: string) => Promise<void>;
 }>;
 
 /**
@@ -106,6 +145,18 @@ async function runTransactionWithTimeout<T>(
   }
 }
 
+function resolveStoreConfig(clockOrOptions?: (() => Date) | EventStoreOptions): {
+  clock: () => Date;
+  transactionTimeoutMs: number;
+} {
+  const options: EventStoreOptions =
+    typeof clockOrOptions === 'function' ? { clock: clockOrOptions } : (clockOrOptions ?? {});
+  return {
+    clock: options.clock ?? (() => new Date()),
+    transactionTimeoutMs: options.transactionTimeoutMs ?? DEFAULT_TRANSACTION_TIMEOUT_MS
+  };
+}
+
 /**
  * Slack イベントの重複排除およびエンキューリース管理を行う {@link EventStore} を生成する。
  *
@@ -114,10 +165,7 @@ async function runTransactionWithTimeout<T>(
  * @returns {@link EventStore} 実装オブジェクト。
  */
 export function createEventStore(db: Firestore, clockOrOptions?: (() => Date) | EventStoreOptions): EventStore {
-  const options: EventStoreOptions =
-    typeof clockOrOptions === 'function' ? { clock: clockOrOptions } : (clockOrOptions ?? {});
-  const clock = options.clock ?? (() => new Date());
-  const transactionTimeoutMs = options.transactionTimeoutMs ?? DEFAULT_TRANSACTION_TIMEOUT_MS;
+  const { clock, transactionTimeoutMs } = resolveStoreConfig(clockOrOptions);
 
   const eventDoc = (eventId: string) => {
     assertValidEventId(eventId);
@@ -206,5 +254,144 @@ export function createEventStore(db: Firestore, clockOrOptions?: (() => Date) | 
     markEventEnqueued: (eventId, leaseToken) => finishEnqueue(eventId, leaseToken, 'ENQUEUED', 'enqueuedAt'),
     markEventFailed: (eventId, leaseToken) => finishEnqueue(eventId, leaseToken, 'FAILED', 'failedAt'),
     close: () => db.terminate()
+  };
+}
+
+/**
+ * `prepare` タスクの実行リースおよび `postAttempted` / `POST_UNKNOWN` を管理する {@link PrepareStore} を生成する。
+ *
+ * @param db - 使用する Firestore クライアントインスタンス。
+ * @param clockOrOptions - 現在時刻関数または {@link EventStoreOptions}。
+ * @returns {@link PrepareStore} 実装オブジェクト。
+ */
+export function createPrepareStore(db: Firestore, clockOrOptions?: (() => Date) | EventStoreOptions): PrepareStore {
+  const { clock, transactionTimeoutMs } = resolveStoreConfig(clockOrOptions);
+
+  const eventDoc = (eventId: string) => {
+    assertValidEventId(eventId);
+    return db.collection(SLACK_EVENTS_COLLECTION).doc(eventId);
+  };
+
+  async function claimPrepare(eventId: string): Promise<ClaimPrepareResult> {
+    const ref = eventDoc(eventId);
+    return runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
+      const snap = await tx.get(ref);
+      const now = clock();
+      const nowTs = Timestamp.fromDate(now);
+      const leaseUntilTs = Timestamp.fromDate(new Date(now.getTime() + PREPARE_LEASE_TTL_MS));
+
+      if (!snap.exists) {
+        const leaseToken = randomUUID();
+        tx.set(ref, {
+          eventId,
+          prepareState: 'RUNNING',
+          prepareLeaseToken: leaseToken,
+          prepareLeaseUntil: leaseUntilTs,
+          postAttempted: false,
+          createdAt: nowTs,
+          updatedAt: nowTs
+        });
+        return { claimed: true, leaseToken };
+      }
+
+      const data: Record<string, unknown> = snap.data() ?? {};
+      if (typeof data.prepareState === 'string' && TERMINAL_PREPARE_STATES.has(data.prepareState)) {
+        return { claimed: false, reason: 'already_handled' };
+      }
+
+      const leaseUntilMs = toMillis(data.prepareLeaseUntil);
+      if (data.prepareState === 'RUNNING' && leaseUntilMs !== undefined && isLeaseActive(data.prepareLeaseUntil, now)) {
+        return { claimed: false, reason: 'in_progress' };
+      }
+
+      if (data.postAttempted === true) {
+        tx.update(ref, {
+          prepareState: 'POST_UNKNOWN',
+          prepareLeaseToken: null,
+          prepareLeaseUntil: null,
+          updatedAt: nowTs
+        });
+        return { claimed: false, reason: 'post_ambiguous' };
+      }
+
+      if (data.postAttempted !== undefined && data.postAttempted !== false) {
+        return { claimed: false, reason: 'already_handled' };
+      }
+
+      const canReclaim =
+        data.prepareState === undefined ||
+        data.prepareState === 'RETRYABLE_FAILED' ||
+        (data.prepareState === 'RUNNING' && leaseUntilMs !== undefined && !isLeaseActive(data.prepareLeaseUntil, now));
+      if (!canReclaim) {
+        return { claimed: false, reason: 'already_handled' };
+      }
+
+      const leaseToken = randomUUID();
+      tx.update(ref, {
+        prepareState: 'RUNNING',
+        prepareLeaseToken: leaseToken,
+        prepareLeaseUntil: leaseUntilTs,
+        updatedAt: nowTs
+      });
+      return { claimed: true, leaseToken };
+    });
+  }
+
+  async function updateWithLease(
+    eventId: string,
+    leaseToken: string,
+    buildPatch: (data: Record<string, unknown>, nowTs: Timestamp) => Record<string, unknown>
+  ): Promise<void> {
+    const ref = eventDoc(eventId);
+    await runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) {
+        throw new LeaseLostError();
+      }
+      const data: Record<string, unknown> = snap.data() ?? {};
+      if (data.prepareState !== 'RUNNING' || data.prepareLeaseToken !== leaseToken) {
+        throw new LeaseLostError();
+      }
+      const nowTs = Timestamp.fromDate(clock());
+      tx.update(ref, buildPatch(data, nowTs));
+    });
+  }
+
+  return {
+    claimPrepare,
+    markPostAttempted: (eventId, leaseToken) =>
+      updateWithLease(eventId, leaseToken, (data, nowTs) => {
+        if (data.postAttempted === true) {
+          throw new LeaseLostError();
+        }
+        return { postAttempted: true, updatedAt: nowTs };
+      }),
+    clearPostAttempted: (eventId, leaseToken) =>
+      updateWithLease(eventId, leaseToken, (_data, nowTs) => ({
+        postAttempted: false,
+        updatedAt: nowTs
+      })),
+    releasePrepareForRetry: (eventId, leaseToken) =>
+      updateWithLease(eventId, leaseToken, (_data, nowTs) => ({
+        prepareState: 'RETRYABLE_FAILED',
+        prepareLeaseToken: null,
+        prepareLeaseUntil: null,
+        updatedAt: nowTs
+      })),
+    markPrepareDone: (eventId, leaseToken, options) =>
+      updateWithLease(eventId, leaseToken, (_data, nowTs) => ({
+        prepareState: options?.state ?? 'DONE',
+        prepareLeaseToken: null,
+        prepareLeaseUntil: null,
+        ...(options?.replyMessageTs !== undefined && { replyMessageTs: options.replyMessageTs }),
+        updatedAt: nowTs
+      })),
+    markPostUnknown: (eventId, leaseToken) =>
+      updateWithLease(eventId, leaseToken, (_data, nowTs) => ({
+        prepareState: 'POST_UNKNOWN',
+        prepareLeaseToken: null,
+        prepareLeaseUntil: null,
+        updatedAt: nowTs
+      }))
   };
 }

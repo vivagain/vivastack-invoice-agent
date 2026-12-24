@@ -9,7 +9,11 @@ import { createApp } from './app.ts';
 import { ConfigError, loadConfig } from './config/env.ts';
 import { createInternalPrepareHandler } from './handlers/internal-prepare.ts';
 import { createSlackEventsRouter } from './handlers/slack-events.ts';
-import { createEventStore, createFirestoreDb } from './services/firestore.ts';
+import { createEventStore, createFirestoreDb, createPrepareStore } from './services/firestore.ts';
+import { createGeminiExtractor } from './services/gemini.ts';
+import { createPrepareService } from './services/prepare-service.ts';
+import { createCustomerSheetReader } from './services/sheets.ts';
+import { createSlackPoster } from './services/slack-poster.ts';
 import { createTaskEnqueuer } from './services/tasks.ts';
 import { createLogger, type Logger } from './utils/logger.ts';
 import { createOidcAuthMiddleware, verifyRuntimeProjectId } from './utils/oidc-auth.ts';
@@ -46,6 +50,26 @@ async function start(): Promise<void> {
 
   const db = createFirestoreDb(config.gcpProjectId, config.firestoreDatabaseId);
   const eventStore = createEventStore(db);
+  const prepareStore = createPrepareStore(db);
+  const geminiExtractor = createGeminiExtractor({
+    apiKey: config.geminiApiKey,
+    model: config.geminiModel
+  });
+  const customerSheetReader = createCustomerSheetReader({
+    spreadsheetId: config.spreadsheetId
+  });
+  const slackPoster = createSlackPoster({
+    botToken: config.slackBotToken,
+    logger: defaultLogger
+  });
+  const prepareService = createPrepareService({
+    prepareStore,
+    geminiExtractor,
+    customerSheetReader,
+    slackPoster,
+    invoiceFilePrefixes: config.invoiceFilePrefixes,
+    logger: defaultLogger
+  });
   const taskEnqueuer = createTaskEnqueuer({
     projectId: config.gcpProjectId,
     location: config.gcpRegion,
@@ -69,6 +93,7 @@ async function start(): Promise<void> {
   });
   const prepareHandler = createInternalPrepareHandler({
     allowedChannelId: config.allowedChannelId,
+    prepareService,
     logger: defaultLogger
   });
 

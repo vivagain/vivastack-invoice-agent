@@ -381,3 +381,104 @@ Gemini 抽出プロンプト YAML（`app/prompts/extract-invoice-request.yaml`�
     - `R1-9`: `buildClarificationMessage` を `switch (input.kind)` + `never` 網羅チェック化して `as` キャストを排除し、`buildPreviewMessage` で `contactName.trim()` を適用。
     - `R1-10`・`R1-11`: `previousYearMonth` の JSDoc に `YYYY-MM` 前提を明記し、未網羅テストケースおよびレポート/レビュー記録を更新。
   - **再検証結果**: 対象ドメインテスト 4 ファイル（40/40 passed）確認後、`cd app && pnpm check`（`biome ci .`・`tsc --noEmit`・`vitest run --coverage`: 16 files, 455 passed, 全体行カバレッジ `94.76%`）、`yamllint app/prompts/extract-invoice-request.yaml`、`markdownlint-cli2` を実行して PASS を確認した。
+
+## スライス 5
+
+### 概要
+
+Gemini 抽出サービス（`app/src/services/gemini.ts`、`import.meta.url` 基準 YAML 読込・送信前サニタイズ・`temperature`/`topP`/`topK` 不使用・25s timeout）、Sheets 顧客マスタ読取サービス（`app/src/services/sheets.ts`、`spreadsheets.readonly`・重複ヘッダー/不完全行拒否・生文字列保持・15s timeout）、Slack 投稿サービス（`app/src/services/slack-poster.ts`、`WebClient` 安全ロガー・`retries: 0`・`rejectRateLimitedCalls: true`・10s timeout）、Firestore `prepare` 実行リースと `POST_UNKNOWN` 管理（`app/src/services/firestore.ts`、`claimPrepare` 240s リース・全更新時の `prepareLeaseToken` トランザクション検証・`LeaseLostError`）、および `prepare-service.ts`（統一 `classifyPrepareError`・全投稿前 `markPostAttempted`・エラー通知 `try/catch`・聞き返し経路・`explicit_files` 時の `checkCustomerConflict` 呼び出し・スライス 6 接続前の暫定案内）と `/internal/tasks/prepare` の本配線をテスト先行（TDD）で実装した。
+
+### 決定事項
+
+- `app/src/services/firestore.ts` において、既存の `EventStore`（`slack-events.ts` とそのモックテストが依存）への破壊的変更を避けるため、`prepare` 実行リース・`postAttempted` / `POST_UNKNOWN` 操作は同一 `slack_events` コレクションを共有する独立ストア `createPrepareStore(db, clockOrOptions)`（`PrepareStore` 型）として実装し、`src/index.ts` で同一の `Firestore` インスタンスを渡して結線した。
+- `app/src/services/gemini.ts` の送信前サニタイズ `sanitizeForGemini` では、Slack メンション除去および `<mailto:...>`・メールアドレスの `[email]` マスクに加え、スライス 4 からの引き継ぎ事項として `<request_text>` / `</request_text>` タグ脱出（大文字小文字・空白・属性・閉じ括弧欠落を含む）を `[tag]` へ無害化した上で `<request_text>...</request_text>` でデータ分離した。
+- `app/src/services/prepare-service.ts` の `explicit_files` 経路では、先に `matchCustomerById` でファイル名側顧客の登録・重複・有効性・メールアドレスを確認し、`matched` 時に必ず `checkCustomerConflict` を呼んで本文中の取引先表現との食い違いを検出する順序とした。
+- `app/src/utils/logger.ts` の `LOG_OUTCOMES` は既存 enum（`already_handled`, `post_ambiguous`, `in_progress`, `clarification_sent`, `usage_guidance`, `retryable_error`, `terminal_failed`, `post_unknown`, `accepted`）で不足なく表現できたため変更しなかった。
+- `app/tests/app.test.ts` の `createInternalPrepareHandler` 呼び出しには、本配線で必須となった `prepareService` スタブを追加した。
+
+### タスク一覧
+
+| タスク | 内容 | 状態 | チェックポイント tree |
+|---|---|---|---|
+| Task 9 | `gemini.ts`・`sheets.ts`・`slack-poster.ts` 作成と `firestore.ts` `createPrepareStore` 拡張 | 完了 | 未取得（サンドボックス内で `.git/` が読み取り専用のため `Read-only file system` で `checkpoint` 不可） |
+| Task 10 | `prepare-service.ts` 作成と `internal-prepare.ts`・`index.ts` 本配線 | 完了 | 未取得（同上） |
+
+### TDD 記録（RED → GREEN）
+
+- **Task 9 RED**:
+  - 先に `app/tests/services/{gemini,sheets,slack-poster}.test.ts` を作成し、`app/tests/services/firestore.test.ts` に `createPrepareStore` の 11 テストを追加した。
+  - 実行コマンド: `cd app && pnpm test tests/services/gemini.test.ts tests/services/sheets.test.ts tests/services/slack-poster.test.ts tests/services/firestore.test.ts`
+  - 失敗要約: 3 ファイルが未実装モジュール読込エラー（`Cannot find module '../../src/services/...'`）で失敗し、`firestore.test.ts` は `createPrepareStore` 未実装により 11 テスト失敗（既存 20 テスト通過）。
+- **Task 9 GREEN**:
+  - `gemini.ts`・`sheets.ts`・`slack-poster.ts`・`firestore.ts` を実装し、テスト 4 ファイル全通過後に `tsc --noEmit` で検出した 2 点の型調整（`slack-poster.ts` の `blocks` 型絞り込み、`sheets.ts` の `values?: ... | undefined`）と `pnpm format` 整形を実施。
+  - 再実行結果: `4 passed (4), Tests 54 passed (54)`、`tsc --noEmit`・`biome ci .` とも PASS。
+- **Task 10 RED**:
+  - 先に `app/tests/services/prepare-service.test.ts` を作成し、`app/tests/handlers/internal-prepare.test.ts` と `app/tests/app.test.ts` を `prepareService` 委譲および `X-CloudTasks-TaskRetryCount` 検証に更新した。
+  - 実行コマンド: `cd app && pnpm test tests/services/prepare-service.test.ts tests/handlers/internal-prepare.test.ts tests/app.test.ts`
+  - 失敗要約: `prepare-service.test.ts` が未実装モジュールエラーで失敗、`internal-prepare.test.ts` は暫定ハンドラのため 8 テストが失敗。
+- **Task 10 GREEN**:
+  - `prepare-service.ts`・`internal-prepare.ts`・`index.ts` を実装・更新し、`internal-prepare.test.ts` の HTTP ヘッダ仕様（OWS トリム）に合わせたヘッダテスト更新＋`parseTaskRetryCount` 直接単体テスト追加を経て `cd app && pnpm format && pnpm check` を実行。
+  - 結果: `20 passed (20), Tests 517 passed (517)`、全体行カバレッジ `93.22%`。
+
+### 変更したファイル
+
+- **本番コード（8 ファイル・新規 958 行 + 更新 +234 / -13 行、ロックファイル・テスト・文書除く）**:
+  - `app/package.json`（UPDATE, +4 / -0 行、親セッションにて `@google/genai`, `@slack/web-api`, `googleapis`, `yaml` を追加）
+  - `app/src/services/gemini.ts`（CREATE, 185 行）: `import.meta.url` 基準 YAML 読込・Zod 検証、`sanitizeForGemini`、サンプリングパラメータ非送信、25s timeout、`GeminiOutputError`。
+  - `app/src/services/sheets.ts`（CREATE, 162 行）: `spreadsheets.readonly`、ヘッダー解決（重複/欠落/不完全行で `SheetsSchemaError`）、生文字列保持、15s timeout。
+  - `app/src/services/slack-poster.ts`（CREATE, 129 行）: `createSafeSlackWebLogger`、`createSlackWebClient`（`retries: 0`, `rejectRateLimitedCalls: true`, `timeout: 10000`）、`createSlackPoster`、`SlackPostRejectedError`。
+  - `app/src/services/firestore.ts`（UPDATE, +178 / -6 行）: `LeaseLostError` と `createPrepareStore`（`claimPrepare` 240s リース、`markPostAttempted`、`clearPostAttempted`、`releasePrepareForRetry`、`markPrepareDone`、`markPostUnknown`）を追加。
+  - `app/src/services/prepare-service.ts`（CREATE, 482 行）: `classifyPrepareError`、`postOnceAndFinish`（全投稿前 `markPostAttempted`・`definite_slack_reject`・`ambiguous_post`）、`sendErrorNotice`（`try/catch`・`prepare.error_notice_failed`・追い投稿禁止）、依頼長チェック・聞き返し・顧客照合・`checkCustomerConflict`・スライス 5 暫定案内を実装。
+  - `app/src/handlers/internal-prepare.ts`（UPDATE, +26 / -6 行）: `parseTaskRetryCount` と `prepareService.handlePrepareTask` への本配線を実装。
+  - `app/src/index.ts`（UPDATE, +26 / -1 行）: `prepareStore`, `geminiExtractor`, `customerSheetReader`, `slackPoster`, `prepareService` を生成し `createInternalPrepareHandler` に結線。
+- **ロックファイル（生成物、1 ファイル）**:
+  - `app/pnpm-lock.yaml`（UPDATE、親セッションにて更新）
+- **テスト（7 ファイル）**:
+  - `app/tests/services/gemini.test.ts`（CREATE）
+  - `app/tests/services/sheets.test.ts`（CREATE）
+  - `app/tests/services/slack-poster.test.ts`（CREATE）
+  - `app/tests/services/firestore.test.ts`（UPDATE）
+  - `app/tests/services/prepare-service.test.ts`（CREATE）
+  - `app/tests/handlers/internal-prepare.test.ts`（UPDATE）
+  - `app/tests/app.test.ts`（UPDATE）
+- **計画・レポート（2 ファイル）**:
+  - `docs/PRPs/plans/phase-4-request-preview.plan.md`（UPDATE）: スライス 5 の Status を `complete` に更新。
+  - `docs/PRPs/reports/phase-4-request-preview-report.md`（UPDATE）: 本節を追記。
+
+### Validation Commands 実行結果
+
+| コマンド | 結果 | 備考 |
+|---|---|---|
+| `pnpm --dir app audit --audit-level=high` | PASS | 親セッションにて実行済み（`No known vulnerabilities found`） |
+| `cd app && pnpm check` | PASS | `biome ci .`（46 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage`（20 files, 517 passed, 全体行カバレッジ `93.22%`：`firestore.ts` 96.58%, `gemini.ts` 100%, `sheets.ts` 98%, `slack-poster.ts` 100%, `prepare-service.ts` 83.43%, `internal-prepare.ts` 100%） |
+| `gitleaks detect --no-git --redact --no-banner --source .` | PASS | `no leaks found` |
+| `markdownlint-cli2 "docs/PRPs/plans/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md"` | PASS | 本節更新後に実行して確認 |
+
+### 確認した受入基準（スライス 5 範囲）
+
+- **TC-NFR-03-01**: Gemini 送信内容が JST 日付とサニタイズ済み `<request_text>`（メンション除去・メールマスク・タグ脱出無害化済み）のみであり、顧客情報・PDF・メール・`temperature`/`topP`/`top_p`/`topK`/`top_k` を一切含まないことを `gemini.test.ts` で確認済み。
+- **TC-FR-01-02 / 二重投稿・競合抑止**: `claimPrepare`（240s リース・`DONE`/`TERMINAL_FAILED`/`POST_UNKNOWN` 時 `200`・`postAttempted === true` 時 `POST_UNKNOWN` 遷移と `ERROR` ログ・有効リース中 `503`）、`prepareLeaseToken` トランザクション検証（`LeaseLostError`）、全 `chat.postMessage` 直前の `markPostAttempted`、`ambiguous_post` 時 `POST_UNKNOWN`（追い投稿なし）を `firestore.test.ts`・`prepare-service.test.ts` で確認済み。
+- **TC-FR-02〜04 / 聞き返し・案内経路**: 1,000 字超（Gemini 非呼出）・`usage_guidance`・`invalid_filename`・`inconsistent_filenames`・`conflict_with_filename`・`missing_customer`・`missing_month`・`customer_not_found`/`ambiguous`/`duplicate_id`/`inactive`/`invalid_emails`・`explicit_files` での `checkCustomerConflict` 実行・エラー通知 `try/catch`（`prepare.error_notice_failed`）・一時エラー `503` / 最終試行 `200` を `prepare-service.test.ts`・`internal-prepare.test.ts` で確認済み。
+- **TC-NFR-05-01 / TC-NFR-06-01**: `cd app && pnpm check`（行カバレッジ `93.22%` >= 80%）通過、`console` 非出力（`slack-poster.ts`）、エラー・ログへの PII / `reason` / トークン / 生エラーメッセージ非漏洩を確認済み。
+
+### 逸脱・特記事項
+
+- **チェックポイント tree**: スライス 1〜4 と同様、サンドボックス内で `.git/` が読み取り専用のため `checkpoint()`（`git add -A` / `git write-tree`）は `Read-only file system` で実行不可だった。
+- **本番コード行数（新規 958 行 + 更新 +234 / -13 行 / 8 ファイル）**: 計画見込み 479 行（上限 600 行）を超過した。主な要因は、(1) `AGENTS.md` 必須の JSDoc コメントと Biome `lineWidth: 120` 整形、(2) `prepare-service.ts` における `classifyPrepareError` 全分岐（`@slack/web-api` のエラー型・ステータス形状・`before_post` / `slack_post` フェーズ分離）と二重投稿防止（`markPostAttempted` / `sendErrorNotice` / `LeaseLostError` / `POST_UNKNOWN`）、(3) `firestore.ts` で既存 `EventStore` を壊さずに `createPrepareStore`（全トランザクション検証ヘルパー含む）を追加したことである。単一ファイルは最大 482 行（`prepare-service.ts`）に収まっており、責務ごとに分離されている。
+- **後続スライス（スライス 6）への引き継ぎ**: スライス 5 時点では Drive 検索・`file_states`・`approval_requests` 未接続のため、`prepare-service.ts` の正常到達時は暫定案内メッセージ（`PROVISIONAL_SLICE5_NOTICE`）を投稿して `DONE`・`200` としている。スライス 6（Task 11・12）で `drive.ts` と `firestore.ts` の契約を追加し、この暫定箇所を前月判定・履歴警告・`approval_requests` 保存・プレビュー投稿に置き換える。
+
+### 1 回目レビュー修正（R1-1〜R1-9）
+
+1 回目レビュー（`docs/PRPs/reviews/phase-4-request-preview-s5-review.md`）の指摘 `R1-1`〜`R1-9` について、テスト先行（RED → GREEN）で以下を修正した。
+
+- **R1-1（HIGH, `prepare-service.ts`）**: `postOnceAndFinish` 内の `clearPostAttempted`・`markPostUnknown`・`markPrepareDone` をそれぞれ独立した `try/catch` で保護し、`postAttempted: true` 確定後（`clearPostAttempted` 成功前）に Firestore 更新が失敗した場合は `releasePrepareForRetry`・`sendErrorNotice`・HTTP 503 へ落とさず、`ERROR` ログ（`component: 'firestore'`）または `LeaseLostError` 時 `WARN` ログを記録して HTTP `200` で停止するよう修正した。また `sendErrorNotice` で `postThreadMessage` と `markPrepareDone` の `try/catch` を分離し、未使用の `postAttemptedInRun` 引数と到達不能分岐を削除した。
+- **R1-2（MEDIUM, `gemini.ts`）**: `sanitizeForGemini` の先頭で改行・タブ以外の不可視/制御文字（`\p{Cc}`・`\p{Cf}`・`U+034F`・`U+180E`・異体字セレクタ `U+FE00..U+FE0F`, `U+E0100..U+E01EF`）を除去し `.normalize('NFKC')` を適用してからメンション除去・メールマスク・タグ無害化を実行するよう修正し、全角 `＠`・全角 `＜`/`＞`・ゼロ幅文字等混入タグの回帰テストを追加した。
+- **R1-3（MEDIUM, `prepare-service.ts`）**: `readHttpStatus` の `error.cause` 再帰に `MAX_CAUSE_DEPTH = 3` および訪問済み `Set<object>` による循環参照ガードを追加した。
+- **R1-4（MEDIUM, `firestore.ts`）**: `claimPrepare` で有効リース中 `RUNNING`（`toMillis(prepareLeaseUntil) !== undefined && isLeaseActive(...)`）の判定を `postAttempted === true` より前に移動し、再取得許可を `prepareState === undefined || prepareState === 'RETRYABLE_FAILED' || (prepareState === 'RUNNING' && toMillis(prepareLeaseUntil) !== undefined && !isLeaseActive(...))` かつ `postAttempted === undefined || postAttempted === false` に限定して未知/破損状態を `already_handled` でフェイルクローズするよう修正した。
+- **R1-5（MEDIUM, `prepare-service.ts`）**: `handleRetryableError` で `releasePrepareForRetry` が `LeaseLostError` 以外の例外を投げた場合も `catch` で `logger.error('prepare.release_retry_failed', { component: 'firestore', ... })` を記録した上で HTTP `503` `{ status: 'retryable_error' }` を返すよう修正した。
+- **R1-6（LOW, `prepare-service.ts`, `slack-poster.ts`）**: `slack_post` の `definite_slack_reject` 非リトライ HTTP ステータスを `400/401/403`（およびリトライ可 `429`）に限定して `404` を `ambiguous_post` とし、`slack-poster.ts` で `WebClient` に `allowAbsoluteUrls: false` を明示するとともに `response.ok !== true`（`response.ok === false` 以外の非 `true`）を曖昧エラーとして送出するよう修正した。
+- **R1-7（LOW, `sheets.ts`, `prepare-service.ts`）**: `sheets.ts` の `resolveHeaderIndices` をオブジェクトリテラル組み立てに変更、`prepare-service.ts` の `readProp` を `Reflect.get(target, key)` に変更し `as` キャストを除去した。
+- **R1-8（LOW, `prepare-service.test.ts`, `firestore.test.ts`）**: テスト名 `'without calling Sheets'` 修正に加え、`markPrepareDone` / `markPostUnknown` / `clearPostAttempted` 失敗、`definite_slack_reject` 非リトライ、`releasePrepareForRetry` の `LeaseLostError` / 一般失敗、`updateWithLease` の `!snap.exists` を含む再現テストを追加した。
+- **R1-9（LOW, `gemini.ts`, `sheets.ts`, `slack-poster.ts`, `prepare-service.ts`）**: 公開関数・インターフェースメソッドの `@throws` JSDoc を補完した。
+- **スライス 7 引き継ぎ（R1-10）**: `gemini.ts` の `z.toJSONSchema(ExtractedRequestSchema)` 出力と実 Gemini API（`responseJsonSchema`）の互換性検証は、スライス 7（Task 13/14 の `promptfoo`・`dev` 実機受入）で実 API に対して確認する。
+- **修正後検証**: `cd app && pnpm check` PASS（`biome ci .` 46 files / 0 issues、`tsc --noEmit` PASS、`vitest run --coverage` 20 files / 536 passed、全体行カバレッジ `93.93%`：`firestore.ts` 98.37%, `gemini.ts` 100%, `prepare-service.ts` 87.64%, `sheets.ts` 97.91%, `slack-poster.ts` 100%）。

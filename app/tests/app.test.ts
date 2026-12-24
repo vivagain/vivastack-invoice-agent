@@ -248,7 +248,11 @@ describe('/internal/* protection and routing', () => {
         }
       }
     });
-    const prepareHandler = createInternalPrepareHandler({ allowedChannelId: 'C0000001', logger });
+    const prepareHandler = createInternalPrepareHandler({
+      allowedChannelId: 'C0000001',
+      prepareService: { handlePrepareTask: async () => ({ httpStatus: 200, status: 'accepted' }) },
+      logger
+    });
     const app = createApp(logger, VERSION, undefined, { oidcAuth, prepareHandler });
     const server = await new Promise<ReturnType<Express['listen']>>(resolve => {
       const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
