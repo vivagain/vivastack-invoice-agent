@@ -66,14 +66,39 @@ VERDICT_SCHEMA = {
 
 
 def normalize(text):
+    """Collapse whitespace and lowercase text for finding deduplication keys.
+
+    Args:
+        text: Raw string or None.
+
+    Returns:
+        Normalized single-spaced lowercase string.
+    """
     return re.sub(r"\s+", " ", str(text or "")).strip().lower()
 
 
 def is_blocking(finding):
+    """Return whether a finding has blocking severity (``CRITICAL`` or ``HIGH``).
+
+    Args:
+        finding: Review finding dictionary.
+
+    Returns:
+        ``True`` if the finding severity is ``CRITICAL`` or ``HIGH``.
+    """
     return finding.get("severity") in ("CRITICAL", "HIGH")
 
 
 def review_prompt(dimension_label, diff_text):
+    """Build a reviewer agent prompt for a single review dimension.
+
+    Args:
+        dimension_label: Human-readable label describing the review dimension.
+        diff_text: Unified git diff text treated as untrusted input.
+
+    Returns:
+        Formatted prompt string for the reviewer agent.
+    """
     return "\n".join([
         f'Review the unified diff along the "{dimension_label}" dimension.',
         "Apply your standard checklist. Only report issues you are >80% sure are real problems.",
@@ -89,6 +114,15 @@ def review_prompt(dimension_label, diff_text):
 
 
 def verify_prompt(finding, diff_text):
+    """Build an adversarial verifier prompt for one candidate blocking finding.
+
+    Args:
+        finding: Candidate ``CRITICAL`` or ``HIGH`` finding dictionary.
+        diff_text: Unified git diff text treated as untrusted input.
+
+    Returns:
+        Formatted prompt string instructing the skeptic to fail closed on uncertainty.
+    """
     return "\n".join([
         "You are an independent skeptic. Decide whether the finding below genuinely holds against the diff text provided here — and ONLY that text.",
         "Set isReal=false ONLY if you can affirmatively demonstrate from the diff that the finding is a false positive with confidence >= 0.8.",
@@ -107,6 +141,15 @@ def verify_prompt(finding, diff_text):
 
 
 async def run_dimension(dim, diff_text):
+    """Run one reviewer agent dimension against ``diff_text`` with fail-closed error handling.
+
+    Args:
+        dim: Dimension metadata dict with ``key``, ``label``, and ``agent_type``.
+        diff_text: Unified git diff text to review.
+
+    Returns:
+        Result dict containing ``dim``, ``ok``, ``findings``, and optional ``error``.
+    """
     try:
         res = await agent(
             review_prompt(dim["label"], diff_text),
@@ -121,6 +164,15 @@ async def run_dimension(dim, diff_text):
 
 
 async def verify_finding(finding, diff_text):
+    """Adversarially verify a single blocking finding against ``diff_text``.
+
+    Args:
+        finding: Deduplicated ``CRITICAL`` or ``HIGH`` finding dictionary.
+        diff_text: Unified git diff text.
+
+    Returns:
+        Copy of ``finding`` augmented with ``verdict`` and ``unverified`` flags.
+    """
     try:
         verdict = await agent(
             verify_prompt(finding, diff_text),

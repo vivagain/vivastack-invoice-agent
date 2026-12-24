@@ -11,6 +11,14 @@ import time
 
 
 def parse_args():
+    """Parse and validate CLI arguments for inspecting loop status snapshots.
+
+    Returns:
+        Validated ``argparse.Namespace`` with filtering, formatting, and watch options.
+
+    Raises:
+        SystemExit: If CLI arguments fail validation.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_id", nargs="?")
     parser.add_argument("--json", action="store_true")
@@ -28,6 +36,16 @@ def parse_args():
 
 
 def snapshots(root, args):
+    """Load and evaluate loop ``status.json`` snapshot files under ``root``.
+
+    Args:
+        root: Directory containing per-run snapshot subdirectories.
+        args: Parsed CLI arguments specifying optional ``run_id`` and ``stale_seconds``.
+
+    Returns:
+        Dictionary with ``observed_at`` (ISO timestamp), ``runs`` (valid snapshots with
+        ``id`` and ``stale`` fields), and ``errors`` (per-run read/validation errors).
+    """
     required = {"pattern", "mode", "state", "phase", "last_checkpoint", "failing_checks", "updated_at"}
     paths = (
         [root / args.run_id / "status.json"]
@@ -51,6 +69,16 @@ def snapshots(root, args):
 
 
 def main():
+    """Run the loop-status CLI and return the computed exit code.
+
+    Returns:
+        ``0`` when all runs are healthy, ``1`` on snapshot read errors, or ``2`` when
+        ``--exit-code`` is set and any run is stale, blocked, or has failing checks.
+
+    Raises:
+        ValueError: If the loop snapshots directory resolves outside the worktree.
+        subprocess.CalledProcessError: If locating the git worktree root fails.
+    """
     args = parse_args()
     git_root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).rstrip("\n")
     root = Path(git_root) / "artifacts/codex/loops"

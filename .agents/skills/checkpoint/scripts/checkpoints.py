@@ -13,10 +13,30 @@ NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\Z")
 
 
 def git(*args):
+    """Run a git subcommand and return its stdout without trailing newline.
+
+    Args:
+        *args: Arguments passed to the ``git`` executable.
+
+    Returns:
+        Captured standard output with any trailing newline stripped.
+
+    Raises:
+        subprocess.CalledProcessError: If the git command exits non-zero.
+    """
     return subprocess.check_output(["git", *args], text=True).rstrip("\n")
 
 
 def relation(commit, current):
+    """Determine the ancestry relationship between a saved commit and HEAD.
+
+    Args:
+        commit: Saved checkpoint commit hash.
+        current: Current HEAD commit hash.
+
+    Returns:
+        One of ``"current"``, ``"behind"``, ``"ahead"``, ``"diverged"``, or ``"unknown"``.
+    """
     if commit == current:
         return "current"
     for a, b, label in [(commit, current, "behind"), (current, commit, "ahead")]:
@@ -29,6 +49,14 @@ def relation(commit, current):
 
 
 def parse_args():
+    """Parse and validate CLI arguments for checkpoint management.
+
+    Returns:
+        Validated ``argparse.Namespace`` containing the selected subcommand and options.
+
+    Raises:
+        SystemExit: If CLI arguments or validation rules fail.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create")
@@ -52,6 +80,13 @@ def parse_args():
 
 
 def main():
+    """Execute the requested checkpoint subcommand (create, verify, list, or clear).
+
+    Raises:
+        ValueError: If the checkpoint directory or file is a symlink or contains an invalid commit ID.
+        OSError: If reading, creating, or deleting checkpoint files fails.
+        subprocess.CalledProcessError: If git inspection commands fail.
+    """
     args = parse_args()
     repo = Path(git("rev-parse", "--show-toplevel"))
     os.chdir(repo)

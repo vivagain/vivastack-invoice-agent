@@ -1,10 +1,19 @@
+/**
+ * @module app
+ * Express アプリケーションの組み立てと共通ミドルウェア（ヘルスチェック・内部ルート保護・404・エラーハンドリング）を提供する。
+ */
 import express, { type ErrorRequestHandler, type Express, type RequestHandler } from 'express';
 import type { Logger } from './utils/logger.ts';
 
 const SERVER_ERROR = 500;
 
+/**
+ * `/internal` 配下にマウントする認証ミドルウェアおよびタスクハンドラの組。
+ */
 export type InternalAppRoutes = Readonly<{
+  /** Cloud Tasks 等の内部リクエストを検証する OIDC 認証ミドルウェア。 */
   oidcAuth: RequestHandler;
+  /** `/internal/tasks/prepare` を処理するリクエストハンドラ。 */
   prepareHandler: RequestHandler;
 }>;
 
@@ -40,7 +49,15 @@ const handleError =
     res.status(status).json({ error: status === SERVER_ERROR ? 'internal_error' : 'bad_request' });
   };
 
-/** `version` は `/health` が返す。`addRoutes` には、Phase 4 以降の Slack などのルートを渡す */
+/**
+ * Express アプリケーションを構築して返す。
+ *
+ * @param logger - 構造化ログを出力するロガー。
+ * @param version - `/health` レスポンスに含めるアプリバージョン。
+ * @param addRoutes - Slack 等の追加ルートを登録するコールバック。省略時は何もしない。
+ * @param internal - `/internal` 配下の OIDC 認証およびハンドラ設定。省略時は `/internal` を既定拒否（401）する。
+ * @returns 設定済みの Express アプリケーションインスタンス。
+ */
 export function createApp(
   logger: Logger,
   version: string,

@@ -1,3 +1,11 @@
+/**
+ * @module workflows/orch-review
+ * Multi-dimension adversarial code review workflow (`Review` -> `Verify`).
+ * Fans out across quality, language, and conditional security reviewers, deduplicates findings,
+ * and adversarially verifies each CRITICAL/HIGH finding before returning a fail-closed verdict.
+ */
+
+/** Workflow metadata consumed by the workflow runner. */
 export const meta = {
   name: 'orch-review',
   description:
@@ -100,6 +108,13 @@ const SEVERITY_RANK = { LOW: 0, MEDIUM: 1, HIGH: 2, CRITICAL: 3 };
 const isBlocking = f => f.severity === 'CRITICAL' || f.severity === 'HIGH';
 const normalize = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
 
+/**
+ * Builds the reviewer prompt for a single review dimension.
+ *
+ * @param {string} dimensionLabel - Human-readable label of the review dimension.
+ * @param {string} diff - Unified git diff text to inspect.
+ * @returns {string} Prompt string isolating the diff as untrusted input.
+ */
 function reviewPrompt(dimensionLabel, diff) {
   return [
     `You are reviewing a unified diff along the "${dimensionLabel}" dimension.`,
@@ -115,6 +130,13 @@ function reviewPrompt(dimensionLabel, diff) {
   ].join('\n');
 }
 
+/**
+ * Builds the adversarial skeptic prompt to verify whether a blocking finding holds against the diff.
+ *
+ * @param {{ severity: string, file: string, title: string, evidence: string, proof?: string }} finding - Candidate blocker.
+ * @param {string} diff - Unified git diff text.
+ * @returns {string} Prompt string instructing the verifier to fail closed on uncertainty.
+ */
 function verifyPrompt(finding, diff) {
   return [
     'You are an independent skeptic. Decide whether the finding below genuinely holds against the diff text provided here — and ONLY that text.',

@@ -1,4 +1,9 @@
 #!/usr/bin/env node
+/**
+ * @module .agents/hooks/run
+ * Antigravity CLI (`agy`) hook dispatcher that delegates workspace lifecycle events
+ * (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`) to shared hook scripts under `.claude/hooks/`.
+ */
 'use strict';
 
 const fs = require('node:fs');
@@ -21,27 +26,63 @@ const MCP_BACKOFF_MS = {
   server_error: 60 * 1000,
 };
 
+/**
+ * Extracts the invoked tool name from a hook payload.
+ *
+ * @param {Record<string, any>} input - Raw hook input payload.
+ * @returns {string} Tool name, or empty string if absent.
+ */
 function toolNameOf(input) {
   return String(input?.toolCall?.name || input?.tool_name || '');
 }
 
+/**
+ * Extracts the tool argument object from a hook payload.
+ *
+ * @param {Record<string, any>} input - Raw hook input payload.
+ * @returns {Record<string, any>} Tool arguments object.
+ */
 function toolArgsOf(input) {
   return input?.toolCall?.args || input?.tool_input || {};
 }
 
+/**
+ * Extracts the shell command string from shell tool arguments.
+ *
+ * @param {Record<string, any>} args - Tool arguments object.
+ * @returns {string} Command line string, or empty string if absent.
+ */
 function shellCommandOf(args) {
   return String(args?.CommandLine || args?.command || '');
 }
 
+/**
+ * Extracts the target file path from file-editing tool arguments.
+ *
+ * @param {Record<string, any>} args - Tool arguments object.
+ * @returns {string} Target file path, or empty string if absent.
+ */
 function editPathOf(args) {
   return String(args?.Path || args?.TargetFile || args?.AbsolutePath || args?.file_path || args?.path || '');
 }
 
+/**
+ * Extracts the MCP server identifier from an `mcp_*` tool name.
+ *
+ * @param {string} toolName - Full MCP tool name.
+ * @returns {string} Parsed server name, or `toolName` if it does not match the convention.
+ */
 function mcpServerName(toolName) {
   const m = toolName.match(/^mcp_([^_]+(?:_[^_]+)*?)(?:__|_)[^_]/);
   return m ? m[1] : toolName;
 }
 
+/**
+ * Classifies an MCP error message into a backoff category.
+ *
+ * @param {unknown} output - Error text or object emitted by the MCP call.
+ * @returns {'auth_error' | 'rate_limit' | 'transport_error' | 'server_error'} Classified error category.
+ */
 function classifyMcpError(output) {
   const s = String(output || '').toLowerCase();
   if (/401|403|unauthorized|forbidden/.test(s)) return 'auth_error';
@@ -50,6 +91,14 @@ function classifyMcpError(output) {
   return 'server_error';
 }
 
+/**
+ * Checks whether a target file path (or its nearest existing symlink-resolved ancestor) lies under `.claude/`.
+ *
+ * @param {string} filePath - Target file path to inspect.
+ * @param {string} cwd - Current working directory for resolving relative paths.
+ * @param {string} [repoRoot=REPO] - Repository root directory.
+ * @returns {boolean} `true` if the path resolves inside `.claude/`.
+ */
 function isUnderClaudeDir(filePath, cwd, repoRoot = REPO) {
   if (!filePath) return false;
   const resolved = path.resolve(cwd, filePath);
@@ -101,6 +150,13 @@ const DETECT_SKIP_DIRS = new Set([
   '__pycache__',
 ]);
 
+/**
+ * Scans the workspace up to `maxDepth` to detect primary programming languages from manifest files.
+ *
+ * @param {string} cwd - Directory to scan.
+ * @param {number} [maxDepth=3] - Maximum subdirectory recursion depth.
+ * @returns {string[]} Sorted list of detected language names.
+ */
 function detectLanguages(cwd, maxDepth = 3) {
   const found = new Set();
 
@@ -160,6 +216,13 @@ function recordGovernance(statePath, sanitize, event, toolName, command, filePat
   );
 }
 
+/**
+ * Executes enabled workspace hooks for a single Antigravity lifecycle event.
+ *
+ * @param {Record<string, any>} input - Hook event payload received from the CLI.
+ * @param {{ audioOnly?: boolean }} [options={}] - Execution mode options.
+ * @returns {Promise<Record<string, any>>} Hook response object (e.g. `{ decision: 'allow' | 'deny' }`, `injectSteps`, or `{}`).
+ */
 async function run(input, options = {}) {
   // Always point shared scripts at this repository's read-only .claude directory.
   process.env.VCW_PLUGIN_ROOT = path.join(REPO, '.claude');

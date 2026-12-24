@@ -1,3 +1,7 @@
+/**
+ * @module .codex/hooks/run
+ * Codex CLI hook dispatcher that routes lifecycle events to shared hook scripts under `.claude/hooks/`.
+ */
 'use strict';
 
 const fs = require('node:fs');
@@ -15,7 +19,12 @@ const TOKEN_FIELDS = [
 ];
 const SUGGEST_HOOK = 'project:stop:agents-md-suggest';
 
-// apply_patch can change several files, including a rename's source and target.
+/**
+ * Parses affected file paths from an `apply_patch` patch text (add, update, delete, and rename targets).
+ *
+ * @param {string} command - Raw `apply_patch` command text.
+ * @returns {string[]} Deduplicated list of file paths referenced by the patch.
+ */
 function patchPaths(command) {
   const paths = [];
   for (const line of command.split('\n')) {
@@ -25,6 +34,12 @@ function patchPaths(command) {
   return [...new Set(paths)];
 }
 
+/**
+ * Extracts the list of file paths modified by a Codex edit or `apply_patch` tool call.
+ *
+ * @param {Record<string, any>} input - Hook event payload.
+ * @returns {string[]} Target file paths, or an empty array for non-edit tools.
+ */
 function editPaths(input) {
   const args = input.tool_input || {};
   if (input.tool_name === 'apply_patch') return patchPaths(args.command || '');

@@ -1,7 +1,13 @@
+/**
+ * @module utils/logger
+ * Cloud Logging 互換の JSON 構造化ロガーを提供する。許可されたフィールドのみを実行時検証・マスキングした上で出力する（NFR-06）。
+ */
 import { type DestinationStream, pino } from 'pino';
 import { INVALID, maskText, toSafeError } from './sanitize.ts';
 
 const LOG_COMPONENTS = ['slack', 'gemini', 'sheets', 'drive', 'firestore', 'tasks', 'oidc', 'prepare'] as const;
+
+/** ログの `component` フィールドに指定可能なコンポーネント識別子。 */
 export type LogComponent = (typeof LOG_COMPONENTS)[number];
 
 const LOG_OUTCOMES = [
@@ -27,6 +33,8 @@ const LOG_OUTCOMES = [
   'ok',
   'error'
 ] as const;
+
+/** ログの `outcome` フィールドに指定可能な処理結果コード。 */
 export type LogOutcome = (typeof LOG_OUTCOMES)[number];
 
 /** ログに出してよい項目。増やすときは NFR-06 の対象（宛先・担当者名・依頼文・本文・共有リンク・ファイル ID・秘密の値）でないことを確かめる */
@@ -55,6 +63,7 @@ export type LogFields = {
 /** 固定の名前だけを渡す（`config.invalid` など）。依頼文やエラーのメッセージを組み込まない */
 export type EventName = `${string}.${string}`;
 
+/** アプリケーション全体で使用する構造化ロガーインターフェース。 */
 export type Logger = Record<'info' | 'warn' | 'error' | 'fatal', (event: EventName, fields?: LogFields) => void>;
 
 const EVENT_NAME = /^(?=.{1,64}$)[a-z0-9_]+(?:\.[a-z0-9_]+)+$/;
@@ -115,6 +124,12 @@ function toOutput(fields: LogFields): Record<string, unknown> {
 const toMessage = (event: unknown): string =>
   typeof event === 'string' && EVENT_NAME.test(event) ? event : INVALID_EVENT;
 
+/**
+ * Cloud Logging 形式（`severity`・`message`・`time`）で構造化ログを出力する {@link Logger} を生成する。
+ *
+ * @param destination - ログの出力先ストリーム。省略時は標準出力へ書き出す。
+ * @returns 生成された {@link Logger} インスタンス。
+ */
 export function createLogger(destination?: DestinationStream): Logger {
   const options = {
     base: null,

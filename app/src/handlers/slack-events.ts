@@ -1,3 +1,7 @@
+/**
+ * @module handlers/slack-events
+ * Slack Events API（`/slack/events`）の署名検証、重複排除、および Cloud Tasks への非同期エンキューを担う Express ルーターを提供する。
+ */
 import {
   App,
   type Logger as BoltLogger,
@@ -39,18 +43,28 @@ class EnqueueTaskError extends Error {
   }
 }
 
+/** {@link createSlackEventsRouter} に渡す依存関係および設定オプション。 */
 export type SlackEventsRouterOptions = Readonly<{
+  /** Slack リクエスト署名検証用の Signing Secret。 */
   signingSecret: string;
+  /** Slack Bot ユーザー OAuth トークン。 */
   botToken: string;
+  /** 処理対象として許可する Slack チャンネル ID。 */
   allowedChannelId: string;
+  /** イベントの重複排除とリース管理を行うストア。 */
   eventStore: EventStore;
+  /** `prepare` タスクを投入するエンキューア。 */
   taskEnqueuer: TaskEnqueuer;
+  /** 構造化ログ出力用のロガー。 */
   logger: Logger;
 }>;
 
 /**
- * `@slack/bolt` と `ExpressReceiver` に渡す安全ロガー。
+ * `@slack/bolt` と `ExpressReceiver` に渡す安全ロガーを生成する。
  * 生引数には署名・本文・イベントが含まれうるため破棄し、固定イベント名のみ記録する（NFR-06）。
+ *
+ * @param logger - 出力先のアプリケーションロガー。
+ * @returns Bolt 互換のロガーオブジェクト。
  */
 export function createSafeBoltLogger(logger: Logger): BoltLogger {
   let level: LogLevel = LogLevel.WARN;
@@ -77,6 +91,12 @@ function writeJsonResponse(res: ReceiverDispatchErrorHandlerArgs['response'], st
   res.end(JSON.stringify({ error: errorCode }));
 }
 
+/**
+ * HTTP ステータスコードに対応する固定エラーコード文字列を返す。
+ *
+ * @param statusCode - 4xx または 5xx の HTTP ステータスコード。
+ * @returns JSON レスポンスの `error` フィールドに設定する固定コード文字列。
+ */
 export function emptyErrorCode(statusCode: number): string {
   if (statusCode >= 500) return 'internal_error';
   if (statusCode === 413) return 'payload_too_large';
@@ -84,6 +104,14 @@ export function emptyErrorCode(statusCode: number): string {
   return 'bad_request';
 }
 
+/**
+ * Slack リクエストのタイムスタンプおよび署名ヘッダの基本形式と許容時間幅を検証する。
+ *
+ * @param timestamp - `x-slack-request-timestamp` ヘッダ値。
+ * @param signature - `x-slack-signature` ヘッダ値。
+ * @param nowSec - 比較基準となる現在 UNIX 時刻（秒）。省略時は現在時刻を使用。
+ * @returns ヘッダ形式とタイムスタンプ許容範囲（±300秒）を満たす場合 `true`。
+ */
 export function hasValidSlackSignatureHeaders(
   timestamp: unknown,
   signature: unknown,
@@ -275,6 +303,13 @@ async function handleAppMention(
   });
 }
 
+/**
+ * `/slack/events` を処理する Express ルーターを生成する。
+ * 署名ヘッダ検査・`@slack/bolt` による署名検証・許可チャンネル確認・Firestore リース取得・Cloud Tasks 投入までを行う。
+ *
+ * @param options - 署名シークレット・ストア・エンキューア等の設定オプション。
+ * @returns Express アプリケーションにマウント可能なルーター。
+ */
 export function createSlackEventsRouter(options: SlackEventsRouterOptions): IRouter {
   const boltLogger = createSafeBoltLogger(options.logger);
   const router = express.Router();

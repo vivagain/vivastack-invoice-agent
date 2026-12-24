@@ -1,3 +1,7 @@
+/**
+ * @module utils/sanitize
+ * ログ出力向けの文字列マスキングおよび例外オブジェクトの安全なサニタイズ処理を提供する（NFR-06）。
+ */
 import { fileURLToPath } from 'node:url';
 
 const MAX_CAUSE_DEPTH = 3;
@@ -24,16 +28,30 @@ const IDENTIFIERS = [
 const CODE_LOCATION =
   /^at (?:async )?(?:.+ \()?((?:file:\/\/)?(\/[\w@.+/-]+\.[cm]?[jt]s):\d+:\d+|node:[\w/]+:\d+:\d+)\)?$/;
 
+/** 不正な値または長さ超過時に置換される固定プレースホルダ。 */
 export const INVALID = '[invalid]';
 
+/** ログ出力用に機密情報を除去したエラー表現。 */
 export type SafeError = {
+  /** 検証済みのエラー名（非 Error 値は `'NonError'`）。 */
   name: string;
+  /** 許可パターンに一致したエラーコード。 */
   code?: string;
+  /** 数値の HTTP / 処理ステータスコード。 */
   status?: number;
+  /** アプリ配下および `node:` に限定したスタックフレーム位置の一覧。 */
   stack: string[];
+  /** 再帰深度上限内でサニタイズされた原因エラー。 */
   cause?: SafeError;
 };
 
+/**
+ * URL・メールアドレス・Bearer トークン・各種 API キー等の機密パターンを `[masked]` に置換する。
+ * 上限長（{@link MAX_MASKED_TEXT_LENGTH}）を超える文字列は {@link INVALID} を返す。
+ *
+ * @param text - マスキング対象の文字列。
+ * @returns マスキング済み文字列、または長さ超過時は `[invalid]`。
+ */
 export const maskText = (text: string): string =>
   text.length > MAX_MASKED_TEXT_LENGTH ? INVALID : text.replace(SENSITIVE, '[masked]');
 
@@ -74,7 +92,13 @@ const codeLocations = (stack: unknown, message: unknown): string[] => {
     .flatMap(codeLocation);
 };
 
-/** 例外を、ログに出してよい項目だけに写す。message・config・response は、宛先やトークンを含みうるので写さない（NFR-06） */
+/**
+ * 例外を、ログに出してよい項目だけに写す。`message`・`config`・`response` は宛先やトークンを含みうるので写さない（NFR-06）。
+ *
+ * @param error - サニタイズ対象の任意の値。
+ * @param depth - `cause` チェーンの再帰深度（内部利用、既定値 `0`）。
+ * @returns 機密情報を除外した {@link SafeError} オブジェクト。
+ */
 export function toSafeError(error: unknown, depth = 0): SafeError {
   if (!(error instanceof Error)) return { name: 'NonError', stack: [] };
 

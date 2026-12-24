@@ -1,9 +1,11 @@
+/**
+ * @module scripts/phase-1/gmail-draft-check
+ * Throwaway Phase 1 check: verifies that a Gmail draft can be sent exactly once with only
+ * `gmail.compose`, and that the refresh token remains valid. The only recipient is the authorized account itself.
+ * Nothing here prints tokens, authorization codes, addresses, or draft/message IDs.
+ * The authorization URL is printed on purpose, so a person can open it; do not copy it into records.
+ */
 'use strict';
-
-// Throwaway Phase 1 check: can a Gmail draft be sent exactly once with only gmail.compose,
-// and does the refresh token keep working? The only recipient is the authorized account itself.
-// Nothing here prints tokens, authorization codes, addresses, or draft and message IDs.
-// The authorization URL is printed on purpose, so a person can open it; do not copy it into records.
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -45,6 +47,13 @@ const SIGNAL_NAMES = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const MANUAL_REVOKE =
   'Remove the access by hand: open your Google Account, Security, "Third-party apps and services", choose this app and delete access.';
 
+/**
+ * Parses CLI arguments for `gmail-draft-check`.
+ *
+ * @param {string[]} argv - Command-line arguments (excluding `node` and script path).
+ * @returns {{ cmd: string, race: boolean }} Parsed subcommand and `--race` flag.
+ * @throws {CheckError} If the subcommand or flags are invalid.
+ */
 function parseArgv(argv) {
   const [cmd, ...rest] = argv;
   if (!COMMANDS.includes(cmd)) throw new CheckError(USAGE);
@@ -81,6 +90,13 @@ function encodeWords(text) {
 
 const headerText = (text) => (/^[\x20-\x7e]*$/.test(text) ? text : encodeWords(text));
 
+/**
+ * Builds an RFC 2822 / MIME UTF-8 message encoded as base64url for Gmail `drafts.create`.
+ *
+ * @param {{ from: { name: string, address: string }, to: string, subject: string, body: string }} params - Message fields.
+ * @returns {string} Base64url-encoded raw MIME message.
+ * @throws {CheckError} If header values contain newlines/NUL or addresses are malformed.
+ */
 function buildRawMessage({ from, to, subject, body }) {
   assertHeaderValue(from && from.name, 'the sender name');
   assertAddress(from && from.address, 'the sender address');
@@ -100,11 +116,23 @@ function buildRawMessage({ from, to, subject, body }) {
 
 // ---- classification ----
 
-// A first send whose result is unknown must never be repeated or cleaned up: it may have gone out.
+/**
+ * Classifies the outcome of a failed first `drafts.send` attempt.
+ * A first send whose result is unknown must never be repeated or cleaned up because it may have been sent.
+ *
+ * @param {number} status - HTTP status code (0 for network/timeout).
+ * @returns {'unknown' | 'rejected'} Whether the send outcome is ambiguous or definitively rejected.
+ */
 function classifyFirstSend(status) {
   return status === 0 || status === 408 || status >= 500 || status < 400 ? 'unknown' : 'rejected';
 }
 
+/**
+ * Classifies the outcome of the second `drafts.send` duplicate-prevention probe.
+ *
+ * @param {{ ok: boolean, status: number, reason?: string }} result - Attempt result from the second send.
+ * @returns {{ verdict: 'pass' | 'fail' | 'unknown' | 'undetermined' | 'human', code: number }} Classification verdict and exit code.
+ */
 function classifySecondSend({ ok, status, reason }) {
   if (ok) return { verdict: 'fail', code: 1 };
   if (status === 404 && reason === 'notFound') return { verdict: 'pass', code: 0 };
@@ -210,6 +238,12 @@ async function openSession(ctx) {
 
 // ---- authorize ----
 
+/**
+ * Builds the Google OAuth 2.0 PKCE authorization URL restricted to `gmail.compose`.
+ *
+ * @param {{ clientId: string, redirectUri: string, challenge: string, state: string }} params - OAuth parameters.
+ * @returns {string} Fully constructed authorization URL.
+ */
 function buildAuthUrl({ clientId, redirectUri, challenge, state }) {
   const params = new URLSearchParams({
     client_id: clientId,
@@ -567,6 +601,14 @@ async function revoke(ctx) {
 
 const HANDLERS = { authorize, send, refresh, revoke };
 
+/**
+ * Runs the `gmail-draft-check` CLI subcommand (`authorize`, `send`, `refresh`, or `revoke`).
+ *
+ * @param {string[]} argv - Command-line arguments.
+ * @param {Record<string, unknown>} [overrides={}] - Optional dependency overrides for testing.
+ * @returns {Promise<number>} Process exit code (`0` on pass, `1` on fail/unknown, `2` for human review).
+ * @throws {CheckError|ApiError} On validation, OAuth, or Gmail API failures.
+ */
 async function main(argv, overrides = {}) {
   const deps = {
     env: process.env,

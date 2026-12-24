@@ -11,12 +11,28 @@ ALIAS = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\Z")
 
 
 def repo_root():
+    """Return the top-level directory of the current git worktree.
+
+    Returns:
+        ``Path`` pointing to the repository root.
+
+    Raises:
+        subprocess.CalledProcessError: If invoked outside a git repository.
+    """
     return Path(subprocess.check_output(
         ["git", "rev-parse", "--show-toplevel"], text=True
     ).rstrip("\n"))
 
 
 def notes_in(root):
+    """Return regular session handoff note files in ``root`` ordered newest first.
+
+    Args:
+        root: Sessions directory path.
+
+    Returns:
+        List of matching ``*-session.md`` file paths sorted by mtime descending.
+    """
     return sorted(
         (p for p in root.glob("*-session.md")
          if NOTE.fullmatch(p.name) and p.is_file() and not p.is_symlink()),
@@ -26,6 +42,14 @@ def notes_in(root):
 
 
 def aliases_in(root):
+    """Read valid alias definitions from ``root/aliases/*.txt``.
+
+    Args:
+        root: Sessions directory path.
+
+    Returns:
+        Mapping from alias name to target session filename.
+    """
     return {
         p.stem: p.read_text(encoding="utf-8").strip()
         for p in sorted((root / "aliases").glob("*.txt"))
@@ -34,6 +58,19 @@ def aliases_in(root):
 
 
 def resolve(selector, notes, aliases):
+    """Resolve a selector (``latest``, alias, filename, date, or ID prefix) to one note.
+
+    Args:
+        selector: User-supplied note selector string.
+        notes: Candidate session note paths ordered newest first.
+        aliases: Mapping of alias names to session filenames.
+
+    Returns:
+        Matching session note ``Path``.
+
+    Raises:
+        ValueError: If no note matches or multiple notes match ambiguously.
+    """
     if selector == "latest":
         matches = notes[:1]
     else:
@@ -53,6 +90,14 @@ def resolve(selector, notes, aliases):
 
 
 def metadata(contents):
+    """Extract header metadata fields (``Project``, ``Branch``, ``Worktree``) from a note.
+
+    Args:
+        contents: Full markdown text of a session handoff note.
+
+    Returns:
+        Dictionary of extracted metadata key-value pairs.
+    """
     result = {}
     for line in contents.splitlines():
         if line.startswith("## "):
@@ -64,6 +109,15 @@ def metadata(contents):
 
 
 def describe(note, aliases):
+    """Summarize a session note's metadata, aliases, line count, and byte size.
+
+    Args:
+        note: Path to the session handoff file.
+        aliases: Mapping of alias names to session filenames.
+
+    Returns:
+        Tuple of ``(fields, alias_names_csv, line_count, byte_size)``.
+    """
     contents = note.read_text(encoding="utf-8")
     stats = note.stat()
     fields = metadata(contents)
@@ -72,6 +126,18 @@ def describe(note, aliases):
 
 
 def alias_path(root, name):
+    """Validate an alias name and return its storage file path under ``root/aliases``.
+
+    Args:
+        root: Sessions directory path.
+        name: Proposed alias name.
+
+    Returns:
+        Target ``Path`` for the alias file.
+
+    Raises:
+        ValueError: If ``name`` is invalid, reserved (``latest``), or ``aliases`` is a symlink.
+    """
     if not ALIAS.fullmatch(name) or name == "latest":
         raise ValueError("Use an alias of 1–64 letters, digits, dots, underscores or hyphens")
     folder = root / "aliases"
@@ -81,6 +147,14 @@ def alias_path(root, name):
 
 
 def parse_args():
+    """Parse and validate CLI arguments for managing session handoff notes.
+
+    Returns:
+        Validated ``argparse.Namespace`` for the chosen subcommand.
+
+    Raises:
+        SystemExit: If ``help`` is invoked or arguments fail validation.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command")
     listing = commands.add_parser("list", help="show recent handoffs")
@@ -115,6 +189,13 @@ def parse_args():
 
 
 def main():
+    """Execute the requested sessions CLI subcommand (list, load, info, alias, unalias, or aliases).
+
+    Raises:
+        ValueError: If paths resolve outside the worktree or a selector/alias is invalid.
+        OSError: If reading, creating, or deleting note/alias files fails.
+        subprocess.CalledProcessError: If locating the git repository root fails.
+    """
     args = parse_args()
     root = repo_root() / "artifacts/codex/sessions"
     if root.resolve() != root or (root / "aliases").is_symlink():

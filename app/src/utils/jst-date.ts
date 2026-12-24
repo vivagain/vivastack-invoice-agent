@@ -1,21 +1,46 @@
+/**
+ * @module utils/jst-date
+ * 日本標準時（Asia/Tokyo）基準の日付・年月変換および日付加算ユーティリティを提供する。
+ */
 const TIME_ZONE = 'Asia/Tokyo';
 
-/** `YYYY-MM-DD` */
+/** `YYYY-MM-DD` 形式の ISO 日付文字列。 */
 export type IsoDate = string;
+
+/** 西暦年と月（1〜12）を表す不変オブジェクト。 */
 export type YearMonth = Readonly<{ year: number; month: number }>;
 
 const jstPlainDate = (instant: Date): Temporal.PlainDate =>
   Temporal.Instant.fromEpochMilliseconds(instant.getTime()).toZonedDateTimeISO(TIME_ZONE).toPlainDate();
 
-/** その時刻の、日本時間での日付 */
+/**
+ * 指定された時刻を日本標準時（Asia/Tokyo）の `YYYY-MM-DD` 形式へ変換する。
+ *
+ * @param instant - 変換対象の Date インスタンス。
+ * @returns 日本時間での ISO 日付文字列。
+ * @throws {RangeError} `instant` が無効な日付（NaN）の場合。
+ */
 export const jstDate = (instant: Date): IsoDate => jstPlainDate(instant).toString();
 
-/** その時刻の、日本時間での年月 */
+/**
+ * 指定された時刻の日本標準時（Asia/Tokyo）における年月を返す。
+ *
+ * @param instant - 変換対象の Date インスタンス。
+ * @returns 西暦年と月（1〜12）を持つ {@link YearMonth}。
+ * @throws {RangeError} `instant` が無効な日付（NaN）の場合。
+ */
 export function jstYearMonth(instant: Date): YearMonth {
   const { year, month } = jstPlainDate(instant);
   return { year, month };
 }
 
-/** 日付に日数を足す。存在しない日付には RangeError を投げる */
+/**
+ * ISO 日付文字列に指定日数を加算した新しい ISO 日付文字列を返す。
+ *
+ * @param date - 基準となる `YYYY-MM-DD` 形式の日付。
+ * @param days - 加算する日数（負数も指定可能）。
+ * @returns 加算後の `YYYY-MM-DD` 形式の日付。
+ * @throws {RangeError} `date` が存在しない日付または不正な形式の場合。
+ */
 export const addDays = (date: IsoDate, days: number): IsoDate =>
   Temporal.PlainDate.from(date, { overflow: 'reject' }).add({ days }).toString();

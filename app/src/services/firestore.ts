@@ -1,3 +1,7 @@
+/**
+ * @module services/firestore
+ * Firestore 上の `slack_events` コレクションを用いたイベント重複排除とエンキューリース管理を提供する。
+ */
 import { randomUUID } from 'node:crypto';
 import { Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
 
@@ -9,32 +13,63 @@ const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const FIRESTORE_RESERVED_ID_PATTERN = /^__.*__$/;
 const TERMINAL_PREPARE_STATES = new Set(['DONE', 'TERMINAL_FAILED', 'POST_UNKNOWN']);
 
+/** {@link createEventStore} の動作オプション。 */
 export type EventStoreOptions = Readonly<{
+  /** 現在時刻を返すクロック関数（テスト差し替え用）。 */
   clock?: () => Date;
+  /** トランザクションのタイムアウト時間（ミリ秒）。 */
   transactionTimeoutMs?: number;
 }>;
 
+/**
+ * {@link EventStore.claimSlackEvent} の戻り値型。
+ * リース取得成功時は `leaseToken` を返し、失敗時は重複・処理中などの理由を返す。
+ */
 export type ClaimSlackEventResult =
   | { claimed: true; leaseToken: string }
   | { claimed: false; reason: 'already_handled' | 'already_enqueued' | 'enqueue_in_progress' };
 
+/** Slack イベントのエンキュー状態を Firestore で管理するストアインターフェース。 */
 export type EventStore = Readonly<{
+  /** イベントのエンキューリースをトランザクションで取得する。 */
   claimSlackEvent: (eventId: string, channelId: string) => Promise<ClaimSlackEventResult>;
+  /** 取得済みリースのイベントを `ENQUEUED` へ遷移させる。 */
   markEventEnqueued: (eventId: string, leaseToken: string) => Promise<boolean>;
+  /** 取得済みリースのイベントを `FAILED` へ遷移させ、再試行可能にする。 */
   markEventFailed: (eventId: string, leaseToken: string) => Promise<boolean>;
+  /** 背後にある Firestore クライアント接続を終了する。 */
   close: () => Promise<void>;
 }>;
 
+/**
+ * Firestore ドキュメント ID として安全な Slack イベント ID かどうかを判定する。
+ *
+ * @param eventId - 検証対象のイベント ID。
+ * @returns 許可文字・長さ範囲を満たし Firestore 予約形式（`__*__`）でない場合 `true`。
+ */
 export function isValidEventId(eventId: string): boolean {
   return EVENT_ID_PATTERN.test(eventId) && !FIRESTORE_RESERVED_ID_PATTERN.test(eventId);
 }
 
+/**
+ * Slack イベント ID が有効であることを検証し、不正な場合は例外を投げる。
+ *
+ * @param eventId - 検証対象のイベント ID。
+ * @throws {Error} {@link isValidEventId} が `false` を返す場合。
+ */
 export function assertValidEventId(eventId: string): void {
   if (!isValidEventId(eventId)) {
     throw new Error('Invalid eventId');
   }
 }
 
+/**
+ * 指定された GCP プロジェクトとデータベース ID に接続する Firestore インスタンスを生成する。
+ *
+ * @param projectId - GCP プロジェクト ID。
+ * @param databaseId - Firestore データベース ID。
+ * @returns 生成された Firestore クライアント。
+ */
 export function createFirestoreDb(projectId: string, databaseId: string): Firestore {
   return new Firestore({ projectId, databaseId });
 }
@@ -71,6 +106,13 @@ async function runTransactionWithTimeout<T>(
   }
 }
 
+/**
+ * Slack イベントの重複排除およびエンキューリース管理を行う {@link EventStore} を生成する。
+ *
+ * @param db - 使用する Firestore クライアントインスタンス。
+ * @param clockOrOptions - 現在時刻関数または {@link EventStoreOptions}。省略時はシステム時刻と既定タイムアウトを使用。
+ * @returns {@link EventStore} 実装オブジェクト。
+ */
 export function createEventStore(db: Firestore, clockOrOptions?: (() => Date) | EventStoreOptions): EventStore {
   const options: EventStoreOptions =
     typeof clockOrOptions === 'function' ? { clock: clockOrOptions } : (clockOrOptions ?? {});

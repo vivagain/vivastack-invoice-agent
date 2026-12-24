@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+/**
+ * @module .agents/install-statusline
+ * Installs this repository's `.agents/statusline.js` into the user-level Antigravity CLI `settings.json`.
+ */
 'use strict';
 
 const fs = require('node:fs');
@@ -15,8 +19,9 @@ function getDefaultSettingsPath() {
 
 /**
  * Build a safely quoted `node <statusline.js>` command string.
- * @param {string} statuslinePath
- * @returns {string}
+ * @param {string} statuslinePath - Absolute or relative path to `statusline.js`.
+ * @returns {string} Shell-safe command string.
+ * @throws {Error} If `statuslinePath` is empty, contains control characters, or has unsupported Windows shell metacharacters.
  */
 function buildCommand(statuslinePath) {
   if (typeof statuslinePath !== 'string' || statuslinePath.length === 0) {
@@ -40,10 +45,11 @@ function buildCommand(statuslinePath) {
 
 /**
  * Update Antigravity CLI settings so `statusLine.command` points to this repo's statusline.js.
- * @param {object} [options]
- * @param {string} [options.settingsPath]
- * @param {string} [options.statuslinePath]
- * @returns {{ settingsPath: string, command: string }}
+ * @param {object} [options] - Installation overrides.
+ * @param {string} [options.settingsPath] - Target `settings.json` path.
+ * @param {string} [options.statuslinePath] - Path to `statusline.js`.
+ * @returns {{ settingsPath: string, command: string }} Updated settings path and configured command string.
+ * @throws {Error} If `statusline.js` is missing or `settings.json` is not a JSON object.
  */
 function installStatusline(options = {}) {
   const settingsPath = path.resolve(options.settingsPath || getDefaultSettingsPath());
