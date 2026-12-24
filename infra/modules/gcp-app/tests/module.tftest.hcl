@@ -179,8 +179,35 @@ run "dev_service_settings" {
   }
 
   assert {
-    condition     = google_artifact_registry_repository.app.docker_config[0].immutable_tags
-    error_message = "Image tags must be immutable, because deploy.yml reuses them."
+    condition     = !google_artifact_registry_repository.app.docker_config[0].immutable_tags
+    error_message = "Tagged images cannot be deleted while tags are immutable, so old images would pile up."
+  }
+
+  # These check the settings only. That a keep rule wins over a delete rule is up to Artifact Registry.
+  assert {
+    condition = (
+      length(google_artifact_registry_repository.app.cleanup_policies) == 2
+      && !google_artifact_registry_repository.app.cleanup_policy_dry_run
+    )
+    error_message = "The cleanup must run for real, with one delete rule and one keep rule."
+  }
+
+  assert {
+    condition = [
+      for policy in google_artifact_registry_repository.app.cleanup_policies :
+      [policy.action, policy.condition[0].tag_state, policy.condition[0].older_than]
+      if policy.id == "delete-old"
+    ] == [["DELETE", "ANY", "1209600s"]]
+    error_message = "Images older than 14 days must be deleted, tagged or not."
+  }
+
+  assert {
+    condition = [
+      for policy in google_artifact_registry_repository.app.cleanup_policies :
+      [policy.action, tostring(policy.most_recent_versions[0].keep_count)]
+      if policy.id == "keep-newest"
+    ] == [["KEEP", "15"]]
+    error_message = "The newest 15 versions must stay, however old they are."
   }
 
   assert {

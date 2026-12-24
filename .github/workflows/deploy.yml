@@ -78,8 +78,8 @@ jobs:
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db  # v3.0.1
         with:
           version: 596.0.1
-      # Tags are immutable, so a run that is started again must reuse the image of its commit.
-      # If the lookup fails for another reason, the push of an existing tag is refused.
+      # A run that is started again reuses the image of its commit. If that image is gone (old images are
+      # deleted) or the lookup fails, it is built again and the tag moves to the new image.
       - name: Build the image, unless this commit already has one
         run: |
           gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
