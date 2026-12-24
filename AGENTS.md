@@ -23,6 +23,7 @@ Claude Code と Codex が共有する指示。Claude Code 固有の内容は CLA
 - 対象の PRD は `docs/PRPs/prds/vivastack-invoice.prd.md`（請求書送信エージェント）。元の要件書・設計書（`.claude/docs/invoice-agent_*.md`）と食い違うときは PRD を優先する。
 - 設計書のうち、次は PRD で変わっている（全体は PRD の「元の文書からの変更」）：メールは Resend でなく Gmail API の下書き送信、Cloudflare は使わない、`develop` ブランチはない（`app/` を変える `main` へのマージで `dev`、`v*` タグからの手動実行で `prod`）、共有期間は 30 日。
 - アプリは `app/` にある（Node.js 26・pnpm・TypeScript・Express・Zod・Biome・Vitest）。ビルドの工程はなく、Node.js が TypeScript を直接動かす（`erasableSyntaxOnly`。`enum` などは使えず、import には拡張子 `.ts` を付ける）。Slack の受け口は Slack Bolt（`ExpressReceiver`）。アプリのログは `app/src/utils/logger.ts` だけを使い、`console` は使わない（NFR-06。Biome の `noConsole` で止める）。
+- Google の API は、API ごとのパッケージ（`@googleapis/drive`・`@googleapis/sheets` など）を使う。全 API 入りの `googleapis` は読み込みが重く、停止した状態からの起動が遅くなるので使わない（待機料金をかけないため、Cloud Run の最小のインスタンスは 0 のまま）。
 - コードを書くときは、言語に応じたドキュメントコメント（TypeScript / JavaScript の JSDoc、Python の docstring など）を必須とする。モジュール・公開関数・クラス・型に、役割・引数・戻り値・例外などの契約を明記する。
 
 ## 環境構築（IaC）

@@ -2,7 +2,7 @@
  * @module services/sheets
  * Google Sheets API（`spreadsheets.readonly`）を用いて `customers` タブから顧客マスタ行を読み取るサービスを提供する。
  */
-import { google } from 'googleapis';
+import { auth, sheets } from '@googleapis/sheets';
 import type { RawCustomerRow } from '../domain/customer-matcher.ts';
 
 /** Google Sheets 読み取り専用 OAuth スコープ。 */
@@ -139,9 +139,9 @@ export function createCustomerSheetReader(options: CustomerSheetReaderOptions): 
   const timeoutMs = options.timeoutMs ?? DEFAULT_SHEETS_TIMEOUT_MS;
   const client: SheetsValuesClient =
     options.sheetsClient ??
-    google.sheets({
+    sheets({
       version: 'v4',
-      auth: new google.auth.GoogleAuth({ scopes: [SHEETS_READONLY_SCOPE] })
+      auth: new auth.GoogleAuth({ scopes: [SHEETS_READONLY_SCOPE] })
     });
 
   async function fetchCustomers(): Promise<RawCustomerRow[]> {

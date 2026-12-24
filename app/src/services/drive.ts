@@ -2,7 +2,7 @@
  * @module services/drive
  * Google Drive API（`drive.readonly`）で請求書フォルダ直下の PDF 一覧を読み取り専用で取得する（書き込み系なし: TC-FR-06-01）。
  */
-import { google } from 'googleapis';
+import { auth, drive } from '@googleapis/drive';
 import type { DrivePdfFile } from '../domain/drive-matcher.ts';
 
 /** Google Drive 読み取り専用 OAuth スコープ。 */
@@ -94,9 +94,9 @@ export function createDriveFolderReader(options: DriveFolderReaderOptions): Driv
   const now = options.now ?? (() => performance.now());
   const client: DriveListClient =
     options.driveClient ??
-    google.drive({
+    drive({
       version: 'v3',
-      auth: new google.auth.GoogleAuth({ scopes: [DRIVE_READONLY_SCOPE] })
+      auth: new auth.GoogleAuth({ scopes: [DRIVE_READONLY_SCOPE] })
     });
   const query = `'${options.folderId}' in parents and mimeType = 'application/pdf' and trashed = false`;
 
