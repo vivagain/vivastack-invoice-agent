@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ExtractedRequestSchema,
   extractFilenameCandidates,
+  formatExpectedFilenameFormat,
   MAX_REQUEST_TEXT_LENGTH,
   parseInvoiceFilename,
   previousYearMonth,
@@ -276,5 +277,102 @@ describe('resolveRequestTarget', () => {
       now: new Date('2026-10-15T01:00:00Z')
     });
     expect(result).toEqual({ kind: 'request_too_long', maxLength: MAX_REQUEST_TEXT_LENGTH });
+  });
+});
+
+describe('resolveRequestTarget: relative year/month words the model failed to resolve', () => {
+  const NOW = new Date('2026-10-15T01:00:00Z');
+  const resolve = (text: string, over: Partial<Parameters<typeof resolveRequestTarget>[0]['extracted']> = {}) =>
+    resolveRequestTarget({
+      text,
+      extracted: {
+        intent: 'send_invoice',
+        customerQuery: 'CLS',
+        targetYear: null,
+        targetMonth: null,
+        reason: 'ok',
+        ...over
+      },
+      invoiceFilePrefixes: PREFIXES,
+      now: NOW
+    });
+
+  it.each([
+    '去年',
+    '昨年',
+    '前年',
+    '一昨年',
+    'おととし',
+    '今年',
+    '本年',
+    '来年',
+    '再来年',
+    '翌年',
+    'きょねん',
+    'ことし'
+  ])('asks again when %s is in the text but targetYear is null', word => {
+    expect(resolve(`${word}の3月の請求書をCLSに送って`, { targetMonth: 3 })).toEqual({
+      kind: 'relative_year_unresolved'
+    });
+    expect(resolve(`${word}の請求書をCLSに送って`)).toEqual({ kind: 'relative_year_unresolved' });
+  });
+
+  it('does not ask when the model resolved the year (去年の3月 with targetYear)', () => {
+    expect(resolve('去年の3月の請求書をCLSに送って', { targetYear: 2025, targetMonth: 3 })).toEqual({
+      kind: 'by_month',
+      customerQuery: 'CLS',
+      targetMonth: '2025-03',
+      monthWasInferred: false
+    });
+  });
+
+  it.each(['来月', '再来月', '翌月', '翌々月', '次月', 'らいげつ'])(
+    'asks again when %s is in the text but targetYear is null',
+    word => {
+      expect(resolve(`${word}分の請求書をCLSに送って`)).toEqual({ kind: 'relative_month_unresolved' });
+      expect(resolve(`${word}分の請求書をCLSに送って`, { targetMonth: 11 })).toEqual({
+        kind: 'relative_month_unresolved'
+      });
+    }
+  );
+
+  it('trusts an explicit year and month even when 来月 appears elsewhere in the text', () => {
+    expect(resolve('来月までに2026年9月の請求書をCLSに送って', { targetYear: 2026, targetMonth: 9 })).toMatchObject({
+      kind: 'by_month',
+      targetMonth: '2026-09'
+    });
+  });
+
+  it('asks again on purpose when 来月 appears with a month but no year (failing closed)', () => {
+    expect(resolve('来月末までに10月分の請求書をCLSに送って', { targetMonth: 10 })).toEqual({
+      kind: 'relative_month_unresolved'
+    });
+  });
+
+  it('keeps the current behavior for 10月 / 先月 / 今月 / 2026年3月', () => {
+    expect(resolve('10月の請求書をCLSに送って', { targetMonth: 10 })).toMatchObject({ targetMonth: '2026-10' });
+    expect(resolve('先月の請求書をCLSに送って', { targetMonth: 9 })).toMatchObject({ targetMonth: '2026-09' });
+    expect(resolve('今月の請求書をCLSに送って', { targetMonth: 10 })).toMatchObject({ targetMonth: '2026-10' });
+    expect(resolve('2026年3月の請求書をCLSに送って', { targetYear: 2026, targetMonth: 3 })).toMatchObject({
+      targetMonth: '2026-03'
+    });
+  });
+
+  it('does not change requests that name a file', () => {
+    const result = resolve('来月 去年 VS26-0731-01_CLS.pdf を送って', { customerQuery: null });
+    expect(result).toMatchObject({ kind: 'explicit_files', targetMonth: '2026-07' });
+  });
+
+  it('does not apply to non-invoice intent', () => {
+    expect(resolve('来月のことを教えて', { intent: 'unknown', customerQuery: null })).toEqual({
+      kind: 'usage_guidance'
+    });
+  });
+});
+
+describe('formatExpectedFilenameFormat', () => {
+  it('shows a single prefix as is, and several prefixes as a choice', () => {
+    expect(formatExpectedFilenameFormat(['VS'])).toBe('VS{YY}-{MMDD}-{採番}_{請求先コード}.pdf');
+    expect(formatExpectedFilenameFormat(['VS', 'VG'])).toBe('{VS|VG}{YY}-{MMDD}-{採番}_{請求先コード}.pdf');
   });
 });

@@ -193,6 +193,10 @@ function targetToClarification(
       return { kind: 'missing_customer' };
     case 'missing_month':
       return { kind: 'missing_month', targetYear: target.targetYear };
+    case 'relative_year_unresolved':
+      return { kind: 'relative_year_unresolved' };
+    case 'relative_month_unresolved':
+      return { kind: 'relative_month_unresolved' };
   }
 }
 

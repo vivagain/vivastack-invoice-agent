@@ -214,6 +214,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | TC-FR-03-02 | 2027 年 1 月に「12月」と依頼 → `2026-12` |
 | TC-FR-03-03 | 月の指定なし → 実行日（JST）の当月。UTC との日付のずれがある時刻でも正しい |
 | TC-FR-03-04 | ファイル名と、依頼文中の月か取引先が食い違う → 送らずに聞き返す |
+| TC-FR-03-05 | ファイル名のない依頼で、「来月」などの未来の月や、「昨年」「今年」などの言葉から年を決められない → 別の年月を推測せず、年と月を数字で書いて依頼し直すよう聞き返す |
 | TC-FR-04-01 | 別名（`シーエルエス`）での依頼 → `CLS` に決まる |
 | TC-FR-04-02 | 複数の顧客に一致、または `is_active` が `FALSE` → 進まずに知らせる |
 | TC-FR-04-03 | `to_emails` に複数、`cc_emails` が空 → 全員を To に入れた 1 通を送り、CC は付けない |
@@ -348,7 +349,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | 1 | 前提検証と準備 | Drive と Gmail の実機検証、アカウントの用意、未決事項の決定 | complete | with 2 | - | `docs/PRPs/plans/completed/phase-1-prerequisites.plan.md` | whisper | 2026-12-22 | 2026-12-23 | #3, #4, #8 |
 | 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | complete | with 1 | - | `docs/PRPs/plans/completed/phase-2-app-foundation.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #5 |
 | 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | complete | with 4 | 1, 2 | `docs/PRPs/plans/completed/phase-3-infra-deploy.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #9, #10, #13 |
-| 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | in-progress | with 3 | 1, 2 | `docs/PRPs/plans/phase-4-request-preview.plan.md` | whisper | 2026-12-23 | - | #15, #16, #17, #19, #20, #21 |
+| 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | complete | with 3 | 1, 2 | `docs/PRPs/plans/completed/phase-4-request-preview.plan.md` | whisper | 2026-12-23 | - | #15, #16, #17, #19, #20, #21 |
 | 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | pending | - | 3, 4 | - | - | - | - | - |
 | 6 | 自動解除と失効 | 日次バッチ、再試行、警告 | pending | - | 5 | - | - | - | - | - |
 | 7 | 本番化と受入 | `prod` 環境、手順書、試験運用 | pending | - | 6 | - | - | - | - | - |
@@ -390,7 +391,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 - **Goal**: 承認すると 1 回だけ正しく送られ、失敗しても公開や二重送信が残らないようにする
 - **Scope**: `/slack/interactions`、`/internal/tasks/send`、承認者の設定、Drive の共有と復元、Gmail の下書きと送信、`send_logs` への記録。最初のスライスで、ハッシュ値の保存と、請求書のキーでの履歴の確認と、訂正版の判定・文面を、プレビューの処理に足す。訂正版の送信後に、旧ファイルの共有を解除する
 - **対象の要件**: FR-06（TC-FR-06-05・06）、FR-07〜FR-09、FR-12、FR-13、FR-15、NFR-01、NFR-02
-- **着手の条件**: `send` の実装の前に、Phase 1 の V-13（7 日を過ぎたトークン）を確かめる。V-15（失効後の応答）は TC-FR-08-06 の判定に使う。結果は `docs/PRPs/reports/phase-1-prerequisites-report.md` の「後日の記録」に書く
+- **着手の条件**: `send` の実装の前に、Phase 1 の V-13（7 日を過ぎたトークン）を確かめる。V-15（失効後の応答）は TC-FR-08-06 の判定に使う。`/slack/interactions` の実装の前に、停止した状態からの起動（約 11 秒）を縮めるか、常に 1 つ起動しておくかを決めて `infra/` に入れる（ボタンの操作は、3 秒以内に応答しないと押した人にエラーが出て、再送もされない。Phase 4 の受入で測った）。結果は `docs/PRPs/reports/phase-1-prerequisites-report.md` の「後日の記録」に書く
 - **Success signal**: `dev` で許可リストのアドレスに 1 通届く。各段階で失敗を起こすテストで、TC-FR-08 と、TC-FR-09-01・02 の結果になる
 
 **Phase 6: 自動解除と失効**

@@ -100,6 +100,8 @@ export type ClarificationInput =
   | { kind: 'request_too_long'; maxLength: number }
   | { kind: 'missing_customer' }
   | { kind: 'missing_month'; targetYear: number }
+  | { kind: 'relative_year_unresolved' }
+  | { kind: 'relative_month_unresolved' }
   | { kind: 'invalid_filename'; invalidTokens: readonly string[]; expectedFormat: string }
   | { kind: 'inconsistent_filenames' }
   | { kind: 'conflict_with_filename'; conflictReason: 'year_or_month' | 'customer' }
@@ -328,6 +330,10 @@ function renderClarificationText(input: ClarificationInput): string {
       return '取引先を特定できませんでした。会社名または請求先コードを含めて再度ご依頼ください。';
     case 'missing_month':
       return `${input.targetYear}年のどの月の請求書か指定してください（例: ${input.targetYear}年10月）。`;
+    case 'relative_year_unresolved':
+      return '「去年」「今年」などの言葉から対象の年を特定できませんでした。年と月を数字で書いて、もう一度ご依頼ください（例: 「2026年10月の請求書をCLSに送って」）。';
+    case 'relative_month_unresolved':
+      return '「来月」「翌月」などの言葉から対象の月を特定できませんでした。年と月を数字で書いて、もう一度ご依頼ください（例: 「2026年10月の請求書をCLSに送って」）。';
     case 'invalid_filename':
       return [
         `ファイル名が命名規則に合いません。正しい形式: \`${escapeInlineCode(input.expectedFormat)}\``,

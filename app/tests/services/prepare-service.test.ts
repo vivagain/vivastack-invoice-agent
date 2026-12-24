@@ -360,6 +360,29 @@ describe('createPrepareService', () => {
     expect(slackPoster.postThreadMessage).toHaveBeenCalledTimes(1);
   });
 
+  test.each([
+    ['去年の3月分の請求書をCLSに送って', 3],
+    ['来月分の請求書をCLSに送って', null]
+  ])(
+    'asks for an explicit year and month and does not go to Drive when "%s" could not be resolved',
+    async (text, month) => {
+      const { service, customerSheetReader, driveFolderReader, slackPoster, callOrder } = createDeps({
+        extracted: { intent: 'send_invoice', customerQuery: 'CLS', targetYear: null, targetMonth: month, reason: 'x' }
+      });
+
+      const result = await service.handlePrepareTask({ ...BASE_TASK, text }, 0);
+
+      expect(result).toEqual({ httpStatus: 200, status: 'clarification_sent' });
+      expect(customerSheetReader.fetchCustomers).not.toHaveBeenCalled();
+      expect(driveFolderReader.listPdfFiles).not.toHaveBeenCalled();
+      expect(callOrder).toEqual(['markPostAttempted', 'postThreadMessage', 'markPrepareDone']);
+      expect(slackPoster.postThreadMessage).toHaveBeenCalledTimes(1);
+      const posted = JSON.stringify(vi.mocked(slackPoster.postThreadMessage).mock.calls[0]);
+      expect(posted).toContain('年と月');
+      expect(posted).not.toContain(text);
+    }
+  );
+
   test('posts invalid_filename clarification without calling Sheets when token is malformed', async () => {
     const { service, geminiExtractor, customerSheetReader, slackPoster } = createDeps();
 

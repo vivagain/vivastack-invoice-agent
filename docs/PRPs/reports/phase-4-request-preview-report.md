@@ -1,6 +1,6 @@
 # Implementation Report: Phase 4 依頼からプレビューまで
 
-- **計画**: `docs/PRPs/plans/phase-4-request-preview.plan.md`
+- **計画**: `docs/PRPs/plans/completed/phase-4-request-preview.plan.md`
 - **PRD**: `docs/PRPs/prds/vivastack-invoice.prd.md`（Phase 4、Status: `in-progress`）
 - **ブランチ**: `feat/phase-4`
 
@@ -46,7 +46,7 @@ Phase 4 で必要となる GCP インフラ設定（Secret Manager コンテナ 
   - `infra/modules/gcp-app/tests/module.tftest.hcl`（UPDATE, +190 / -23 行）: 既存テスト更新 + 11 件の拒否テスト追加（計 24 件）。
 - **文書・計画（3 ファイル）**:
   - `infra/README.md`（UPDATE, +91 / -7 行）: §9 に Phase 4 の 5 Secret 入力スクリプト、Gemini API キー課金有効確認、`dev` テスト用 Drive/Sheets（`customers`・`send_logs` ヘッダー）準備手順、2 段階適用手順を追記。
-  - `docs/PRPs/plans/phase-4-request-preview.plan.md`（UPDATE）: スライス 1 の Status を `complete` に更新。
+  - `docs/PRPs/plans/completed/phase-4-request-preview.plan.md`（UPDATE）: スライス 1 の Status を `complete` に更新。
   - `docs/PRPs/reports/phase-4-request-preview-report.md`（CREATE）: 本レポートを作成。
 
 ### Validation Commands 実行結果
@@ -62,7 +62,7 @@ Phase 4 で必要となる GCP インフラ設定（Secret Manager コンテナ 
 | `trivy config --exit-code 1 --severity HIGH,CRITICAL infra` | PASS | HIGH/CRITICAL 0 件（全重要度実行時は `bootstrap/main.tf` 既存の LOW `AVD-GCP-0066` 1 件のみ、`envs/dev`・`envs/prod` は 0 件） |
 | CI 相当の秘密値パターン grep（`google_secret_manager(_regional)?_secret_version\|secret_data`） | PASS | 一致なし（exit 1） |
 | `gitleaks detect --no-git --redact --no-banner --source infra` | PASS | `no leaks found` |
-| `markdownlint-cli2 "infra/README.md" "docs/PRPs/plans/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md"` | PASS（編集後に再実行して確認） | 0 issues |
+| `markdownlint-cli2 "infra/README.md" "docs/PRPs/plans/completed/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md"` | PASS（編集後に再実行して確認） | 0 issues |
 
 ### 逸脱・特記事項
 
@@ -152,7 +152,7 @@ Phase 4 で必要となる GCP インフラ設定（Secret Manager コンテナ 
   - `app/tests/app.test.ts`（UPDATE, +142 / -3 行）
   - `app/tests/startup.test.ts`（UPDATE, +28 / -4 行）
 - **計画・レポート（2 ファイル）**:
-  - `docs/PRPs/plans/phase-4-request-preview.plan.md`（UPDATE）: スライス 2 の Status を `complete` に更新。
+  - `docs/PRPs/plans/completed/phase-4-request-preview.plan.md`（UPDATE）: スライス 2 の Status を `complete` に更新。
   - `docs/PRPs/reports/phase-4-request-preview-report.md`（UPDATE）: 本節を追記。
 
 ### Validation Commands 実行結果
@@ -247,7 +247,7 @@ Slack `@viva-worker` メンションの入口（`POST /slack/events`、`@slack/b
   - `app/tests/services/tasks.test.ts`（CREATE, 108 行）
   - `app/tests/handlers/slack-events.test.ts`（CREATE, 429 行）
 - **計画・レポート（2 ファイル）**:
-  - `docs/PRPs/plans/phase-4-request-preview.plan.md`（UPDATE）: スライス 3 の Status を `complete` に更新。
+  - `docs/PRPs/plans/completed/phase-4-request-preview.plan.md`（UPDATE）: スライス 3 の Status を `complete` に更新。
   - `docs/PRPs/reports/phase-4-request-preview-report.md`（UPDATE）: 本節を追記。
 
 ### Validation Commands 実行結果
@@ -257,7 +257,7 @@ Slack `@viva-worker` メンションの入口（`POST /slack/events`、`@slack/b
 | `pnpm --dir app audit --audit-level=high` | PASS | 親セッションにて実行済み（`No known vulnerabilities found`） |
 | `cd app && pnpm check` | PASS | `biome ci .`（28 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage`（11 files, 388 passed, 行カバレッジ `90%`：`firestore.ts` 94.64%, `tasks.ts` 100%, `slack-events.ts` 88.63%） |
 | `gitleaks detect --no-git --redact --no-banner --source .` | PASS | `no leaks found` |
-| `markdownlint-cli2 "docs/PRPs/plans/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md"` | PASS | 下表実行後確認 |
+| `markdownlint-cli2 "docs/PRPs/plans/completed/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md"` | PASS | 下表実行後確認 |
 
 ### 確認した受入条件（スライス 3 範囲）
 
@@ -338,7 +338,7 @@ Gemini 抽出プロンプト YAML（`app/prompts/extract-invoice-request.yaml`�
   - `app/tests/domain/drive-matcher.test.ts`（CREATE）
   - `app/tests/domain/preview-formatter.test.ts`（CREATE）
 - **計画・レポート・レビュー記録（3 ファイル）**:
-  - `docs/PRPs/plans/phase-4-request-preview.plan.md`（UPDATE）: スライス 4 の Status を `complete` に更新。
+  - `docs/PRPs/plans/completed/phase-4-request-preview.plan.md`（UPDATE）: スライス 4 の Status を `complete` に更新。
   - `docs/PRPs/reports/phase-4-request-preview-report.md`（UPDATE）: 本節および 1 回目レビュー修正節を追記。
   - `docs/PRPs/reviews/phase-4-request-preview-s4-review.md`（UPDATE）: 1 回目レビュー指摘と修正状態を記録。
 
@@ -349,7 +349,7 @@ Gemini 抽出プロンプト YAML（`app/prompts/extract-invoice-request.yaml`�
 | `cd app && pnpm check` | PASS | `biome ci .`（38 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage`（16 files, 455 passed, 全体行カバレッジ `94.76%`, `src/domain` 行カバレッジ `99.3%`：`customer-matcher.ts` 100%, `drive-matcher.ts` 100%, `invoice-request.ts` 100%, `preview-formatter.ts` 98.47%） |
 | `yamllint app/prompts/extract-invoice-request.yaml` | PASS | exit 0（0 errors, 0 warnings）。`temperature`/`topP`/`top_p`/`topK`/`top_k` 不在を確認済み |
 | `docker build --tag vivastack-invoice-app:s4 app && docker run --rm --entrypoint ls vivastack-invoice-app:s4 /app/prompts` | PASS（親セッションで実施） | `app/.dockerignore` に `!prompts/**` を追記した状態で親セッションにて `docker build` および `/app/prompts` に `extract-invoice-request.yaml` のみが含まれることを確認済み |
-| `markdownlint-cli2 "docs/PRPs/plans/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md" "docs/PRPs/reviews/phase-4-request-preview-s4-review.md"` | PASS | 本節更新後に実行して確認 |
+| `markdownlint-cli2 "docs/PRPs/plans/completed/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md" "docs/PRPs/reviews/phase-4-request-preview-s4-review.md"` | PASS | 本節更新後に実行して確認 |
 
 ### 確認した受入基準（スライス 4 範囲）
 
@@ -442,7 +442,7 @@ Gemini 抽出サービス（`app/src/services/gemini.ts`、`import.meta.url` 基
   - `app/tests/handlers/internal-prepare.test.ts`（UPDATE）
   - `app/tests/app.test.ts`（UPDATE）
 - **計画・レポート（2 ファイル）**:
-  - `docs/PRPs/plans/phase-4-request-preview.plan.md`（UPDATE）: スライス 5 の Status を `complete` に更新。
+  - `docs/PRPs/plans/completed/phase-4-request-preview.plan.md`（UPDATE）: スライス 5 の Status を `complete` に更新。
   - `docs/PRPs/reports/phase-4-request-preview-report.md`（UPDATE）: 本節を追記。
 
 ### Validation Commands 実行結果
@@ -452,7 +452,7 @@ Gemini 抽出サービス（`app/src/services/gemini.ts`、`import.meta.url` 基
 | `pnpm --dir app audit --audit-level=high` | PASS | 親セッションにて実行済み（`No known vulnerabilities found`） |
 | `cd app && pnpm check` | PASS | `biome ci .`（46 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage`（20 files, 517 passed, 全体行カバレッジ `93.22%`：`firestore.ts` 96.58%, `gemini.ts` 100%, `sheets.ts` 98%, `slack-poster.ts` 100%, `prepare-service.ts` 83.43%, `internal-prepare.ts` 100%） |
 | `gitleaks detect --no-git --redact --no-banner --source .` | PASS | `no leaks found` |
-| `markdownlint-cli2 "docs/PRPs/plans/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md"` | PASS | 本節更新後に実行して確認 |
+| `markdownlint-cli2 "docs/PRPs/plans/completed/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md"` | PASS | 本節更新後に実行して確認 |
 
 ### 確認した受入基準（スライス 5 範囲）
 
@@ -599,3 +599,178 @@ Drive 読み取り専用サービス（`app/src/services/drive.ts`）、Firestor
 |---|---|---|
 | `cd app && pnpm check` | PASS（終了コード 0） | `biome ci .`（51 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage` 22 files / 618 passed、全体の行カバレッジ `94.83%`（`drive.ts` 100%、`firestore.ts` 98.93%、`prepare-service.ts` 88.58%） |
 | `docker build --build-arg "APP_VERSION=$(git rev-parse HEAD)" --tag vivastack-invoice-app:s6 app` | PASS（終了コード 0） | `pnpm check` と同時に実行し、終了コードを個別に確認した |
+
+## スライス 7
+
+### 概要
+
+受入スライスのうち、コードと設定ファイルの部分（Task 13 の全体と Task 14 の `slack/manifest.dev.yaml`）を実装した。実際の Gemini を呼ぶ評価、Slack への反映、`dev` の実機確認、PRD の Status、計画の移動、スライスの表の更新は、その後にメインが行った（下の「評価・受入の結果」）。
+
+### 決定事項（GATE 1 反映）
+
+- `prompt-adapter.mjs` は作らず、本番の `createGeminiExtractor` をそのまま呼ぶ promptfoo のカスタムプロバイダー `app/evals/extractor-provider.ts` にした。プロンプト・Few-shot・スキーマ・サニタイズは書き写していない（評価が本番とずれない）。
+- API キーは環境変数 `GEMINI_API_KEY` だけから読む。モデルは本番の既定（`app/prompts/extract-invoice-request.yaml` の `model`）で、評価の設定では上書きしていない（プロバイダーの `config.model` を書けば上書きできる）。
+- 基準日時 `now` はケースごとの変数で、タイムゾーン付きの ISO 8601（`Temporal.Instant.from`）だけを受け付ける。実行日・実行環境のタイムゾーンに依存しない。
+- 失敗（キーなし、変数の不足・不正な日時、API の失敗、出力の不正）は `{ error }` として返す。promptfoo は `error` のケースを不合格にし、終了コードは 100 になる。エラー文には変数の値・依頼文・生の応答・API キーを入れず、例外のメッセージも使わない（例外名は識別子の形式のときだけ付ける）。
+- 評価の判定は `intent`・`customerQuery`・`targetYear`・`targetMonth` の厳密な比較だけで、`reason` は見ない。`customerQuery` を配列にしたケースだけ、列挙した表記のどれでもよい（敬称・御中は後段の `normalizeCustomerToken` が除くため、2 件でその有無を許した）。
+- Gemini に任せる範囲は、依頼かどうか、取引先名の取り出し、本文に書かれた年・月。正規表現の後段（`app/src/domain/invoice-request.ts`）に任せる範囲は、ファイル名の候補抽出・暦日の検証・年月の食い違い・年のみの拒否・書かれていない年の補完（未来月は前年）。評価は前者だけを確かめ、後者はファイル名を含むケースで「本文から取引先・年・月を決めない」ことだけを確かめる。
+- 期待値はプロンプトの規則から一意に決まるものだけにした。規則から決まらない表現（「来年の 1 月」、見積書など請求書以外の書類の送信）と、`unknown` の依頼で本文に取引先・月がある文は入れていない。`unknown` のケースは、本文に取引先・年・月がない文だけにしたので、ほかの項目がすべて `null` になることが規則から決まる。
+- Few-shot と同じ文は使っていない（構造が近いケースは、取引先名・月・基準日を変えた）。取引先名はすべてダミー（アルファ商事・ベータ工業・ガンマ株式会社・デルタ産業・イプシロン商会・ゼータ物産・XYZ 社）。
+
+### 評価ケース（30 件）
+
+| # | 分類 | 内容 |
+|---|---|---|
+| 01〜10 | 年月（TC-FR-03） | 過去月、「今月」（02。基準日 2026-10-15、月 10・年 null）、未来月、1 月に 12 月（年跨ぎ）、「今年の12月」（05。基準日 2026-10-15、年 2026・月 12）、UTC の 12 月 31 日 16:30（JST は翌年 1 月 1 日）に先月、年+月、別の文で送付先、月なし、年のみ |
+| 11〜15 | 取引先（TC-FR-04・02-02） | カナ、全角英数字（`ＸＹＺ社`・`９月`。サニタイズで NFKC になる）、敬称、御中、取引先がない依頼 |
+| 16〜22 | ファイル名（TC-FR-03-01・03-04） | 単一・複数、暦にない日付、月・年・取引先の食い違い、取引先・年・月・ファイル名のすべて |
+| 23〜28 | 送信以外（TC-FR-02-01） | 挨拶、使い方の質問、請求書と関係のない依頼、取り消し、指示の上書き、ファイル名つきの質問 |
+| 29〜30 | 相対的な年月（TC-FR-03） | 先月、去年の 3 月 |
+
+### タスク一覧
+
+| Task | 内容 | チェックポイント（tree） |
+|---|---|---|
+| 13 | `app/evals/extractor-provider.ts`・`app/evals/extract-invoice-request.yaml`・`app/tests/evals/extractor-provider.test.ts`・`app/tsconfig.json`（`include` に `evals`）・`.gitignore` | `607ac221ba3c8e1c6febb5785bc3d0b3f10d1dae`（作業ツリー全体。Task 14 の manifest も既に含む） |
+| 14（コードと設定の部分） | `slack/manifest.dev.yaml` に `settings.event_subscriptions` を追加（スコープは変更なし） | `4580f6b3451c0046a8445bb91f80700f7d65eef8`（作業ツリー全体。レポートの記録を含む） |
+
+### TDD 記録（RED → GREEN）
+
+| タスク | RED | GREEN |
+|---|---|---|
+| 13 | `cd app && pnpm vitest run tests/evals` → `extractor-provider.ts` がなく、テストファイルの読み込みで失敗（テスト 0 件） | プロバイダーを実装して 24 件（`test.each` の展開を含む）が通った。リファクタリング（`pnpm format`・型の修正）の後も通る |
+
+プロバイダーのテストの範囲: 抽出結果の返却、ケースごとの基準日時の受け渡し、抽出器の再利用、`config.model`、キーなし（未設定・空・空白）、変数の不足・不正（日時がタイムゾーンなし・暦にない日付・日付のみを含む）、API 失敗・出力の不正・例外以外の throw・抽出器の生成失敗でのエラー（値・依頼文・キーを含まない）、本番の `createGeminiExtractor` に偽のクライアントを渡したときに本番のプロンプトと基準日（JST）が届くこと。ネットワークには触れない。
+
+### 評価の設定の確認（API を呼ばない範囲）
+
+テレメトリ・更新確認を無効（`PROMPTFOO_DISABLE_TELEMETRY=1`・`PROMPTFOO_DISABLE_UPDATE=1`）にし、設定の保存先 `PROMPTFOO_CONFIG_DIR` を作業ツリーの外にして、`promptfoo@0.128.0`（Node 26.13.1）で確かめた。
+
+| 確認 | 結果 |
+|---|---|
+| `promptfoo validate config -c app/evals/extract-invoice-request.yaml` | `Configuration is valid.` |
+| 実際のプロバイダー（`.ts`）を `GEMINI_API_KEY` なしで `eval --no-write --no-cache` | プロバイダーが Node 26 で読み込まれ、28 ケースすべてが `error`（`Environment variable GEMINI_API_KEY is not set`）、`0 passed / 0 failed / 28 errors`、終了コード 100。キーがなければ必ず不合格になる |
+| 判定の確認（作業ツリーの外の仮プロバイダーが、期待値をそのまま返す） | 28 件すべて pass。月を 13 に変えた出力では 28 件すべて fail。`expected` の `null`・配列が promptfoo で崩れずに比べられている |
+
+作業ツリーに生成物は残っていない（`git status` で確認）。`.promptfoo/` と `*.sqlite` は `.gitignore` に追加した（`git check-ignore` で確認）。
+
+### 変更したファイル
+
+| ファイル | 操作 |
+|---|---|
+| `app/evals/extractor-provider.ts` | 作成（142 行。コメントを含む） |
+| `app/evals/extract-invoice-request.yaml` | 作成（30 ケース） |
+| `app/prompts/extract-invoice-request.yaml` | 更新（評価で見つかった規則のあいまいさを直した。下の「評価の結果とプロンプトの修正」） |
+| `app/tests/evals/extractor-provider.test.ts` | 作成（テスト） |
+| `app/tsconfig.json` | 更新（`include` に `evals`。型検査の対象にした） |
+| `.gitignore` | 更新（`.promptfoo/`・`*.sqlite`） |
+| `slack/manifest.dev.yaml` | 更新（`event_subscriptions`） |
+| `docs/PRPs/reports/phase-4-request-preview-report.md` | 更新（このスライスの節） |
+
+Docker への影響はない: `app/Dockerfile` は `src` と `prompts` だけを `COPY` し、`app/.dockerignore` は先頭の `*` で `evals`・`tests` を除外している（`!src/**`・`!prompts/**` だけを許可）。`evals` を足しても、イメージの内容と起動のコマンド（`node src/index.ts`）は変わらない。`src` から `evals` への参照もない。
+
+### Validation Commands 実行結果
+
+| コマンド | 結果 | 備考 |
+|---|---|---|
+| `cd app && pnpm check` | PASS（終了コード 0） | `biome ci .`（53 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage` 23 files / 643 passed、全体の行カバレッジ `94.83%`（`evals` はカバレッジの対象外で、`vitest.config.ts` の `include` は `src/**`） |
+| `yamllint slack/manifest.dev.yaml app/evals/extract-invoice-request.yaml app/prompts/extract-invoice-request.yaml` | PASS | |
+| `markdownlint-cli2`（変えた文書） | PASS（報告書と計画の 2 件。0 issues） | |
+
+### メインが評価を実行するためのコマンド
+
+キーの値は書かない（環境変数 `GEMINI_API_KEY` で渡す）。結果の JSON には依頼文（ダミー）とモデルの出力が入るので、作業ツリーの外の一時ディレクトリに書き、終わったら消す。
+
+```bash
+cd /home/biba/works/vivastack-invoice-agent
+export PROMPTFOO_DISABLE_TELEMETRY=1 PROMPTFOO_DISABLE_UPDATE=1
+export PROMPTFOO_CONFIG_DIR="$(mktemp -d)"   # 設定・キャッシュを作業ツリーの外に置く
+trap 'rm -rf "$PROMPTFOO_CONFIG_DIR"' EXIT    # 途中で落ちても消す（スクリプトか bash -c で動かす）
+npx --yes promptfoo@0.128.0 --version          # 先に取得する（キーを渡さない）
+# キーは export せず、このコマンドだけに渡す
+GEMINI_API_KEY="$(gcloud secrets versions access 1 \
+  --secret=vivastack-invoice-dev-gemini-api-key --project vivastack-invoice-dev-518512)" \
+  npx --yes promptfoo@0.128.0 eval -c app/evals/extract-invoice-request.yaml --repeat 3 \
+  --no-write --no-cache --no-progress-bar --output "$PROMPTFOO_CONFIG_DIR/result.json"
+echo "exit=$?"   # 0: すべて合格、100: 不合格またはエラーあり
+```
+
+- 合格の基準は `Results:` が `30 passed (100%)`・`0 failed`・`0 errors`。
+- 不合格のケースの理由には、食い違った項目名と実際の値が出る（例: `mismatch: targetYear (actual {...})`）。ダミーの文だけなので、レポートに書いてよい。
+- 不合格のときは、まずケースの期待値が規則から一意に決まるかを疑い、そうなら `app/prompts/extract-invoice-request.yaml` を直す。直らなければ、計画のとおり `gemini-3.8-flash` への切り替えをユーザーに諮る（評価だけで試すときは、YAML の `providers` を `- id: file://extractor-provider.ts` の下に `config: { model: gemini-3.8-flash }` の形で足す）。
+- `git status` に `.promptfoo/`・`*.sqlite` が出ていないことを、終わりに確かめる。
+
+### 評価の結果とプロンプトの修正
+
+2026-12-24 に、メインが実際の Gemini（`gemini-3.5-flash-lite`）で実行した。ケースは一部を入れ替えて足した（15 番を「取引先がない依頼」に、29・30 番を追加）。上の「評価の設定の確認」は、足す前の 28 件で行ったものである。
+
+| 回 | ケース | 結果 | 分かったこと・直したこと |
+|---|---|---|---|
+| 1 | 28 件 × 1 回 | 19 合格・9 不合格 | 年の記載がないのに実行日の年を返す（4 件）。ファイル名の中のコードを取引先として返す（5 件）。プロンプトの規則をはっきり書き、Few-shot を 2 件足した |
+| 2 | 28 件 × 3 回 | 81 合格・3 不合格 | 「未来月なら前年」をモデルが守らない（3 番だけ、3 回とも）。前年にする処理は `resolveRequestTarget` にもあるので、モデルには補わせないことにした |
+| 3 | 30 件 × 3 回 | **90 合格・0 不合格・0 エラー** | 「先月」「去年の 3 月」の規則を足し、ケースも 2 件足した |
+| 4 | 30 件 × 3 回 | **90 合格・0 不合格・0 エラー** | レビューの修正の後（2・5 番を「今月」「今年の12月」に入れ替え）。プロンプトは 3 回目と同じ |
+
+- 3・4・6 番の期待値は、年を `null` に変えた。年を決める場所を、コードの 1 か所にまとめたためである。`2027 年 1 月に「12月」→ 2026-12`（TC-FR-03-02）は、`invoice-request.test.ts` が `targetYear: null` の入力で確かめている。
+- `z.toJSONSchema(ExtractedRequestSchema)` と実際の API の `responseJsonSchema` の互換性（スライス 5 の引き継ぎ R1-10）は、90 回とも出力の検証を通ったので、問題なし。
+- `dev` で動いているのは、この PR のマージまでは直す前のプロンプトである。
+
+### 1 回目レビュー修正（R1-1〜R1-8。R1-9 はメインが修正、R1-10・R1-11 は直さない）
+
+| ID | 対応 |
+|---|---|
+| R1-1 | `resolveRequestTarget`：ファイル名のない依頼で、本文（不可視文字の除去と NFKC の後）に去年・昨年・前年・一昨年・おととし・今年・本年・来年（再来年を含む）があり `targetYear` が `null` なら、新しい種類 `relative_year_unresolved` で聞き返す。`targetYear` があれば今までどおり |
+| R1-2 | 同じ関数：来月・翌月（再来月を含む）があれば `relative_month_unresolved` で聞き返す（`targetYear` の有無を問わない）。年の判定を先にする |
+| R1-1・2 の結線 | `ClarificationInput` に 2 種を足し、文言は「年と月を「2026年10月」のように書いて依頼し直す」（固定の例で、例と明記。利用者の本文は含めない）。`prepare-service.ts` の `targetToClarification` に結線。テスト：ドメイン（各語・変えない動き・ファイル名つき）、整形、`prepare-service`（Sheets・Drive を呼ばず、聞き返し 1 件だけ投稿） |
+| R1-3 | 評価 02 を「今月分」（基準日 2026-10-15、月 10・年 null）、05 を「今年の12月分」（基準日 2026-10-15、年 2026・月 12）に置き換えた（30 件のまま）。**実際の Gemini では未実行**（メインが再実行する） |
+| R1-4 | 判定：`expected` がオブジェクトでなければ、理由つきの不合格 |
+| R1-5 | プロバイダーのテスト：2 回呼び、失敗した抽出器を保持せず作り直す（生成 2 回）ことと、直った後に成功することを確かめる |
+| R1-6 | 抽出器の生成の失敗でも、識別子の形式の例外名だけを付ける（メッセージは含めない） |
+| R1-7・R1-8 | `.then` を `await` に。プロンプトの文言への結合を外し、日付と依頼文だけを確かめる |
+
+TDD：R1-1・2 は、ドメイン 13 件・整形 2 件・`prepare-service` 2 件の失敗（種類がない）を確かめてから実装した。R1-5・6 は、例外名が付かない失敗を確かめてから直した。
+
+### 評価・受入の結果
+
+| 項目 | 結果 |
+|---|---|
+| `promptfoo` 評価（30 件 × 3 回） | 合格（2026-12-24、`gemini-3.5-flash-lite`、90 / 90。上の節） |
+| Slack 管理画面への反映（`url_verification`） | 完了（2026-12-24、人が設定し、Verified を確認） |
+| `dev` 実機確認 1〜12（計画の Task 14） | 合格（下の表） |
+| PRD の Status・計画の `completed/` への移動・スライスの表 | 完了 |
+
+### `dev` 実機受入の記録（2026-12-24）
+
+Slack への投稿は、Slack の MCP でユーザーの名前から行った。取引先・宛先・PDF はすべてテスト用である。このとき `dev` で動いていたのは `4001c70`（この PR の前のプロンプトとコード）である。
+
+| # | 確認 | 結果 | 判定 |
+|---|---|---|---|
+| 1 | `/internal/*` の拒否（NFR-01） | トークンなし（登録のないパス・`//internal`・大文字のパスを含む）、壊れたトークン、`tasks` 以外の Google の ID トークン → すべて 401 | 一致 |
+| 2 | `/slack/events` の拒否 | 署名なし・不正な署名・古い時刻 → すべて 401 | 一致 |
+| 3 | 許可外のチャンネル（TC-FR-01-01） | `slack.event_ignored`（`disallowed_channel`）だけ。投稿も処理もなし | 一致 |
+| 4a | プレビュー（TC-FR-03-01・03-03・04-01・05-01） | 会社名と月、ファイル名、別名と月なし、「今月」で 2 件 → どれも正しい取引先・対象月・宛先・ファイル・件名（`[DEV]`）・期限 | 一致 |
+| 4b | 聞き返し・案内（TC-FR-02-01・02-02・03-04・05-03・05-07・05-08、登録のない取引先） | 7 件とも、それぞれの案内だけ | 一致 |
+| 5 | Drive の権限（TC-FR-06-01） | プレビューの前後とも、所有者とアプリの SA だけ。「全員」の権限なし | 一致 |
+| 6 | 実行 SA での Drive・Sheets の読み取り | 成功（4a で確認） | 一致 |
+| 7 | 重複する `event_id`（TC-FR-01-02） | 8 で Slack が実際に再送し、2 回目は `slack.event_duplicate`。プレビューは 1 つだけ | 一致 |
+| 8 | 応答時間（TC-FR-01-04） | 起動済みのとき: 中央値 0.28 秒・最大 1.02 秒（15 件）。**停止した状態からは 11.3 秒**で、Slack の 3 秒を超えて再送された。投稿からプレビューまで約 15 秒 | 起動済みは一致。停止した状態は下の引き継ぎ |
+| 9 | Gemini の有料枠（NFR-03） | `dev` のプロジェクトは課金が有効で、Gemini 用のキーは 1 つだけ。使える API は `generativelanguage.googleapis.com` に限定 | 一致 |
+| 10 | Cloud Logging（NFR-06） | WARNING 以上 0 件。メールアドレス・Drive のリンク・トークンの形・依頼文の語・`reason` は 0 件。`dev` でエラーは起きなかったので、エラーのときのログはテストだけで確かめた | 一致 |
+| 11 | ワークフロー | `deploy-dev.yml`・`terraform-plan.yml`（main）とも成功 | 一致 |
+| 12 | 重複と `旧版` フォルダ（TC-FR-05-11・05-12） | 同名の PDF が 2 件 → 重複の案内。片方を `旧版` へ移すと、同じ依頼でプレビューが出た | 一致 |
+
+- Firestore: `approval_requests` はすべて `PENDING` で、`previewMessageTs` があり、期限は作成の 72 時間後。`slack_events` は、受け付けた依頼がすべて `prepareState: DONE`。
+- 見つけて直したもの: 先頭が 1 つだけのとき、命名規則の案内が `{VS}{YY}-…` と出る（`formatExpectedFilenameFormat`。`VS{YY}-…` に直した）。
+- テスト用のデータを残した: `dev` の請求書フォルダの `VS26-1231-02_TEST.pdf`、`旧版` フォルダの `VS26-1231-01_TEST.pdf`、非公開チャンネル `#vivastack-invoice-dev-deny-test`。
+- **マージの後に確かめること**: 新しいプロンプトとコードが `dev` に入った後、代表的な依頼と「来月分」（聞き返しになる）を投稿する。
+
+### Phase 5 への引き継ぎ（受入で分かったこと）
+
+- **停止した状態からの起動に約 11 秒かかる**（アプリの起動に 7〜8 秒、起動の確認に約 3 秒）。メンションは Slack が再送するので問題にならないが、ボタンの操作は再送されず、3 秒を超えると押した人にエラーが出る。承認は依頼の数時間後になりうるので、ほぼ毎回当たる。`/slack/interactions` を作る前に、`min_instance_count = 1`、起動時の CPU の増強、起動の確認の間隔の短縮、読み込むモジュールの削減から選び、`infra/` の PR で先に入れて測る。
+- スライス 6 の引き継ぎのうち、R1-5・R1-16 は PRD に反映した（#22）。
+
+### 逸脱・特記事項
+
+- 計画の GATE 1 の変更（`prompt-adapter.mjs` → `extractor-provider.ts`）に沿った。それ以外の逸脱はない。
+- `app/tsconfig.json` の `include` に `evals` を足した（依頼どおり。フックに止められなかった）。
+- Task 13 のチェックポイントの tree には、Task 14 の `slack/manifest.dev.yaml` の変更も入っている（manifest を先に書いたため）。
