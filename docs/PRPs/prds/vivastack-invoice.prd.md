@@ -300,7 +300,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 
 **Architecture Notes**
 
-- 構成は設計書 1・2 を基に、Cloud Run を 2 つのサービスに分ける。Slack の受け口は、署名の検証と Cloud Tasks への投入だけを行う軽いサービスにし、重い処理は本体が非同期に行う（計画は `docs/PRPs/plans/slack-receiver.plan.md`）。
+- 構成は設計書 1・2 を基に、Cloud Run を 2 つのサービスに分ける。Slack の受け口は、署名の検証と Cloud Tasks への投入だけを行う軽いサービスにし、重い処理は本体が非同期に行う（計画は `docs/PRPs/plans/phase-8-slack-receiver.plan.md`）。
 - **公開の前に記録する。** Firestore に対象ファイルと期限（`share_expires_at`）を書いてから、Drive の権限を変える。解除バッチはこの記録を見る。
 - **判定の正本は Firestore にする。** 送信の状態・共有の状態・期限・送信済みかどうかは、Firestore の値で判定する。`send_logs` は人が読むための監査用の台帳で、書き換えても動作は変わらない。例外は、解除の失敗を手動で終わらせるとき（TC-FR-10-07）だけである。
 - **途中で止まった送信を後始末する。** 日次バッチは、開始から 1 時間以上 `PROCESSING` のままの依頼を調べる。タスクの再試行は 1 時間以内に終わるように設定する。`PROCESSING` だけでは送信の前か後かわからないため、次のように分ける。
@@ -350,9 +350,10 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | complete | with 1 | - | `docs/PRPs/plans/completed/phase-2-app-foundation.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #5 |
 | 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | complete | with 4 | 1, 2 | `docs/PRPs/plans/completed/phase-3-infra-deploy.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #9, #10, #13 |
 | 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | complete | with 3 | 1, 2 | `docs/PRPs/plans/completed/phase-4-request-preview.plan.md` | whisper | 2026-12-23 | - | #15, #16, #17, #19, #20, #21, #25 |
-| 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | pending | - | 3, 4 | - | - | - | - | - |
+| 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | pending | - | 3, 4, 8 | - | - | - | - | - |
 | 6 | 自動解除と失効 | 日次バッチ、再試行、警告 | pending | - | 5 | - | - | - | - | - |
 | 7 | 本番化と受入 | `prod` 環境、手順書、試験運用 | pending | - | 6 | - | - | - | - | - |
+| 8 | Slack の受け口の分離 | 停止した状態から 3 秒以内に応答する小さいサービス | in-progress | - | 3, 4 | `docs/PRPs/plans/phase-8-slack-receiver.plan.md` | whisper | 2026-12-24 | - | - |
 
 ### Phase Details
 
@@ -393,7 +394,8 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 - **対象の要件**: FR-06（TC-FR-06-05・06）、FR-07〜FR-09、FR-12、FR-13、FR-15、NFR-01、NFR-02
 - **`send_logs` の書き方**: 1 通分の行をまとめて 1 回で追記する。追記は送信の成功を Firestore に保存した後に行い、失敗しても送信をやり直さず、記録だけを補う。やり直しで行が重複しないように、追記の前に `request_id` と `drive_file_id` の組があるかを確かめる
 - **着手の条件**: `send` の実装の前に、Phase 1 の V-13（7 日を過ぎたトークン）を確かめる。V-15（失効後の応答）は TC-FR-08-06 の判定に使う。V-13・V-15 の結果は `docs/PRPs/reports/phase-1-prerequisites-report.md` の「後日の記録」に書く
-- **先に行うこと**: `/slack/interactions` の前に、Slack の受け口を小さいサービスに分ける（`docs/PRPs/plans/slack-receiver.plan.md`）。ボタンの操作は、3 秒以内に応答しないと押した人にエラーが出て、再送もされないが、今のアプリは停止した状態からの応答に 4.75 秒かかる（2026-12-24 に `dev` で測定）。待機料金をかけないため、最小のインスタンスは 0 のままにする。分け終わるまでは、平日の日中だけ、10 分おきの呼び出しで停止を防ぐ（`keep_warm_schedule`）。`/slack/interactions` は受け口に作る
+- **先に行うこと**: `/slack/interactions` の前に、Slack の受け口を小さいサービスに分ける（`docs/PRPs/plans/phase-8-slack-receiver.plan.md`）。ボタンの操作は、3 秒以内に応答しないと押した人にエラーが出て、再送もされないが、今のアプリは停止した状態からの応答に 4.75 秒かかる（2026-12-24 に `dev` で測定）。待機料金をかけないため、最小のインスタンスは 0 のままにする。分け終わるまでは、平日の日中だけ、10 分おきの呼び出しで停止を防ぐ（`keep_warm_schedule`）。`/slack/interactions` は受け口に作る。`/internal/tasks/send` は、呼び出し元のアカウントを受け口の依頼用（`…-intake`）と分け、承認されていることを本体が Firestore で確かめる
+- **計画で決めること**: 受け口が乗っ取られたときの、承認の偽造への対策。受け口は署名の鍵を持ち、`/slack/interactions` も受けるので、押されていない承認を本体に伝えられる。承認の記録が受け口からの連絡だけをもとに作られるなら、本体が Firestore で確かめても防げない。鍵が漏れれば署名も作れるので、本体で署名を検証し直すだけでは足りない
 - **Success signal**: `dev` で許可リストのアドレスに 1 通届く。各段階で失敗を起こすテストで、TC-FR-08 と、TC-FR-09-01・02 の結果になる
 
 **Phase 6: 自動解除と失効**
@@ -409,12 +411,21 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 - **Goal**: 事務担当者が、本番で安心して使えるようにする
 - **Scope**: `prod` 用の Gmail アカウントの用意（人の作業。Phase 7 の開始までに済ませる）、`prod` の GCP プロジェクト `vivastack-invoice-prod`（予定）の作成（請求先とラベルを含む）、この ID を通すための検査の修正（今は、`infra/modules/gcp-app/variables.tf` が `vivastack-invoice-prod-` で始まる ID だけを、`deploy.yml` が末尾に `-<数字>` の付く ID だけを通す。モジュールのテストも合わせる）、GitHub の変数 `PROD_PROJECT_ID`・`PROD_PROJECT_NUMBER` の登録、`prod` の環境・Slack アプリ・Gmail の認証、顧客マスタの登録、`INVOICE_FILE_PREFIXES` の設定（`VS` だけ）、`旧版` フォルダの作成、手順書（使い方・誤送信時の対応・Gmail の再認証・解除に失敗したときの対応と終わらせ方・ファイルの移動・PDF が変わって中止されたときの対応・訂正のしかた（「User Flow」のとおり。送信済みの PDF に上書きしない、採番を変えない。訂正版を送る前に旧ファイルを見えなくしたいときは、Drive で共有を手動で解除する））、社内宛ての試験送信、最初の取引先への送信
 - **対象の要件**: すべて（`prod` での確認）
+- **着手の条件**: 本体の Cloud Run を非公開にする（`invoker_iam_disabled` をやめ、呼び出し元のアカウントだけに `run.invoker` を付ける）。受け口を分けた後は、本体を公開する理由がないため
 - **Success signal**: 事務担当者が手順書だけを見て社内宛てに送れ、その後、最初の取引先への送信が成功する
+
+**Phase 8: Slack の受け口の分離**（Phase 5 より先に行う）
+
+- **Goal**: 待機料金をかけずに、停止した状態からでも Slack に 3 秒以内に応答する
+- **Scope**: 受け口のサービス（署名の検証と Cloud Tasks への投入だけ）、受け口専用の 2 つのサービスアカウント、依頼が処理されなかったときの警告（Phase 5 の最初に入れる予定だったものを前倒しする）、両方のサービスへのデプロイ、Slack の Request URL の切り替え、本体の `/slack/events` と Bolt の削除
+- **対象の要件**: FR-01、NFR-01、NFR-04、NFR-06
+- **Success signal**: `dev` で、停止した状態からの Slack への応答が 3 回とも 3 秒未満で、再送がない
 
 ### Parallelism Notes
 
 - Phase 1 と 2 は並行して進められる。1 は人の作業が中心で、2 は外部のサービスに依存しない。
 - Phase 3 と 4 も並行できる。3 は主に `infra/`、4 は `app/` を変える。ただし、4 の `dev` での受入は 3 の完了を待つ。
+- Phase 8 は番号が後ろだが、Phase 5 の前に行う。Phase 5 の `/slack/interactions` を受け口に作るためである。
 - Phase 5 から 7 は、前のフェーズの記録の形や環境を使うため、順に進める。
 
 ### 日程の目安

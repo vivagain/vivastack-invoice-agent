@@ -104,7 +104,8 @@ const httpsOriginUrl = z.string().refine(raw => {
   }
 });
 
-const common = {
+/** 本体と Slack の受け口（`config/receiver-env.ts`）が共通で使う項目。 */
+export const sharedFields = {
   // 0 なら、空いているポートを OS が選ぶ（テストで使う）
   PORT: z.preprocess(blankToUndefined, z.coerce.number().int().min(0).max(MAX_PORT).default(DEFAULT_PORT)),
   // イメージを作るときに埋め込む commit の SHA。手元では付かない
@@ -115,16 +116,20 @@ const common = {
       .regex(/^[0-9a-f]{40}$/)
       .default(UNKNOWN_VERSION)
   ),
-  APPROVER_USER_IDS: approvers,
-  INVOICE_FILE_PREFIXES: list(z.string().regex(/^[A-Z]+$/)),
   GCP_REGION: z.string().regex(/^[a-z0-9-]+$/),
-  FIRESTORE_DATABASE_ID: z.string().regex(/^[a-z0-9()-]+$/),
   CLOUD_TASKS_QUEUE: z.string().regex(/^[A-Za-z0-9-]+$/),
   TASKS_INVOKER_SA_EMAIL: z.email().toLowerCase(),
   SERVICE_URL: httpsOriginUrl,
   ALLOWED_CHANNEL_ID: z.string().regex(/^[CG][A-Z0-9]+$/),
+  SLACK_SIGNING_SECRET: nonBlankSecret
+} as const;
+
+const common = {
+  ...sharedFields,
+  APPROVER_USER_IDS: approvers,
+  INVOICE_FILE_PREFIXES: list(z.string().regex(/^[A-Z]+$/)),
+  FIRESTORE_DATABASE_ID: z.string().regex(/^[a-z0-9()-]+$/),
   SLACK_BOT_TOKEN: z.string().regex(/^xoxb-[A-Za-z0-9-]+$/),
-  SLACK_SIGNING_SECRET: nonBlankSecret,
   GEMINI_API_KEY: nonBlankSecret,
   DRIVE_INVOICE_FOLDER_ID: z.string().regex(/^[A-Za-z0-9_-]+$/),
   SPREADSHEET_ID: z.string().regex(/^[A-Za-z0-9_-]+$/),
@@ -148,6 +153,28 @@ const common = {
     })
 };
 
+type TasksAccountData = { APP_ENV: string; GCP_PROJECT_ID: string; TASKS_INVOKER_SA_EMAIL: string };
+
+/**
+ * Cloud Tasks の呼び出し元のアカウントが、`APP_ENV` と `GCP_PROJECT_ID` のものであることを確かめる検査（Zod の `superRefine` 用）を作る。
+ *
+ * @param role - アカウント名の末尾。本体は `tasks`、受け口は `intake`（依頼の受付だけを呼べる）。
+ * @returns 合わないときに `TASKS_INVOKER_SA_EMAIL` の問題を足す検査。
+ */
+export const checkTasksAccount =
+  (role: 'tasks' | 'intake') =>
+  (data: TasksAccountData, ctx: z.RefinementCtx): void => {
+    if (!data.GCP_PROJECT_ID.startsWith(`vivastack-invoice-${data.APP_ENV}-`)) return;
+    const expectedSa = `vivastack-invoice-${data.APP_ENV}-${role}@${data.GCP_PROJECT_ID}.iam.gserviceaccount.com`;
+    if (data.TASKS_INVOKER_SA_EMAIL !== expectedSa) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['TASKS_INVOKER_SA_EMAIL'],
+        message: `must match the ${role} service account for GCP_PROJECT_ID`
+      });
+    }
+  };
+
 const envSchema = z
   .discriminatedUnion('APP_ENV', [
     z.object({
@@ -166,17 +193,7 @@ const envSchema = z
       ...common
     })
   ])
-  .superRefine((data, ctx) => {
-    if (!data.GCP_PROJECT_ID.startsWith(`vivastack-invoice-${data.APP_ENV}-`)) return;
-    const expectedSa = `vivastack-invoice-${data.APP_ENV}-tasks@${data.GCP_PROJECT_ID}.iam.gserviceaccount.com`;
-    if (data.TASKS_INVOKER_SA_EMAIL !== expectedSa) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['TASKS_INVOKER_SA_EMAIL'],
-        message: 'must match the tasks service account for GCP_PROJECT_ID'
-      });
-    }
-  });
+  .superRefine(checkTasksAccount('tasks'));
 
 const REQUIREMENTS: Readonly<Record<string, string>> = {
   APP_ENV: 'must be "dev" or "prod"',
@@ -189,7 +206,7 @@ const REQUIREMENTS: Readonly<Record<string, string>> = {
   GCP_REGION: 'must be a valid GCP region',
   FIRESTORE_DATABASE_ID: 'must be a valid Firestore database ID',
   CLOUD_TASKS_QUEUE: 'must be a valid Cloud Tasks queue name',
-  TASKS_INVOKER_SA_EMAIL: 'must be the tasks service account email for GCP_PROJECT_ID',
+  TASKS_INVOKER_SA_EMAIL: 'must be the Cloud Tasks caller account of this service for GCP_PROJECT_ID',
   SERVICE_URL: 'must be an HTTPS origin URL without trailing slash, path, query, or fragment',
   ALLOWED_CHANNEL_ID: 'must be a Slack channel ID starting with C or G',
   SLACK_BOT_TOKEN: 'must be a Slack bot token starting with xoxb-',
@@ -202,6 +219,17 @@ const REQUIREMENTS: Readonly<Record<string, string>> = {
 };
 
 /**
+ * Zod の検証エラーを、変数名と固定の説明だけの {@link ConfigError} に変える（値は含めない）。
+ *
+ * @param error - 環境変数の検証エラー。
+ * @returns 変数ごとに 1 件の説明を持つエラー。
+ */
+export function toConfigError(error: z.ZodError): ConfigError {
+  const names = new Set(error.issues.map(issue => String(issue.path[0])));
+  return new ConfigError([...names].map(name => `${name} ${REQUIREMENTS[name] ?? 'is invalid'}`));
+}
+
+/**
  * 環境変数マップを検証し、アプリケーション設定オブジェクトを返す。
  *
  * @param env - 検証対象の環境変数オブジェクト（通常は `process.env`）。
@@ -210,10 +238,7 @@ const REQUIREMENTS: Readonly<Record<string, string>> = {
  */
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const result = envSchema.safeParse(env);
-  if (!result.success) {
-    const names = new Set(result.error.issues.map(issue => String(issue.path[0])));
-    throw new ConfigError([...names].map(name => `${name} ${REQUIREMENTS[name] ?? 'is invalid'}`));
-  }
+  if (!result.success) throw toConfigError(result.error);
   const { data } = result;
   return {
     appEnv: data.APP_ENV,

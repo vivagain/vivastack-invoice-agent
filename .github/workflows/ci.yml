@@ -71,6 +71,24 @@ jobs:
             http://127.0.0.1:8080/health) || { docker logs app; exit 1; }
           echo "$body"
           [ "$(jq --raw-output .version <<< "$body")" = "$GITHUB_SHA" ]
+      # The same image also runs as the Slack receiver, with fewer settings and no secrets of the app
+      - name: Answer the health check as the Slack receiver
+        env:
+          TASKS_INVOKER_SA_EMAIL: vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com
+        run: |
+          docker run --detach --name receiver --publish 8081:8080 \
+            --env APP_ENV=dev --env GCP_PROJECT_ID=vivastack-invoice-dev-000001 \
+            --env GCP_REGION=asia-northeast1 --env CLOUD_TASKS_QUEUE=vivastack-invoice-dev-app \
+            --env TASKS_INVOKER_SA_EMAIL --env SERVICE_URL=https://invoice-dev.example.com \
+            --env ALLOWED_CHANNEL_ID=C0000001 --env SLACK_SIGNING_SECRET=test-secret-0000 \
+            vivastack-invoice-app:ci node src/receiver.ts
+          body=$(curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:8081/health) || { docker logs receiver; exit 1; }
+          echo "$body"
+          [ "$(jq --raw-output .version <<< "$body")" = "$GITHUB_SHA" ]
+          status=$(curl --silent --output /dev/null --write-out '%{http_code}' --data '{}' \
+            http://127.0.0.1:8081/slack/events)
+          [ "$status" = 401 ] || { echo "status: $status"; docker logs receiver; exit 1; }
 
   infra:
     name: Terraform checks
