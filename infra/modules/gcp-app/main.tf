@@ -8,6 +8,8 @@ locals {
     "cloudtasks.googleapis.com",
     "firestore.googleapis.com",
     "generativelanguage.googleapis.com",
+    "logging.googleapis.com",
+    "monitoring.googleapis.com",
     "run.googleapis.com",
     "secretmanager.googleapis.com",
     "sheets.googleapis.com",

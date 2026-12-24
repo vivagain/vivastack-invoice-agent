@@ -166,6 +166,17 @@ variable "spreadsheet_id_version" {
   }
 }
 
+variable "alert_notification_channel" {
+  description = "ID of the notification channel for the failure alert, such as projects/<project_id>/notificationChannels/<number>. Create it outside Terraform: a channel resource would keep the email address in the state."
+  type        = string
+
+  # Only the ID is accepted, and only of this project. A wrong ID fails here, not after a change that silently notifies no one.
+  validation {
+    condition     = can(regex("^projects/${var.project_id}/notificationChannels/[0-9]+$", var.alert_notification_channel))
+    error_message = "alert_notification_channel must be projects/<project_id>/notificationChannels/<number>, with the project_id of this environment."
+  }
+}
+
 variable "keep_warm_schedule" {
   description = "Cron schedule (Asia/Tokyo) of the calls that keep the service from stopping. Null turns them off."
   type        = string

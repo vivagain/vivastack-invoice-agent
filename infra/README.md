@@ -377,6 +377,8 @@ Slack アプリの設定は `slack/manifest.dev.yaml` で管理する。`prod` �
 
 `infra/modules/gcp-app/` が、`dev` と `prod` に共通のモジュールである。`infra/envs/dev/` がその呼び出しと state の場所（`app/`）を持つ。state は bootstrap（`bootstrap/`）と同じバケットに置き、prefix で分ける。
 
+Cloud Run のサービスは 2 つある。本体（`vivastack-invoice-<env>-app`）と、Slack の受け口（`vivastack-invoice-<env>-slack`。同じイメージを `node src/receiver.ts` で起動する。Phase 8）。どちらも `deploy.yml` がイメージを更新し、Terraform は見本のイメージで作って、その後の変更（イメージ・受け口の `args`）を無視する（`ignore_changes`）。
+
 ### 8-(a) 原則
 
 - 適用は、常に main から行う。infra の変更は、コードと分けた小さい PR で先にマージして適用し、その後に、それを使うコードの PR をマージする。
@@ -384,24 +386,25 @@ Slack アプリの設定は `slack/manifest.dev.yaml` で管理する。`prod` �
   - 例外：provider が記録する Cloud Run の `creator`・`last_modifier` には、作成・更新した人のメールアドレスが入る。例外としてよいのは、state を読めるのがリポジトリに書き込める人だけで、同じアドレスが `projects.getIamPolicy` でも見えるため。`terraform-plan.yml` のログと要約は、閲覧だけの人にも見えるので、この 2 つの値を伏せて出す。
   - Slack のユーザー ID（`approver_user_ids`）は入れてよい。
 - `terraform apply` の前に `plan` の結果を示し、了承を得る。変更や削除が出たら、適用しない。
+- 失敗の警告（`google_monitoring_alert_policy`）の通知先は、Terraform の外で作る（8-(f)）。通知先のメールアドレスを state に入れないため、`google_monitoring_notification_channel` は resource も data も使わない。ID（`alert_notification_channel`）だけを変数で渡す。
 - 停止した状態からの起動は、Slack のボタンの 3 秒に間に合わない。そこで、平日の 8:00〜19:50（JST）は、Cloud Scheduler が 10 分おきに `/health` を呼び、停止を防ぐ（`keep_warm_schedule`。`null` で止まる）。Cloud Run の最小のインスタンスは、待機料金がかかるので 0 のままにする。Cloud Scheduler の無料枠は、請求先アカウントごとに 3 件まで（ほかのプロジェクトのジョブも数える）。
 
 ### 8-(b) 初回
 
-初回の適用は 2 回に分ける。秘密の値の入れ物を先に作り、[人] が許可する宛先を入れてから、残りを作る（Cloud Run の作成が、参照する版の確認で失敗しないように）。手順は「9. 秘密の値を入れる」の表にある。
+初回の適用は 2 回に分ける。秘密の値の入れ物を先に作り、[人] が許可する宛先を入れてから、残りを作る（Cloud Run の作成が、参照する版の確認で失敗しないように）。手順は「9. 秘密の値を入れる」の表にある。警告の通知先の ID（8-(f)）は、1 回目の `plan` の前に要る（変数に値がないと、`plan` が始まらない）。
 
 ```bash
 cd infra/envs/dev
 terraform init -input=false -lockfile=readonly
 
-# 1 回目 [承認]：API 9 件と秘密の値の入れ物 8 件（17 件の追加だけ）
+# 1 回目 [承認]：API 11 件と秘密の値の入れ物 8 件（19 件の追加だけ）
 terraform plan -input=false -out=app.tfplan \
   -target='module.app.google_secret_manager_secret.this'
 terraform apply -input=false app.tfplan
 
 # （9 の [人] の手順で、版 1 を入れる）
 
-# 2 回目 [承認]：残り（29 件の追加だけ）
+# 2 回目 [承認]：残り（38 件の追加だけ。受け口のサービスと 2 つのアカウント、警告を含む）
 terraform plan -input=false -out=app.tfplan
 terraform apply -input=false app.tfplan
 rm -f app.tfplan
@@ -424,12 +427,15 @@ curl --silent --output /dev/null --write-out '%{http_code}\n' \
 | 2 回目の適用の前に、`terraform-plan.yml` が動く | 認証で失敗する（連携の設定も、アカウントもない） | 適用してから、ジョブを再実行する |
 | 2 回目の適用の前に、`deploy-dev.yml` が動く | 検査は通り、認証で失敗する。GCP には何も起きない | 適用してから、`deploy-dev.yml` を main で手動実行する |
 | 2 回目以降の適用の途中で、main のデプロイが入る | 適用が、`plan` のときの古いイメージに黙って巻き戻る見込み（(c)） | 適用の後に版を確かめ、違えば main で手動デプロイする |
+| 警告の通知先の ID がない（8-(f)） | `plan` が、変数の不足で止まる | 8-(f) で通知先を作り、ID を `infra/envs/dev/main.tf` に書く |
 | infra の変更をマージして、適用していない | main の `terraform-plan.yml` が失敗のままになる | main から適用し、再実行して成功させる |
 | `PROD_PROJECT_ID`・`PROD_PROJECT_NUMBER` がない（Phase 7 まで） | `deploy-prod.yml` は、最初の手順でメッセージを出して失敗する | Phase 7 で登録する |
 
 ### 8-(c) 2 回目以降の適用
 
 保存した `plan` は、そのときの稼働中のイメージを含む。適用までの間に main のデプロイが入ると、`ignore_changes` があっても、古いイメージに黙って巻き戻る見込みである（計画のレビューの推測。実機では未確認）。そこで、次の順で行い、**終わるまで main にマージしない**。`deploy-dev.yml` ができる前は巻き戻りも起きないので、`gh` の行を除いて行う。
+
+イメージは、2 つのサービス（本体 `app` と受け口 `slack`）の両方を確かめる。どちらかが読めない・食い違うときは、適用しない。**受け口のサービスを初めて作る適用だけ**は、まだ受け口がなく、読めないので、各ブロックの `services=` を `app` だけにする（作った後の適用からは、そのまま `app slack`）。
 
 どのブロックも、それだけで動く（シェルを分けても、`cd` と関数の定義を含む）。
 
@@ -441,14 +447,19 @@ git switch main && git pull --ff-only
 gh run list --workflow deploy-dev.yml --limit 5
 
 cd "$(git rev-parse --show-toplevel)/infra/envs/dev"
-running_image() {
-  gcloud run services describe vivastack-invoice-dev-app \
-    --project vivastack-invoice-dev-518512 --region asia-northeast1 \
-    --format='value(spec.template.spec.containers[0].image)'
+services="app slack"   # 受け口を初めて作る適用だけ、services=app
+running_images() {
+  local service image
+  for service in $services; do
+    image="$(gcloud run services describe "vivastack-invoice-dev-$service" \
+      --project vivastack-invoice-dev-518512 --region asia-northeast1 \
+      --format='value(spec.template.spec.containers[0].image)')" || return 1
+    [ -n "$image" ] || return 1
+    echo "$service $image"
+  done
 }
 terraform init -input=false -lockfile=readonly
-running_image > .terraform/planned-image      # .terraform/ は git に入らない
-[ -s .terraform/planned-image ] || echo "The running image could not be read. Do not apply."
+running_images > .terraform/planned-images || echo "A running image could not be read. Do not apply."   # .terraform/ は git に入らない
 terraform plan -input=false -out=app.tfplan
 # ここで plan の結果を示し、了承を得る
 ```
@@ -456,46 +467,61 @@ terraform plan -input=false -out=app.tfplan
 ```bash
 # 2. 適用の直前。違うとき・取れないときは、適用せずにそう表示する（上の 1 から作り直す）
 cd "$(git rev-parse --show-toplevel)/infra/envs/dev"
-running_image() {
-  gcloud run services describe vivastack-invoice-dev-app \
-    --project vivastack-invoice-dev-518512 --region asia-northeast1 \
-    --format='value(spec.template.spec.containers[0].image)'
+services="app slack"   # 受け口を初めて作る適用だけ、services=app
+running_images() {
+  local service image
+  for service in $services; do
+    image="$(gcloud run services describe "vivastack-invoice-dev-$service" \
+      --project vivastack-invoice-dev-518512 --region asia-northeast1 \
+      --format='value(spec.template.spec.containers[0].image)')" || return 1
+    [ -n "$image" ] || return 1
+    echo "$service $image"
+  done
 }
 gh run list --workflow deploy-dev.yml --limit 5
 if [ ! -f app.tfplan ]; then
   echo "There is no app.tfplan. Nothing was applied."
-elif now="$(running_image)" && [ -n "$now" ] && [ "$now" = "$(cat .terraform/planned-image 2>/dev/null)" ]; then
+elif now="$(running_images)" && [ -n "$now" ] && [ "$now" = "$(cat .terraform/planned-images 2>/dev/null)" ]; then
   # app.tfplan は、適用が成功したときだけ消す。失敗したら残るが、使い回さず、1 から作り直す
   terraform apply -input=false app.tfplan && rm -f app.tfplan
 else
-  echo "The running image differs from the one at plan time, or could not be read. Nothing was applied."
+  echo "A running image differs from the one at plan time, or could not be read. Nothing was applied."
 fi
 ```
 
 ```bash
-# 3. 適用の後：イメージが前と同じで、/health の版が最後に成功したデプロイの commit と同じか
+# 3. 適用の後：2 つのイメージが前と同じで、/health の版が最後に成功したデプロイの commit と同じか
 cd "$(git rev-parse --show-toplevel)/infra/envs/dev"
-running_image() {
-  gcloud run services describe vivastack-invoice-dev-app \
-    --project vivastack-invoice-dev-518512 --region asia-northeast1 \
-    --format='value(spec.template.spec.containers[0].image)'
+services="app slack"   # 受け口を初めて作る適用だけ、services=app
+running_images() {
+  local service image
+  for service in $services; do
+    image="$(gcloud run services describe "vivastack-invoice-dev-$service" \
+      --project vivastack-invoice-dev-518512 --region asia-northeast1 \
+      --format='value(spec.template.spec.containers[0].image)')" || return 1
+    [ -n "$image" ] || return 1
+    echo "$service $image"
+  done
 }
-if now="$(running_image)" && [ -n "$now" ] && [ "$now" = "$(cat .terraform/planned-image 2>/dev/null)" ]; then
-  echo "The image is the same as at plan time."
+if now="$(running_images)" && [ -n "$now" ] && [ "$now" = "$(cat .terraform/planned-images 2>/dev/null)" ]; then
+  echo "The images are the same as at plan time."
 else
   # 違うときも、取れないときも、ここに来る。取れないときは、確かめ直す
-  echo "The image differs from the one at plan time, or could not be read."   # 違うときだけ、main をデプロイし直す（下）
+  echo "An image differs from the one at plan time, or could not be read."   # 違うときだけ、main をデプロイし直す（下）
 fi
 curl --silent https://vivastack-invoice-dev-app-1089256227774.asia-northeast1.run.app/health
-#    違うときだけ：gh workflow run deploy-dev.yml --ref main
+curl --silent https://vivastack-invoice-dev-slack-1089256227774.asia-northeast1.run.app/health   # 受け口（作った後）
+#    違うときだけ：gh workflow run deploy-dev.yml --ref main（受け口も更新するのは、Phase 8 のスライス 3 の後）
 
 # 4. main の plan を再実行し、成功したら完了
 gh workflow run terraform-plan.yml --ref main
 ```
 
+受け口（`vivastack-invoice-dev-slack`）が見本のイメージの間は、`/health` が JSON でなく HTML（見本のページ）を返す。これは異常ではない。受け口のイメージに入れ替わった後（Phase 8 のスライス 3 の後）は、本体と同じ形の JSON を返す。
+
 ### 8-(d) 作成が途中で失敗したとき
 
-次の表のとおりに戻す。どちらも、実行の前に了承を得る。
+次の表のとおりに戻す。どちらも、実行の前に了承を得る。表は本体（`vivastack-invoice-dev-app`、`module.app.google_cloud_run_v2_service.app`）のものである。**受け口のとき**は、サービスの名前を `vivastack-invoice-dev-slack`、リソースの名前を `module.app.google_cloud_run_v2_service.receiver` に読み替える（受け口の原因は、秘密の値の版・権限・probe のほか、`SLACK_SIGNING_SECRET` の読み取りの権限）。
 
 | `plan`・`apply` の表示 | 状態 | 戻し方 |
 |---|---|---|
@@ -506,7 +532,7 @@ gh workflow run terraform-plan.yml --ref main
 
 ```bash
 gcloud run services describe vivastack-invoice-dev-app \
-  --project vivastack-invoice-dev-518512 --region asia-northeast1 --format='yaml(status.conditions)'
+  --project vivastack-invoice-dev-518512 --region asia-northeast1 --format='yaml(status.conditions)'   # 受け口は -slack
 ```
 
 - `type: Ready` の `status` が `'True'` なら、2 回目の最後の `plan`（終了コード 0）と、`/health` の確認へ進む。
@@ -522,6 +548,64 @@ gcloud run services describe vivastack-invoice-dev-app \
 - 失敗のまま残っていたら、適用していない変更があるか、手で変えたものがある。差分を読み、前者なら適用し、後者は Terraform に反映する。
 - `app/` を変えるマージと infra を変えるマージが続くと、`plan`（`terraform-plan.yml`）とデプロイが同時に動くことがある。デプロイの成功の後に再実行した結果で判断する。
 - 403 が出たら、`plan` 用のカスタムロール（`plan-access.tf`）に権限が足りない。足りない権限だけを、小さい infra の PR で足し、main から適用して再実行する。**ロールの変更は、反映に数分かかることがある。**適用の直後の再実行は同じ 403 で失敗し、数分後の再実行で成功した（2026-12-23 に 1 回観測）。適用の直後の 403 は、数分置いてもう一度実行してから判断する。
+
+### 8-(f) 警告の通知先を作る（[承認]）
+
+失敗の警告（`vivastack-invoice-dev-failures`）の通知先は、Terraform で作らない。メールアドレスが state に残り、`plan` 用のアカウントに読めてしまうため。通知先（notification channel）はこの手順で作り、Terraform には、アドレスを含まない ID（`projects/<project>/notificationChannels/<数字>`）だけを `alert_notification_channel` で渡す。
+
+- アドレスを、画面・シェルの履歴・コマンドの引数・ファイルの内容の表示・ログに出さない。`read -s` で読み、`printf`（シェルの組み込み。引数に出ない）で、権限 0600 の一時ファイルに書き、`gcloud` にはファイルで渡す。終わったら一時ファイルを消す。
+- `gcloud` の出力は、必ず `--format='value(...)'` で項目を絞る。絞らないと、`create`・`describe` の出力にアドレスが入る。`--log-http` は付けない。
+- 確かめるときも、アドレスを表示しない（`labels` を出さない）。
+
+```bash
+# ( … ) で囲み、umask と trap が対話のシェルに残らないようにする
+(
+  umask 077
+  channel_file="$(mktemp)"
+  trap 'rm -f "$channel_file"' EXIT
+
+  IFS= read -rsp 'Notification email address (not echoed): ' address; echo
+  if [[ ! "$address" =~ ^[^[:space:]\"\\@]+@[^[:space:]\"\\@]+$ ]]; then
+    echo "Not an email address. Nothing was created."
+  else
+    printf '{"type":"email","displayName":"vivastack-invoice-dev-failures","labels":{"email_address":"%s"}}\n' \
+      "$address" > "$channel_file"
+    unset address
+    # 出力は ID だけ（projects/vivastack-invoice-dev-518512/notificationChannels/<数字>）
+    gcloud beta monitoring channels create --project vivastack-invoice-dev-518512 \
+      --channel-content-from-file "$channel_file" --format='value(name)'
+  fi
+  rm -f "$channel_file"
+)
+```
+
+`read -s` は、人が対話で入れる手順である。エージェントが作るときは、アドレスだけを 1 行書いた手元のファイル（リポジトリの外、権限 0600）を使い、`read` の行を `IFS= read -r address < "$ADDRESS_FILE"` に替える。アドレスをコマンドに直接書かない。`cat`・`set -x` で中身を表示しない。`gcloud` のエラーにアドレスが含まれるかは未確認なので、`2>&1 | sed -E 's/[^ "]+@[^ "]+/(hidden)/g'` を通して出す。
+
+`prod`（Phase 7 から）では、プロジェクト ID と `displayName` の `dev` を `prod` のものに読み替え、手順 1 の ID は `prod.tfvars` に書く（9-3）。
+
+1. 出力された ID を、`infra/envs/dev/main.tf` の `module "app"` の `alert_notification_channel` に書く（ID は秘密ではなく、アドレスを含まない）。書いた後に `terraform validate` が通る。
+2. 確認：`gcloud beta monitoring channels list --project vivastack-invoice-dev-518512 --format='value(name,type,displayName,enabled,verificationStatus)'`。`labels` は出さない。同じ表示名の通知先が 2 つ以上あれば、作り直したものなので、使わない方を消す（`gcloud beta monitoring channels delete <ID>`。[承認]）。
+3. 適用の後、`dev` で 2 つの組を、わざと起こして通知が届くことを確かめる（Phase 8 のタスク 6 の検証。どちらも [承認]）。通知は 30 分に 1 回までなので、2 つの間は 30 分以上あける。2 通目が届くことで、警告が開いたままでも次の通知が出ることも確かめられる。1 回ごとに、1 日 20 件の上限を 1 件使う。以下のコマンドは、まだ実行して確かめていない。
+   - 2 つ目の組（Cloud Tasks から本体への、受け付けられない依頼）：本体の URL の `/internal/tasks/prepare` に、User-Agent を `Google-Cloud-Tasks` にした POST を、認証なしで送る。401 になり、処理は動かない。
+
+     ```bash
+     curl --silent --output /dev/null --write-out '%{http_code}\n' --data '' \
+       -H 'User-Agent: Google-Cloud-Tasks' \
+       https://vivastack-invoice-dev-app-1089256227774.asia-northeast1.run.app/internal/tasks/prepare
+     ```
+
+   - 1 つ目の組（ERROR のログ）：Cloud Logging の `entries:write` で、`resource.type` が `cloud_run_revision`、`service_name` が受け口で、`severity` が `ERROR` のテスト用のログを 1 件書く。トークンは `gcloud auth print-access-token` で取り、表示しない（コマンドの引数にも出ないよう、`-H @<(…)` で渡す）。
+
+     ```bash
+     curl --silent --output /dev/null --write-out '%{http_code}\n' -X POST \
+       -H @<(printf 'Authorization: Bearer %s\n' "$(gcloud auth print-access-token)") \
+       -H 'Content-Type: application/json' \
+       https://logging.googleapis.com/v2/entries:write \
+       -d '{"entries":[{"logName":"projects/vivastack-invoice-dev-518512/logs/alert-test","severity":"ERROR","textPayload":"alert test, not a real failure","resource":{"type":"cloud_run_revision","labels":{"project_id":"vivastack-invoice-dev-518512","service_name":"vivastack-invoice-dev-slack","location":"asia-northeast1","revision_name":"alert-test","configuration_name":"vivastack-invoice-dev-slack"}}}]}'
+     ```
+4. アドレスを変えるときは、新しい通知先を作って ID を差し替え、適用してから、古い通知先を消す。
+
+通知が届いたときの確かめ方と再開の方法は、警告の説明文（`alert.tf` の `documentation`）に書いてある。再開の方法は、依頼した人が Slack でもう一度メンションすること。
 
 ## 9. 秘密の値を入れる（[人]）
 
@@ -690,13 +774,13 @@ done
 
 #### ステップ 4: 残りのインフラを通常適用する（[承認]）
 
-5 件すべての版 1 を確認したら、`8-(c) 2 回目以降の適用` の手順どおりに `running_image` の確認付きで通常 `plan` / `apply` を実行し、最後に `gh workflow run terraform-plan.yml --ref main` の成功を確認する。
+5 件すべての版 1 を確認したら、`8-(c) 2 回目以降の適用` の手順どおりに `running_images` の確認付きで通常 `plan` / `apply` を実行し、最後に `gh workflow run terraform-plan.yml --ref main` の成功を確認する。
 
 ### 9-3. バージョン固定の運用
 
 値を変えたとき（新しい版を足したとき）は、`infra/envs/dev/main.tf` の該当 `*_version` 変数を新しい版の番号にし、infra の PR でマージして、8-(c) の手順で適用する。Cloud Run は、環境変数の値をインスタンスの起動時に読む。版の番号で固定すると、値の変更が infra の PR と新しいリビジョンとして残り、デプロイのときに参照先が確かめられる。`latest` だと、インスタンスを起動した時期によって値が変わり、どの値で動いているか分からない。そのため `latest` は使えない（モジュールが拒否する）。
 
-`prod`（`infra/envs/prod/main.tf`）では、`allowed_recipients_version` と Phase 4 の各 `*_version` に既定値がない。`prod.tfvars` に必ず指定する（`allowed_recipients_version` は `null` か版番号のどちらか）。書かないと `plan` が止まる。
+`prod`（`infra/envs/prod/main.tf`）では、`allowed_recipients_version` と Phase 4 の各 `*_version` に既定値がない。`prod.tfvars` に必ず指定する（`allowed_recipients_version` は `null` か版番号のどちらか）。失敗の警告の通知先 `alert_notification_channel`（8-(f) で作った ID）も既定値がなく、同じく `prod.tfvars` に書く。書かないと `plan` が止まる。
 
 ## 10. デプロイ
 

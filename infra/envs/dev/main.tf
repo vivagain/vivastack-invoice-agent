@@ -44,6 +44,9 @@ module "app" {
   slack_signing_secret_version    = "1"
   drive_invoice_folder_id_version = "1"
   spreadsheet_id_version          = "1"
+
+  # Created by hand (infra/README.md 8-(f)), so that its email address stays out of the state.
+  alert_notification_channel = "projects/vivastack-invoice-dev-518512/notificationChannels/1576278874186940641"
 }
 
 output "app_service_account_email" {
