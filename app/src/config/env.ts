@@ -1,3 +1,7 @@
+/**
+ * @module config/env
+ * 環境変数のスキーマ検証と型安全なアプリケーション設定オブジェクトの生成を担う。
+ */
 import { z } from 'zod';
 
 const DEFAULT_PORT = 8080;
@@ -9,9 +13,15 @@ const MAX_PORT = 65535;
 const ANYONE = '*';
 const UNKNOWN_VERSION = 'unknown';
 
+/** 承認者ポリシー。全員許可（`anyone`）または指定 Slack ユーザー ID 群（`users`）。 */
 export type ApproverPolicy = { kind: 'anyone' } | { kind: 'users'; userIds: readonly string[] };
+
+/** 送信先メールアドレスの許可ポリシー。制限なし（`unrestricted`、prod のみ）または許可リスト（`allowlist`）。 */
 export type RecipientPolicy = { kind: 'unrestricted' } | { kind: 'allowlist'; emails: readonly string[] };
 
+/**
+ * 検証済みのアプリケーション起動設定。
+ */
 export type Config = Readonly<{
   appEnv: 'dev' | 'prod';
   port: number;
@@ -36,10 +46,17 @@ export type Config = Readonly<{
   mailSignature: string | undefined;
 }>;
 
-/** 起動時の設定の誤り。problems は変数名と固定の文だけで、設定された値を含まない（NFR-06） */
+/**
+ * 起動時の設定検証失敗を表す例外。
+ * `problems` は変数名と固定の説明文のみを含み、設定された秘密値自体は含まない（NFR-06）。
+ */
 export class ConfigError extends Error {
+  /** 検証に失敗した環境変数と要件の説明一覧。 */
   readonly problems: readonly string[];
 
+  /**
+   * @param problems - 変数名と要件説明の配列（秘密値を含めないこと）。
+   */
   constructor(problems: readonly string[]) {
     super(`invalid configuration: ${problems.join('; ')}`);
     this.name = 'ConfigError';
@@ -184,6 +201,13 @@ const REQUIREMENTS: Readonly<Record<string, string>> = {
   SHARE_TTL_DAYS: 'must be an integer between 1 and 365'
 };
 
+/**
+ * 環境変数マップを検証し、アプリケーション設定オブジェクトを返す。
+ *
+ * @param env - 検証対象の環境変数オブジェクト（通常は `process.env`）。
+ * @returns 検証済みの {@link Config} オブジェクト。
+ * @throws {ConfigError} 必須項目の欠落または形式・整合性違反がある場合。
+ */
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const result = envSchema.safeParse(env);
   if (!result.success) {

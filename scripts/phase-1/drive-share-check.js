@@ -1,8 +1,10 @@
+/**
+ * @module scripts/phase-1/drive-share-check
+ * Throwaway Phase 1 check: verifies whether a service account can add and remove an
+ * "anyone with the link" permission on a Drive PDF (`phase1-` test files only).
+ * Nothing here prints file IDs, folder IDs, file names, URLs or owners.
+ */
 'use strict';
-
-// Throwaway Phase 1 check: can a service account add and remove an "anyone with the link"
-// permission on a Drive PDF? Run it only against the phase1- test files.
-// Nothing here prints file IDs, folder IDs, file names, URLs or owners.
 
 const { execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -27,6 +29,13 @@ const LIST_FIELDS = 'nextPageToken,permissions(id,type,role,allowFileDiscovery)'
 const MANUAL_STEPS =
   'Remove the public link by hand: open the test PDF in Drive, choose Share, and set General access to "Restricted".';
 
+/**
+ * Parses CLI arguments for `drive-share-check`.
+ *
+ * @param {string[]} argv - Command-line arguments (excluding `node` and script path).
+ * @returns {{ cmd: string, permissionId: string | undefined }} Parsed subcommand and optional permission ID.
+ * @throws {CheckError} If the subcommand or arguments are invalid.
+ */
 function parseArgv(argv) {
   const [cmd, ...rest] = argv;
   if (!COMMANDS.includes(cmd)) throw new CheckError(USAGE);
@@ -40,6 +49,14 @@ function parseArgv(argv) {
 
 // ---- Drive access ----
 
+/**
+ * Obtains a short-lived Drive-scoped OAuth access token for the verification service account via IAM Credentials API.
+ *
+ * @param {NodeJS.ProcessEnv} env - Environment containing `GCP_PROJECT_ID` and `VERIFY_SA_EMAIL`.
+ * @param {{ fetchImpl: typeof fetch, execFileSyncImpl: typeof execFileSync }} deps - Network and CLI dependencies.
+ * @returns {Promise<string>} Impersonated service account access token.
+ * @throws {CheckError|ApiError} If configuration is invalid, `gcloud` fails, or token generation fails.
+ */
 async function getSaToken(env, { fetchImpl, execFileSyncImpl }) {
   const project = requireEnv('GCP_PROJECT_ID', env);
   const sa = requireEnv('VERIFY_SA_EMAIL', env);
@@ -119,7 +136,14 @@ async function attempt(fn) {
 const describe = (r) => (r.ok ? `HTTP ${r.status}` : `HTTP ${r.status} (${r.reason})`);
 const discoveryValues = (list) => (list.length ? list.map((p) => `allowFileDiscovery=${p.allowFileDiscovery}`).join(',') : 'none');
 
-// Reference only: relies on undocumented behavior of the download URL.
+/**
+ * Performs a reference-only anonymous download check against Google Drive's `uc` URL.
+ *
+ * @param {string} fileId - Drive file ID to probe.
+ * @param {typeof fetch} fetchImpl - Fetch implementation.
+ * @param {AbortSignal} [abortSignal] - Optional external abort signal.
+ * @returns {Promise<'public' | 'private' | 'unknown'>} Observed anonymous access status.
+ */
 async function checkAnonymous(fileId, fetchImpl, abortSignal) {
   const signals = [AbortSignal.timeout(30_000), ...(abortSignal ? [abortSignal] : [])];
   try {
@@ -148,6 +172,13 @@ async function checkAnonymous(fileId, fetchImpl, abortSignal) {
 
 // ---- guards ----
 
+/**
+ * Ensures the target Drive file is a `phase1-` PDF directly inside the designated test folder.
+ *
+ * @param {{ mimeType?: string, name?: string, parents?: string[] }} file - Drive file metadata.
+ * @param {string} folderId - Expected parent test folder ID.
+ * @throws {CheckError} If any safety guard fails.
+ */
 function assertTestTarget(file, folderId) {
   if (file.mimeType !== PDF_MIME) throw new CheckError('target is not a PDF; nothing was changed');
   if (!String(file.name).startsWith(TEST_NAME_PREFIX)) throw new CheckError('target name lacks the phase1- marker; nothing was changed');
@@ -375,6 +406,14 @@ async function inherited({ drive, ids, log }) {
 
 const HANDLERS = { status, grant, revoke, 'lost-access': lostAccess, inherited };
 
+/**
+ * Runs the `drive-share-check` CLI subcommand (`status`, `grant`, `revoke`, `lost-access`, or `inherited`).
+ *
+ * @param {string[]} argv - Command-line arguments.
+ * @param {Record<string, unknown>} [overrides={}] - Optional dependency overrides for testing.
+ * @returns {Promise<number>} Process exit code (`0` on success).
+ * @throws {CheckError|ApiError} On validation, permission, or API failures.
+ */
 async function main(argv, overrides = {}) {
   const deps = {
     env: process.env,

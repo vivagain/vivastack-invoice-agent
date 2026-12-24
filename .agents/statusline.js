@@ -75,6 +75,12 @@ const SUBMODEL_TOKEN_PATTERNS = SUBMODEL_TOKENS.map(tok => [
   new RegExp(`(^|[-_])${tok}($|[-_])`),
 ]);
 
+/**
+ * Strips ANSI escape codes and control characters from a string and trims whitespace.
+ *
+ * @param {unknown} value - Input value to sanitize.
+ * @returns {string} Cleaned string, or empty string for non-string inputs.
+ */
 function sanitize(value) {
   if (typeof value !== 'string') return '';
   return value.replace(ANSI_RE, '').replace(CONTROL_RE, ' ').trim();
@@ -84,6 +90,13 @@ function stripAnsi(str) {
   return str.replace(ANSI_RE, '');
 }
 
+/**
+ * Estimates the visible terminal column width of a string, ignoring ANSI escape sequences
+ * and counting East Asian wide characters / emoji as 2 columns.
+ *
+ * @param {string} str - Input string (may contain ANSI codes).
+ * @returns {number} Approximate display width in terminal columns.
+ */
 function visibleLength(str) {
   let len = 0;
   for (const ch of stripAnsi(str)) {
@@ -107,6 +120,13 @@ function visibleLength(str) {
   return len;
 }
 
+/**
+ * Truncates an ANSI-styled string to fit within `maxWidth` visible columns, appending `…` and resetting ANSI state.
+ *
+ * @param {string} str - Input string (may contain ANSI escape codes).
+ * @param {number} maxWidth - Maximum visible column width.
+ * @returns {string} Truncated string fitting within `maxWidth`.
+ */
 function truncateAnsi(str, maxWidth) {
   if (maxWidth <= 0) return '';
   if (visibleLength(str) <= maxWidth) return str;
@@ -154,6 +174,12 @@ function createPainter(useColor) {
   };
 }
 
+/**
+ * Formats a token count into a compact human-readable string (e.g. `12.5k`, `1.2M`).
+ *
+ * @param {number} tokens - Non-negative token count.
+ * @returns {string} Formatted compact representation, or empty string for invalid numbers.
+ */
 function formatCompactTokens(tokens) {
   if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0) return '';
   if (tokens >= 1_000_000) {
@@ -167,6 +193,12 @@ function formatCompactTokens(tokens) {
   return String(Math.round(tokens));
 }
 
+/**
+ * Formats a quota reset countdown in seconds into a compact duration (e.g. `<1m`, `2h 15m`, `3d 4h`).
+ *
+ * @param {number} seconds - Remaining seconds until reset.
+ * @returns {string} Formatted duration, or empty string if non-positive/invalid.
+ */
 function formatResetDuration(seconds) {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
   if (seconds < 60) return '<1m';
@@ -183,12 +215,25 @@ function formatResetDuration(seconds) {
   return parts.join(' ');
 }
 
+/**
+ * Renders a Unicode block progress bar (`█` / `░`) for a percentage in `[0, 100]`.
+ *
+ * @param {number} pct - Usage percentage.
+ * @param {number} [width=8] - Number of bar cells.
+ * @returns {string} Rendered progress bar string.
+ */
 function renderProgressBar(pct, width = 8) {
   const clamped = Math.max(0, Math.min(100, pct));
   const filled = Math.round((clamped / 100) * width);
   return `${'█'.repeat(filled)}${'░'.repeat(width - filled)}`;
 }
 
+/**
+ * Parses `git status --porcelain=v1 -b` output into branch name and dirty flag.
+ *
+ * @param {string} output - Raw stdout from `git status --porcelain=v1 -b`.
+ * @returns {{ branch: string, dirty: boolean } | null} Parsed branch state, or `null` if unparseable.
+ */
 function parseGitStatus(output) {
   const lines = output.split(/\r?\n/).filter(Boolean);
   if (lines.length === 0) return null;
@@ -533,6 +578,13 @@ function collectQuotaCandidates(source, modelInfo, nowMs, buckets) {
   }
 }
 
+/**
+ * Extracts the best-matching 5-hour and weekly quota usage limits from a status payload.
+ *
+ * @param {Record<string, any>} payload - Session status JSON payload.
+ * @param {{ now?: number }} [options={}] - Optional current timestamp override in epoch milliseconds.
+ * @returns {{ fiveHour: { usedPct: number, resetInSeconds: number | null } | null, weekly: { usedPct: number, resetInSeconds: number | null } | null } | null} Extracted quota limits, or `null` when unavailable.
+ */
 function extractQuotaLimits(payload, options = {}) {
   const safePayload = payload && typeof payload === 'object' ? payload : {};
   const nowMs = typeof options.now === 'number' && Number.isFinite(options.now) ? options.now : Date.now();
@@ -768,6 +820,20 @@ function formatPrimaryLine(payload, options, terminalWidth, paint) {
   return truncateAnsi(buildSegments(presets[presets.length - 1]), terminalWidth);
 }
 
+/**
+ * Formats a session status JSON payload into a 1- or 2-line terminal status bar.
+ *
+ * @param {Record<string, any>} rawPayload - Live session state payload.
+ * @param {object} [options={}] - Rendering options.
+ * @param {boolean} [options.useColor] - Override ANSI color output.
+ * @param {number} [options.terminalWidth] - Override terminal column width.
+ * @param {string} [options.fallbackCwd] - Fallback working directory when omitted from payload.
+ * @param {boolean} [options.disableGitFallback] - Skip invoking `git` when VCS data is absent.
+ * @param {boolean} [options.disableQuota] - Omit the second quota line.
+ * @param {(cwd: string) => { branch: string, dirty: boolean } | null} [options.gitDetector] - Custom git detector for testing.
+ * @param {number} [options.now] - Current epoch milliseconds for quota countdowns.
+ * @returns {string} Rendered status line(s) joined by `\n`.
+ */
 function formatStatusLine(rawPayload, options = {}) {
   const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
   const useColor =

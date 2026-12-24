@@ -1,3 +1,8 @@
+/**
+ * @module .codex/hooks/agents-md-suggest
+ * Scans Codex session transcripts for persistent rules or user corrections and saves
+ * draft `AGENTS.md` update suggestions under the hook state directory.
+ */
 'use strict';
 
 const fs = require('node:fs');
@@ -28,6 +33,13 @@ function userText(entry) {
     .join(' ');
 }
 
+/**
+ * Scans a JSONL session transcript and writes sanitized `AGENTS.md` update suggestions if any match.
+ *
+ * @param {string} transcriptPath - Path to the Codex session JSONL transcript file.
+ * @param {string} session - Hashed session identifier used for the output filename.
+ * @returns {Promise<void>}
+ */
 async function saveSuggestions(transcriptPath, session) {
   if (typeof transcriptPath !== 'string' || !fs.statSync(transcriptPath, { throwIfNoEntry: false })?.isFile()) return;
   const rules = new Set();
@@ -62,6 +74,12 @@ async function saveSuggestions(transcriptPath, session) {
   atomicWrite(statePath('sessions', `${session}-agents-md-suggest.md`), draft.join('\n'));
 }
 
+/**
+ * Lists up to the 3 most recently modified `AGENTS.md` suggestion draft files in `sessionsDir`.
+ *
+ * @param {string} sessionsDir - Directory containing session suggestion markdown files.
+ * @returns {string[]} Up to 3 file paths ordered from newest to oldest.
+ */
 function recentSuggestions(sessionsDir) {
   return fs.readdirSync(sessionsDir, { withFileTypes: true })
     .filter(entry => entry.isFile() && /^[a-f0-9]{24}-agents-md-suggest\.md$/.test(entry.name))

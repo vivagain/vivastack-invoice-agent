@@ -1,3 +1,7 @@
+/**
+ * @module index
+ * アプリケーションのエントリーポイント。設定読み込み・ランタイム検証・依存初期化・HTTP サーバー起動および SIGTERM によるグレースフルシャットダウンを行う。
+ */
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +14,14 @@ import { createTaskEnqueuer } from './services/tasks.ts';
 import { createLogger, type Logger } from './utils/logger.ts';
 import { createOidcAuthMiddleware, verifyRuntimeProjectId } from './utils/oidc-auth.ts';
 
+/**
+ * 登録されたすべてのクリーンアップ関数を並列実行し、失敗したものがあればエラーログに記録する。
+ * 一部が失敗しても他のリソースのクローズを継続し、呼び出し元へ例外は伝播しない。
+ *
+ * @param closables - 終了処理を実行する非同期関数の配列。
+ * @param logger - クローズ失敗時の記録に使用するロガー。
+ * @returns すべての終了処理が完了したときに解決する Promise。
+ */
 export async function closeResources(closables: readonly (() => Promise<void>)[], logger: Logger): Promise<void> {
   const results = await Promise.allSettled(closables.map(close => close()));
   for (const result of results) {

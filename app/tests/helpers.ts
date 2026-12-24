@@ -1,6 +1,14 @@
+/**
+ * @module tests/helpers
+ * テスト全体で共有するロガーキャプチャユーティリティおよび有効な環境変数フィクスチャを提供する。
+ */
 import { createLogger, type Logger } from '../src/utils/logger.ts';
 
-/** 出力を配列にためるロガー。1 行 = 1 件の JSON */
+/**
+ * 出力を配列にためるテスト用ロガーを生成する。1 要素が 1 行（1 件の JSON）に対応する。
+ *
+ * @returns 生成した {@link Logger} と出力行配列の組。
+ */
 export function createCapturingLogger(): { logger: Logger; lines: string[] } {
   const lines: string[] = [];
   const logger = createLogger({
@@ -11,6 +19,7 @@ export function createCapturingLogger(): { logger: Logger; lines: string[] } {
   return { logger, lines };
 }
 
+/** `loadConfig` の検証を通過する最小限の `dev` 環境変数フィクスチャ。 */
 export const validEnv = {
   APP_ENV: 'dev',
   APPROVER_USER_IDS: 'U0000001',

@@ -1,3 +1,7 @@
+/**
+ * @module utils/oidc-auth
+ * Cloud Tasks 等からの内部 HTTP リクエスト向け Google OIDC トークン検証ミドルウェアと、Cloud Run 実行時プロジェクト ID 検証を提供する。
+ */
 import type { RequestHandler } from 'express';
 import { type LoginTicket, OAuth2Client } from 'google-auth-library';
 import type { Logger } from './logger.ts';
@@ -10,15 +14,23 @@ const DEFAULT_VERIFY_TIMEOUT_MS = 8_000;
 const METADATA_PROJECT_ID_URL = 'http://metadata.google.internal/computeMetadata/v1/project/project-id';
 const METADATA_TIMEOUT_MS = 3_000;
 
+/** Google OIDC ID トークンを検証するベリファイアの最小インターフェース。 */
 export type IdTokenVerifier = {
+  /** ID トークンと audience を検証して {@link LoginTicket} を返す。 */
   verifyIdToken(options: { idToken: string; audience: string }): Promise<LoginTicket>;
 };
 
+/** {@link createOidcAuthMiddleware} に渡す認証設定オプション。 */
 export type OidcAuthOptions = Readonly<{
+  /** 期待する OIDC `aud` クレーム値（通常はサービスの HTTPS オリジン URL）。 */
   audience: string;
+  /** 呼び出しを許可する Google サービスアカウントのメールアドレス。 */
   allowedServiceAccount: string;
+  /** 認証拒否時の警告記録に使用するロガー。 */
   logger: Logger;
+  /** 差し替え用の ID トークン検証器。省略時は Google OAuth2Client を生成する。 */
   verifier?: IdTokenVerifier;
+  /** 検証のタイムアウト時間（ミリ秒）。省略時は 8000ms。 */
   verifyTimeoutMs?: number;
 }>;
 
@@ -58,8 +70,11 @@ async function verifyWithTimeout(
 }
 
 /**
- * Cloud Tasks 等からの内部 HTTP リクエストに対し、Google 署名 OIDC トークンを検証する（NFR-01、既定拒否）。
+ * Cloud Tasks 等からの内部 HTTP リクエストに対し、Google 署名 OIDC トークンを検証するミドルウェアを生成する（NFR-01、既定拒否）。
  * トークン不正・欠落は 401、検証済みでも許可サービスアカウント不一致または email 未検証は 403 を返す。
+ *
+ * @param options - audience・許可サービスアカウント・ロガー等の認証オプション。
+ * @returns Express 用の OIDC 認証ミドルウェア。
  */
 export function createOidcAuthMiddleware(options: OidcAuthOptions): RequestHandler {
   const verifier =
@@ -107,6 +122,13 @@ export function createOidcAuthMiddleware(options: OidcAuthOptions): RequestHandl
 
 /**
  * Cloud Run 実行時（`K_SERVICE` 設定時）に、メタデータサーバーの project-id と起動設定の `GCP_PROJECT_ID` が一致するか確認する。
+ * Cloud Run 外（`K_SERVICE` 未設定）では何もせず終了する。
+ *
+ * @param expectedProjectId - 設定ファイルから読み込んだ期待する GCP プロジェクト ID。
+ * @param env - 実行環境判定に使う環境変数マップ。省略時は `process.env`。
+ * @param fetchImpl - メタデータサーバー取得に使う fetch 実装（テスト差し替え用）。
+ * @returns 検証完了時に解決する Promise。
+ * @throws {Error} メタデータサーバーが非 2xx を返した場合、またはプロジェクト ID が不一致の場合。
  */
 export async function verifyRuntimeProjectId(
   expectedProjectId: string,
