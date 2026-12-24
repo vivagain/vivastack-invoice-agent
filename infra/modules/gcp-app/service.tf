@@ -57,6 +57,10 @@ resource "google_cloud_run_v2_service" "app" {
         # CPU only during requests. Without this line, a `resources` block switches it off.
         cpu_idle = true
 
+        # Extra CPU while the container starts. Slack buttons need a reply within 3 seconds, and
+        # min_instance_count stays 0 because an idle instance costs money.
+        startup_cpu_boost = true
+
         limits = {
           cpu    = "1"
           memory = "512Mi"
@@ -154,9 +158,10 @@ resource "google_cloud_run_v2_service" "app" {
       }
 
       startup_probe {
-        period_seconds    = 5
-        timeout_seconds   = 3
-        failure_threshold = 12
+        # Check every second, so a started container gets traffic without waiting. Gives up after 60 s.
+        period_seconds    = 1
+        timeout_seconds   = 1
+        failure_threshold = 60
 
         http_get {
           path = "/health"

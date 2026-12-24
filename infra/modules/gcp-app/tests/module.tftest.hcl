@@ -197,6 +197,17 @@ run "dev_service_settings" {
   }
 
   assert {
+    condition = (
+      google_cloud_run_v2_service.app.template[0].scaling[0].min_instance_count == 0
+      && google_cloud_run_v2_service.app.template[0].containers[0].resources[0].startup_cpu_boost
+      && google_cloud_run_v2_service.app.template[0].containers[0].startup_probe[0].period_seconds == 1
+      && google_cloud_run_v2_service.app.template[0].containers[0].startup_probe[0].timeout_seconds == 1
+      && google_cloud_run_v2_service.app.template[0].containers[0].startup_probe[0].failure_threshold == 60
+    )
+    error_message = "No idle instance may be billed, so a stopped service must start fast: CPU boost and a probe every second for up to 60 s."
+  }
+
+  assert {
     condition     = google_cloud_tasks_queue.app.retry_config[0].max_attempts == 5 && google_cloud_tasks_queue.app.retry_config[0].max_retry_duration == "1200s"
     error_message = "The queue must stop retrying within the time that the revoke batch relies on."
   }
