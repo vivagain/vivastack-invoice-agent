@@ -384,6 +384,7 @@ Slack アプリの設定は `slack/manifest.dev.yaml` で管理する。`prod` �
   - 例外：provider が記録する Cloud Run の `creator`・`last_modifier` には、作成・更新した人のメールアドレスが入る。例外としてよいのは、state を読めるのがリポジトリに書き込める人だけで、同じアドレスが `projects.getIamPolicy` でも見えるため。`terraform-plan.yml` のログと要約は、閲覧だけの人にも見えるので、この 2 つの値を伏せて出す。
   - Slack のユーザー ID（`approver_user_ids`）は入れてよい。
 - `terraform apply` の前に `plan` の結果を示し、了承を得る。変更や削除が出たら、適用しない。
+- 停止した状態からの起動は、Slack のボタンの 3 秒に間に合わない。そこで、平日の 8:00〜19:50（JST）は、Cloud Scheduler が 10 分おきに `/health` を呼び、停止を防ぐ（`keep_warm_schedule`。`null` で止まる）。Cloud Run の最小のインスタンスは、待機料金がかかるので 0 のままにする。Cloud Scheduler の無料枠は、請求先アカウントごとに 3 件まで（ほかのプロジェクトのジョブも数える）。
 
 ### 8-(b) 初回
 
@@ -393,14 +394,14 @@ Slack アプリの設定は `slack/manifest.dev.yaml` で管理する。`prod` �
 cd infra/envs/dev
 terraform init -input=false -lockfile=readonly
 
-# 1 回目 [承認]：API 8 件と秘密の値の入れ物 8 件（16 件の追加だけ）
+# 1 回目 [承認]：API 9 件と秘密の値の入れ物 8 件（17 件の追加だけ）
 terraform plan -input=false -out=app.tfplan \
   -target='module.app.google_secret_manager_secret.this'
 terraform apply -input=false app.tfplan
 
 # （9 の [人] の手順で、版 1 を入れる）
 
-# 2 回目 [承認]：残り（28 件の追加だけ）
+# 2 回目 [承認]：残り（29 件の追加だけ）
 terraform plan -input=false -out=app.tfplan
 terraform apply -input=false app.tfplan
 rm -f app.tfplan

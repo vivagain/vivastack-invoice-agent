@@ -4,6 +4,7 @@ locals {
   # The five APIs that infra/bootstrap enables are not repeated here.
   services = toset([
     "artifactregistry.googleapis.com",
+    "cloudscheduler.googleapis.com",
     "cloudtasks.googleapis.com",
     "firestore.googleapis.com",
     "generativelanguage.googleapis.com",
@@ -85,6 +86,35 @@ resource "google_cloud_tasks_queue" "app" {
     min_backoff        = "10s"
     max_backoff        = "300s"
     max_doublings      = 4
+  }
+
+  depends_on = [google_project_service.this]
+}
+
+# Calls /health so that the service does not stop during working hours. Slack buttons need a reply within
+# 3 seconds and are not sent again, but a stopped service needs longer than that to start. An instance
+# stops after about 15 minutes without requests. This costs less than min_instance_count = 1, because an
+# instance above the minimum is not billed while it is idle.
+resource "google_cloud_scheduler_job" "keep_warm" {
+  count = var.keep_warm_schedule == null ? 0 : 1
+
+  name             = "${local.name_prefix}-keep-warm"
+  description      = "Keeps the app from stopping during working hours."
+  region           = var.region
+  schedule         = var.keep_warm_schedule
+  time_zone        = "Asia/Tokyo"
+  attempt_deadline = "30s"
+
+  # The next call comes soon enough.
+  retry_config {
+    retry_count = 0
+  }
+
+  # No token: /health is public and returns only the status and the version. If the service stops
+  # accepting unauthenticated calls (invoker_iam_disabled), this needs an OIDC token.
+  http_target {
+    http_method = "GET"
+    uri         = "${local.service_url}/health"
   }
 
   depends_on = [google_project_service.this]

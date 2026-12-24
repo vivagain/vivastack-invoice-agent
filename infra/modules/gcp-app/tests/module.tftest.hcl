@@ -213,6 +213,48 @@ run "dev_service_settings" {
   }
 }
 
+run "dev_keeps_the_service_warm_in_working_hours" {
+  assert {
+    condition = (
+      google_cloud_scheduler_job.keep_warm[0].schedule == "*/10 8-19 * * 1-5"
+      && google_cloud_scheduler_job.keep_warm[0].time_zone == "Asia/Tokyo"
+      && google_cloud_scheduler_job.keep_warm[0].retry_config[0].retry_count == 0
+    )
+    error_message = "The service must be called every 10 minutes on weekdays from 8:00 to 19:50 JST, without retries."
+  }
+
+  assert {
+    condition = (
+      google_cloud_scheduler_job.keep_warm[0].http_target[0].http_method == "GET"
+      && google_cloud_scheduler_job.keep_warm[0].http_target[0].uri == "https://vivastack-invoice-dev-app-123456789012.asia-northeast1.run.app/health"
+      && length(google_cloud_scheduler_job.keep_warm[0].http_target[0].oidc_token) == 0
+      && length(google_cloud_scheduler_job.keep_warm[0].http_target[0].oauth_token) == 0
+    )
+    error_message = "The job must only read /health, without credentials."
+  }
+}
+
+run "keep_warm_can_be_turned_off" {
+  variables {
+    keep_warm_schedule = null
+  }
+
+  assert {
+    condition     = length(google_cloud_scheduler_job.keep_warm) == 0
+    error_message = "A null schedule must create no job."
+  }
+}
+
+run "refuses_malformed_keep_warm_schedule" {
+  command = plan
+
+  variables {
+    keep_warm_schedule = "every 10 minutes"
+  }
+
+  expect_failures = [var.keep_warm_schedule]
+}
+
 # The roles that each account holds. A wider role would pass every other check.
 run "dev_roles" {
   assert {
@@ -268,6 +310,7 @@ run "dev_plan_access_is_narrow" {
     condition = google_project_iam_custom_role.plan[0].permissions == toset([
       "artifactregistry.repositories.get",
       "artifactregistry.repositories.getIamPolicy",
+      "cloudscheduler.jobs.get",
       "cloudtasks.queues.get",
       "cloudtasks.queues.getIamPolicy",
       "datastore.databases.get",
