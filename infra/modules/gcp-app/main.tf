@@ -39,10 +39,35 @@ resource "google_artifact_registry_repository" "app" {
   location      = var.region
   format        = "DOCKER"
 
-  # deploy.yml names an image after its commit and reuses it, so a tag must never move.
-  # Tagged images cannot be deleted in this mode, so a cleanup policy would have no effect.
+  # Every deployment adds an image, and storage costs money above 0.5 GiB. Tagged images cannot be
+  # deleted while tags are immutable, so tags can move. The service runs a digest, so a moved tag
+  # does not change what is running. Only the deploy account can write here (github.tf).
   docker_config {
-    immutable_tags = true
+    immutable_tags = false
+  }
+
+  cleanup_policy_dry_run = false
+
+  cleanup_policies {
+    id     = "delete-old"
+    action = "DELETE"
+
+    condition {
+      tag_state  = "ANY"
+      older_than = "1209600s" # 14 days
+    }
+  }
+
+  # Wins over the rule above, so the newest images stay even when nothing is deployed for weeks.
+  # One build pushes up to 3 versions (an index, the image and its attestation), so this is at least 5 builds.
+  # Artifact Registry never deletes an image that a remaining index refers to.
+  cleanup_policies {
+    id     = "keep-newest"
+    action = "KEEP"
+
+    most_recent_versions {
+      keep_count = 15
+    }
   }
 
   depends_on = [google_project_service.this]
