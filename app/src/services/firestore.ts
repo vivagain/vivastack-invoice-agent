@@ -7,14 +7,13 @@
 import { randomUUID } from 'node:crypto';
 import { type DocumentSnapshot, Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
 import { z } from 'zod';
+import { assertValidEventId } from '../domain/event-id.ts';
 
 const SLACK_EVENTS_COLLECTION = 'slack_events';
 const ENQUEUE_LEASE_TTL_MS = 30_000;
 const PREPARE_LEASE_TTL_MS = 240_000;
 const DEFAULT_TRANSACTION_TIMEOUT_MS = 2000;
 const TRANSACTION_MAX_ATTEMPTS = 2;
-const EVENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const FIRESTORE_RESERVED_ID_PATTERN = /^__.*__$/;
 const TERMINAL_PREPARE_STATES = new Set(['DONE', 'TERMINAL_FAILED', 'POST_UNKNOWN']);
 const FILE_STATES_COLLECTION = 'file_states';
 const APPROVAL_REQUESTS_COLLECTION = 'approval_requests';
@@ -85,28 +84,6 @@ export type PrepareStore = Readonly<{
   /** Slack 投稿結果不明時に `POST_UNKNOWN` へ遷移させる（リース一致を検証）。 */
   markPostUnknown: (eventId: string, leaseToken: string) => Promise<void>;
 }>;
-
-/**
- * Firestore ドキュメント ID として安全な Slack イベント ID かどうかを判定する。
- *
- * @param eventId - 検証対象のイベント ID。
- * @returns 許可文字・長さ範囲を満たし Firestore 予約形式（`__*__`）でない場合 `true`。
- */
-export function isValidEventId(eventId: string): boolean {
-  return EVENT_ID_PATTERN.test(eventId) && !FIRESTORE_RESERVED_ID_PATTERN.test(eventId);
-}
-
-/**
- * Slack イベント ID が有効であることを検証し、不正な場合は例外を投げる。
- *
- * @param eventId - 検証対象のイベント ID。
- * @throws {Error} {@link isValidEventId} が `false` を返す場合。
- */
-export function assertValidEventId(eventId: string): void {
-  if (!isValidEventId(eventId)) {
-    throw new Error('Invalid eventId');
-  }
-}
 
 /**
  * 指定された GCP プロジェクトとデータベース ID に接続する Firestore インスタンスを生成する。

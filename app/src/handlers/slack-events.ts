@@ -12,18 +12,14 @@ import {
   type ReceiverProcessEventErrorHandlerArgs
 } from '@slack/bolt';
 import express, { type IRouter, type Response } from 'express';
-import { type EventStore, isValidEventId } from '../services/firestore.ts';
+import { type ParsedAppMention, parseAppMentionEvent } from '../domain/slack-mention.ts';
+import type { EventStore } from '../services/firestore.ts';
 import type { TaskEnqueuer } from '../services/tasks.ts';
 import type { Logger } from '../utils/logger.ts';
+import { hasValidSlackSignatureHeaders } from '../utils/slack-signature.ts';
 
 const SLACK_EVENTS_PATH = '/slack/events';
 const SLACK_BODY_LIMIT = '64kb';
-const SLACK_TIMESTAMP_PATTERN = /^\d{1,12}$/;
-const SLACK_SIGNATURE_PATTERN = /^v0=[0-9a-f]{64}$/;
-const SLACK_TIMESTAMP_TOLERANCE_SECONDS = 300;
-const SLACK_USER_ID_PATTERN = /^[UW][A-Z0-9]{1,32}$/;
-const SLACK_TS_PATTERN = /^\d{1,16}\.\d{1,10}$/;
-const MAX_TEXT_LENGTH = 4000;
 
 class EnqueueInProgressError extends Error {
   readonly code = 'enqueue_in_progress';
@@ -104,24 +100,6 @@ export function emptyErrorCode(statusCode: number): string {
   return 'bad_request';
 }
 
-/**
- * Slack リクエストのタイムスタンプおよび署名ヘッダの基本形式と許容時間幅を検証する。
- *
- * @param timestamp - `x-slack-request-timestamp` ヘッダ値。
- * @param signature - `x-slack-signature` ヘッダ値。
- * @param nowSec - 比較基準となる現在 UNIX 時刻（秒）。省略時は現在時刻を使用。
- * @returns ヘッダ形式とタイムスタンプ許容範囲（±300秒）を満たす場合 `true`。
- */
-export function hasValidSlackSignatureHeaders(
-  timestamp: unknown,
-  signature: unknown,
-  nowSec = Math.floor(Date.now() / 1000)
-): boolean {
-  if (typeof timestamp !== 'string' || !SLACK_TIMESTAMP_PATTERN.test(timestamp)) return false;
-  if (Math.abs(nowSec - Number(timestamp)) > SLACK_TIMESTAMP_TOLERANCE_SECONDS) return false;
-  return typeof signature === 'string' && SLACK_SIGNATURE_PATTERN.test(signature);
-}
-
 function normalizeEmptyErrorResponses(router: IRouter): void {
   router.use(SLACK_EVENTS_PATH, (_req, res, next) => {
     const originalSend = res.send.bind(res);
@@ -169,66 +147,6 @@ function createProcessEventErrorHandler(logger: Logger) {
     }
     writeJsonResponse(args.response, 500, 'internal_error');
     return true;
-  };
-}
-
-type ParsedAppMention =
-  | {
-      kind: 'ok';
-      eventId: string;
-      channelId: string;
-      threadTs: string;
-      messageTs: string;
-      userId: string;
-      text: string;
-    }
-  | { kind: 'ignored'; outcome: 'disallowed_channel' | 'ignored_event'; eventId?: string };
-
-function parseAppMentionEvent(rawEventId: unknown, rawEvent: unknown, allowedChannelId: string): ParsedAppMention {
-  const safeEventId = typeof rawEventId === 'string' && isValidEventId(rawEventId) ? rawEventId : undefined;
-  const eventIdField = safeEventId !== undefined ? { eventId: safeEventId } : {};
-
-  if (typeof rawEvent !== 'object' || rawEvent === null) {
-    return { kind: 'ignored', outcome: 'ignored_event', ...eventIdField };
-  }
-
-  const rawChannel = 'channel' in rawEvent ? rawEvent.channel : undefined;
-  const channelId = typeof rawChannel === 'string' ? rawChannel : undefined;
-  if (channelId !== allowedChannelId) {
-    return { kind: 'ignored', outcome: 'disallowed_channel', ...eventIdField };
-  }
-
-  const rawBotId = 'bot_id' in rawEvent ? rawEvent.bot_id : undefined;
-  const rawSubtype = 'subtype' in rawEvent ? rawEvent.subtype : undefined;
-  const rawUser = 'user' in rawEvent ? rawEvent.user : undefined;
-  const rawTs = 'ts' in rawEvent ? rawEvent.ts : undefined;
-  const rawThreadTs = 'thread_ts' in rawEvent ? rawEvent.thread_ts : undefined;
-  const rawText = 'text' in rawEvent ? rawEvent.text : undefined;
-
-  if (
-    safeEventId === undefined ||
-    rawBotId !== undefined ||
-    rawSubtype !== undefined ||
-    typeof rawUser !== 'string' ||
-    !SLACK_USER_ID_PATTERN.test(rawUser) ||
-    typeof rawTs !== 'string' ||
-    !SLACK_TS_PATTERN.test(rawTs) ||
-    (rawThreadTs !== undefined && (typeof rawThreadTs !== 'string' || !SLACK_TS_PATTERN.test(rawThreadTs))) ||
-    typeof rawText !== 'string' ||
-    rawText.trim().length === 0 ||
-    rawText.length > MAX_TEXT_LENGTH
-  ) {
-    return { kind: 'ignored', outcome: 'ignored_event', ...eventIdField };
-  }
-
-  return {
-    kind: 'ok',
-    eventId: safeEventId,
-    channelId,
-    threadTs: rawThreadTs ?? rawTs,
-    messageTs: rawTs,
-    userId: rawUser,
-    text: rawText
   };
 }
 

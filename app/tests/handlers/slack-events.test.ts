@@ -3,12 +3,7 @@ import type { AddressInfo } from 'node:net';
 import type { Express } from 'express';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createApp } from '../../src/app.ts';
-import {
-  createSafeBoltLogger,
-  createSlackEventsRouter,
-  emptyErrorCode,
-  hasValidSlackSignatureHeaders
-} from '../../src/handlers/slack-events.ts';
+import { createSafeBoltLogger, createSlackEventsRouter, emptyErrorCode } from '../../src/handlers/slack-events.ts';
 import type { ClaimSlackEventResult, EventStore } from '../../src/services/firestore.ts';
 import type { TaskEnqueuer } from '../../src/services/tasks.ts';
 import { createCapturingLogger } from '../helpers.ts';
@@ -511,33 +506,6 @@ describe('createSafeBoltLogger', () => {
       expect.objectContaining({ severity: 'ERROR', message: 'slack.bolt_error', component: 'slack' })
     ]);
     expect(lines.join('')).not.toMatch(/taro@example\.com|xoxb-dummy|test-secret-0000|sensitive/);
-  });
-});
-
-describe('hasValidSlackSignatureHeaders', () => {
-  const NOW = 1_700_000_000;
-  const VALID_SIG = `v0=${'a'.repeat(64)}`;
-
-  test('accepts valid timestamp within +-300s and 64-char lowercase hex signature', () => {
-    expect(hasValidSlackSignatureHeaders(String(NOW), VALID_SIG, NOW)).toBe(true);
-    expect(hasValidSlackSignatureHeaders(String(NOW - 300), VALID_SIG, NOW)).toBe(true);
-    expect(hasValidSlackSignatureHeaders(String(NOW + 300), VALID_SIG, NOW)).toBe(true);
-  });
-
-  test.each([
-    ['past > 300s', String(NOW - 301), VALID_SIG],
-    ['future > 300s', String(NOW + 301), VALID_SIG],
-    ['negative timestamp', '-100', VALID_SIG],
-    ['float timestamp', `${NOW}.1`, VALID_SIG],
-    ['too long timestamp', '1234567890123', VALID_SIG],
-    ['array timestamp', [String(NOW)], VALID_SIG],
-    ['missing timestamp', undefined, VALID_SIG],
-    ['uppercase hex signature', String(NOW), `v0=${'A'.repeat(64)}`],
-    ['wrong prefix signature', String(NOW), `v1=${'a'.repeat(64)}`],
-    ['short signature', String(NOW), `v0=${'a'.repeat(63)}`],
-    ['missing signature', String(NOW), undefined]
-  ])('rejects %s', (_label, ts, sig) => {
-    expect(hasValidSlackSignatureHeaders(ts, sig, NOW)).toBe(false);
   });
 });
 

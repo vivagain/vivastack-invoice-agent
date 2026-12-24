@@ -270,6 +270,8 @@ describe('loadConfig', () => {
       'vivastack-invoice-dev-app@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
       'vivastack-invoice-dev-tasks@vivastack-invoice-dev-999999.iam.gserviceaccount.com',
       'vivastack-invoice-prod-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
+      // 受け口のアカウント。本体が受け付けると、受け口から内部の処理をすべて呼べてしまう
+      'vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
       'someone@example.com'
     ])('rejects TASKS_INVOKER_SA_EMAIL %j when outside expected project SA', email => {
       const problems = problemsOf({ ...validEnv, TASKS_INVOKER_SA_EMAIL: email });

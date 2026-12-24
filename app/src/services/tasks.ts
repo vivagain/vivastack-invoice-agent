@@ -3,8 +3,8 @@
  * Google Cloud Tasks を用いた `/internal/tasks/prepare` タスクの冪等なエンキューを提供する。
  */
 import { CloudTasksClient } from '@google-cloud/tasks';
+import { assertValidEventId } from '../domain/event-id.ts';
 import type { PrepareTaskPayload } from '../handlers/internal-prepare.ts';
-import { assertValidEventId } from './firestore.ts';
 
 const DEFAULT_TIMEOUT_MS = 2000;
 const DISPATCH_DEADLINE_SECONDS = 180;
