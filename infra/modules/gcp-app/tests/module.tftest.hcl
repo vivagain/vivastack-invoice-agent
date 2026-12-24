@@ -218,9 +218,8 @@ run "dev_keeps_the_service_warm_in_working_hours" {
     condition = (
       google_cloud_scheduler_job.keep_warm[0].schedule == "*/10 8-19 * * 1-5"
       && google_cloud_scheduler_job.keep_warm[0].time_zone == "Asia/Tokyo"
-      && google_cloud_scheduler_job.keep_warm[0].retry_config[0].retry_count == 0
     )
-    error_message = "The service must be called every 10 minutes on weekdays from 8:00 to 19:50 JST, without retries."
+    error_message = "The service must be called every 10 minutes on weekdays from 8:00 to 19:50 JST."
   }
 
   assert {

@@ -105,10 +105,8 @@ resource "google_cloud_scheduler_job" "keep_warm" {
   time_zone        = "Asia/Tokyo"
   attempt_deadline = "30s"
 
-  # The next call comes soon enough.
-  retry_config {
-    retry_count = 0
-  }
+  # No retry_config: the default is no retries, and the next call comes soon enough. The API does not
+  # store retry_count = 0, so writing it here would show up as a change in every plan.
 
   # No token: /health is public and returns only the status and the version. If the service stops
   # accepting unauthenticated calls (invoker_iam_disabled), this needs an OIDC token.
