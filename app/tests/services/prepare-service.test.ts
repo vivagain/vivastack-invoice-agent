@@ -102,11 +102,22 @@ function createDeps(overrides?: {
     })
   };
 
+  const driveFolderReader = { listPdfFiles: vi.fn(async () => []) };
+  const approvalStore = {
+    getFileStates: vi.fn(async () => new Map()),
+    beginApprovalPosting: vi.fn(async () => {}),
+    saveApprovalPreview: vi.fn(async () => {})
+  };
+
   const service = createPrepareService({
     prepareStore,
     geminiExtractor,
     customerSheetReader,
     slackPoster,
+    driveFolderReader,
+    approvalStore,
+    appEnv: 'dev',
+    shareTtlDays: 30,
     invoiceFilePrefixes: ['VS', 'VG'],
     logger,
     clock: () => NOW
@@ -120,6 +131,8 @@ function createDeps(overrides?: {
     geminiExtractor,
     customerSheetReader,
     slackPoster,
+    driveFolderReader,
+    approvalStore,
     callOrder,
     lines,
     logged
@@ -395,14 +408,15 @@ describe('createPrepareService', () => {
     );
   });
 
-  test('posts provisional Slice 5 notice and marks DONE when customer is matched without leaking PII/reason', async () => {
-    const { service, slackPoster, callOrder, lines } = createDeps();
+  test('hands a matched customer to the Drive preview path (files_not_found clarification when Drive is empty) without leaking PII/reason', async () => {
+    const { service, slackPoster, driveFolderReader, callOrder, lines } = createDeps();
 
     const result = await service.handlePrepareTask(BASE_TASK, 0);
 
-    expect(result).toEqual({ httpStatus: 200, status: 'accepted' });
+    expect(result).toEqual({ httpStatus: 200, status: 'clarification_sent' });
+    expect(driveFolderReader.listPdfFiles).toHaveBeenCalledTimes(1);
     expect(callOrder).toEqual(['markPostAttempted', 'postThreadMessage', 'markPrepareDone']);
-    expect(slackPoster.postThreadMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(vi.mocked(slackPoster.postThreadMessage).mock.calls[0])).not.toContain('準備中');
     const logBlob = lines.join('');
     expect(logBlob).not.toContain('sensitive-reason-text');
     expect(logBlob).not.toContain('cls@example.com');

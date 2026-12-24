@@ -482,3 +482,120 @@ Gemini 抽出サービス（`app/src/services/gemini.ts`、`import.meta.url` 基
 - **R1-9（LOW, `gemini.ts`, `sheets.ts`, `slack-poster.ts`, `prepare-service.ts`）**: 公開関数・インターフェースメソッドの `@throws` JSDoc を補完した。
 - **スライス 7 引き継ぎ（R1-10）**: `gemini.ts` の `z.toJSONSchema(ExtractedRequestSchema)` 出力と実 Gemini API（`responseJsonSchema`）の互換性検証は、スライス 7（Task 13/14 の `promptfoo`・`dev` 実機受入）で実 API に対して確認する。
 - **修正後検証**: `cd app && pnpm check` PASS（`biome ci .` 46 files / 0 issues、`tsc --noEmit` PASS、`vitest run --coverage` 20 files / 536 passed、全体行カバレッジ `93.93%`：`firestore.ts` 98.37%, `gemini.ts` 100%, `prepare-service.ts` 87.64%, `sheets.ts` 97.91%, `slack-poster.ts` 100%）。
+
+## スライス 6
+
+### 概要
+
+Drive 読み取り専用サービス（`app/src/services/drive.ts`）、Firestore の正本契約（`app/src/services/firestore.ts` の `FileStateSchema`・`ApprovalRequestSchema` と `createApprovalStore`）、およびプレビュー経路（`app/src/services/preview-flow.ts`）を、テスト先行（TDD）で実装した。`prepare-service.ts` は顧客確定後に `preview-flow.ts` を呼ぶ形に変え、スライス 5 の暫定案内（`PROVISIONAL_SLICE5_NOTICE`）を取り除いた。`index.ts` に `drive`・`approvalStore`・`appEnv`・`shareTtlDays`・`mailSignature` を結線した。
+
+### 決定事項
+
+- `file_states` の参照と `approval_requests` の保存は、スライス 5 の `createPrepareStore` と同じく、既存ストアを壊さない独立ストア `createApprovalStore(db, clockOrOptions)`（`ApprovalStore`）にした。`getFileStates` は `db.getAll` の一括取得（2 秒のタイムアウト）で、空配列は通信しない。Drive ファイル ID が `[A-Za-z0-9_-]{1,128}` でない場合や、文書が Zod に合わない場合は `FileStateSchemaError`（`classifyPrepareError` が名前で `terminal` に分類）でフェイルクローズする。
+- `runTransactionWithTimeout` を汎用の `withTimeout` に作り替えた（挙動は同じ。タイムアウトのエラー文だけ `Firestore operation timeout` になった）。
+- `files[].alreadySent` は `lastSendStatus` が `null` でないとき（`SENT` と、結果不明の `SEND_UNKNOWN`）に `true` とした。`file_states` に文書がないファイルの `shareStatus` は `PRIVATE` とした。
+- 表示上限（3,000 文字 / 50 ブロック）を超えて承認ボタンのない案内になったときは、`approval_requests` を作らず、聞き返し（`clarification_sent`）として通常の投稿経路で 1 回だけ投稿する。
+- Drive の一覧は `q = '<folderId>' in parents and mimeType = 'application/pdf' and trashed = false` で取得する（フォルダ ID は `[A-Za-z0-9_-]+` を起動時に検証）。共有ドライブ向けの引数（`supportsAllDrives` など）は付けていない。スライス 7 の `dev` 実機受入で、テスト用フォルダの PDF が取得できることを確かめる。
+- `PrepareTaskResult.status` に `preview_sent`・`preview_unsaved` を足した。
+
+### 二重投稿を防ぐ不変条件と、失敗時の保存状態（D6・D10・P-3）
+
+`beginApprovalPosting` は、リーストークンと `postAttempted !== true`、既存の承認依頼が `POSTING` 以外でないことを検証したうえで、`approval_requests/{eventId}` を `POSTING`・`previewMessageTs: null` で作り、同じトランザクションで `slack_events.postAttempted` を `true` にする。投稿は `prepare-service.ts` の `postOnce` を共有し、聞き返しの経路と同じ分類で扱う。
+
+| 場面 | `approval_requests` | `slack_events` | 応答・ログ |
+|---|---|---|---|
+| 投稿が成功し、`saveApprovalPreview` も成功 | `PENDING`・`previewMessageTs` あり | `DONE`・`replyMessageTs` あり | 200 `preview_sent`・INFO `prepare.preview_posted` |
+| `beginApprovalPosting` がリース喪失（`LeaseLostError`）・既存が `POSTING` 以外 | 変更なし | 変更なし | 200 `terminal_failed`・WARN `prepare.lease_lost`。投稿しない |
+| `beginApprovalPosting` が一時エラー（タイムアウトなど） | 不明（コミット済みの可能性） | 不明 | 503 再試行。コミット済みなら次の `claimPrepare` が `postAttempted === true` を見て `POST_UNKNOWN`・200・ERROR `prepare.post_ambiguous`（追い投稿しない） |
+| 確定的な拒否（400/401/403 または `ok: false`） | `POSTING` のまま残る | `postAttempted: false` に戻し、定型エラー通知（`markPostAttempted` 再実行）の後 `TERMINAL_FAILED` | 200 `terminal_failed`。承認は `PENDING` のみ対象なので `POSTING` は動かない |
+| 確定的な拒否（429） | `POSTING` のまま残る | `postAttempted: false`・`RETRYABLE_FAILED` | 503 再試行。再試行の `beginApprovalPosting` は残った `POSTING` を上書きする（承認依頼が `POSTING` 以外なら `LeaseLostError`。何も書かず投稿しない） |
+| 結果不明（タイムアウト・5xx・通信断・`ok` が `true` でない） | `POSTING` のまま（`previewMessageTs: null`） | `postAttempted: true` を維持して `POST_UNKNOWN` | 200 `post_unknown`・ERROR `prepare.post_unknown`。追い投稿しない。運用者が Slack スレッドを確認し、投稿されていれば（ボタンは `POSTING` のため動かない）別メンションで再依頼してもらう |
+| 投稿後に `saveApprovalPreview` が 1 回失敗（時間切れで、実はコミット済みのときを含む） | `POSTING`（コミット済みなら `PENDING`） | `RUNNING`（コミット済みなら `DONE`） | その場でもう 1 回試す。保存は冪等で、イベントが `DONE`・`replyMessageTs` 一致かつ承認依頼が `PENDING`・`previewMessageTs` 一致なら何も書かずに成功とし、`preview_sent` を返す（R1-2）。成功すれば `preview_sent` |
+| 投稿後に `saveApprovalPreview` が 2 回とも失敗 | `POSTING` のまま | `TERMINAL_FAILED`・`replyMessageTs` あり（更新も失敗したら `RUNNING` のまま残る。200 を返すので再試行は来ず、自動では遷移しない） | 200 `preview_unsaved`・ERROR `prepare.preview_unsaved`（`requestId` 付き）。エラー通知を追い投稿しない |
+| 投稿後の保存でリースを失った | 変更なし | 変更なし（取って代わった側が `postAttempted: true` を見て `POST_UNKNOWN`） | 再試行せず 200 `preview_unsaved`。追い投稿しない |
+| 投稿は成功したが `ts` がない | `POSTING` | `TERMINAL_FAILED` | 保存できないので 200 `preview_unsaved`。ログは `problems: [missing_message_ts]` で、保存の失敗（`error` つき）と区別する |
+| 再試行のタスクが `postAttempted: true` の `POSTING` に当たる | 変更なし | `POST_UNKNOWN` | `claimPrepare` が 200 `post_ambiguous`。Drive も Firestore も触らない |
+
+`POSTING` の文書は期限（`createdAt + 72h`）の失効の対象にもならない。残った文書は運用者が確認する。
+
+### タスク一覧
+
+| タスク | 内容 | 状態 | チェックポイント tree |
+|---|---|---|---|
+| Task 11 | `drive.ts` 作成と `firestore.ts`（`FileStateSchema`・`ApprovalRequestSchema`・`createApprovalStore`）拡張 | 完了 | `400a0f8061bc7d86122c764355ab416eb5b6f21c` |
+| Task 12 | `preview-flow.ts` 作成・`prepare-service.ts` 結線（`postOnce` の切り出し）・`index.ts` 結線 | 完了 | `11a3c07eeaf5369fe9a1f15bcf2f582b5f50351e` |
+
+### TDD 記録（RED → GREEN）
+
+- **Task 11 RED**:
+  - `tests/services/drive.test.ts` を新規作成し、`tests/services/firestore.test.ts` に `createApprovalStore` の 21 テストと `getAll` のフェイクを追加した。
+  - 実行コマンド: `cd app && pnpm test tests/services/drive.test.ts tests/services/firestore.test.ts`
+  - 失敗要約: `drive.test.ts` は未実装モジュールの読込エラーで実行できず、`firestore.test.ts` は `createApprovalStore` 未実装で新規 20 テストが失敗（既存 38 テストは通過）。
+- **Task 11 GREEN**: `drive.ts`・`firestore.ts` を実装し、`drive.test.ts` 8 件・`firestore.test.ts` 59 件が通過。途中で、タイムアウト時に `abort()` が先にページの Promise を拒否して「タイムアウト」の文言が失われる不具合（テストで検出）を、`reject` を先にする順序へ直した。
+- **Task 12 RED**:
+  - `tests/services/preview-flow.test.ts`（26 件。Drive 照合・前月案内・履歴警告・二重投稿の不変条件）を新規作成し、`prepare-service.test.ts` の暫定案内のテストを置き換えた。
+  - 実行コマンド: `cd app && pnpm test tests/services/preview-flow.test.ts`
+  - 失敗要約: 26 件すべて失敗。暫定案内が `status: 'accepted'` を返すこと、Drive 一覧・`file_states` が呼ばれないこと、`beginApprovalPosting` が呼ばれないことによる。
+- **Task 12 GREEN**: `preview-flow.ts` を作り `prepare-service.ts` の投稿処理を `postOnce` に切り出した。`preview-flow.test.ts` 26 件・`prepare-service.test.ts` 29 件が通過。テスト側の期待値の誤り（拒否された投稿は呼び出しの記録に残らない）を直した。
+
+### 変更したファイル
+
+- **本番コード（5 ファイル、追加 725 行・削除 92 行。ロックファイル・テスト・文書除く）**:
+  - `app/src/services/drive.ts`（CREATE, 134 行）
+  - `app/src/services/preview-flow.ts`（CREATE, 228 行）
+  - `app/src/services/firestore.ts`（UPDATE, +241 / -9 行）
+  - `app/src/services/prepare-service.ts`（UPDATE, +115 / -82 行。566 → 約 600 行）
+  - `app/src/index.ts`（UPDATE, +7 / -1 行）
+- **テスト（4 ファイル）**: `tests/services/drive.test.ts`（CREATE）、`tests/services/preview-flow.test.ts`（CREATE）、`tests/services/firestore.test.ts`（UPDATE）、`tests/services/prepare-service.test.ts`（UPDATE）
+- **計画・レポート（2 ファイル）**: 計画（スライスの表の行 6 の Status を `complete`）、本レポート。
+
+### Validation Commands 実行結果
+
+| コマンド | 結果 | 備考 |
+|---|---|---|
+| `cd app && pnpm check` | PASS | `biome ci .`（50 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage` 22 files / 591 passed、全体行カバレッジ `94.76%`（`drive.ts` 100%、`firestore.ts` 98.9%、`preview-flow.ts` 100%、`prepare-service.ts` 88.58%） |
+| `docker build --build-arg "APP_VERSION=$(git rev-parse HEAD)" --tag vivastack-invoice-app:s6 app` | PASS | 終了コード 0（`pnpm check` と同時に実行し、終了コードを個別に確認） |
+
+### 確認した受入基準（スライス 6 範囲）
+
+- **TC-FR-06-01**: Drive のスコープは `drive.readonly` のみで、書き込み系のメソッドを持たない（`drive.test.ts`）。
+- **TC-FR-05-03・05-04・05-07・05-11**: 0 件案内、前月の未送信案内（Drive 一覧は 1 回だけ取得して再利用）、`SEND_UNKNOWN` のみのときの別案内（未送信扱いしない）、欠落名・重複衝突の聞き返しを `preview-flow.test.ts` で確認した。
+- **TC-FR-06-02・06-03・06-04**: `SENT`・`SEND_UNKNOWN`・`REVOKE_FAILED` の警告をファイルごとに併記し、共有解除予定日が「本日承認した場合の目安」（実行日 JST + `SHARE_TTL_DAYS`）であることを確認した。
+- **TC-FR-01-02 / P-3 / D10**: 上の表のとおり、全経路で投稿は 1 回以下で、`POSTING`・`postAttempted`・`POST_UNKNOWN` の状態を確認した。
+- **TC-NFR-06-01**: プレビュー経路のログに顧客名・メールアドレス・ファイル名・リンク・モデルの `reason` が出ないことを確認した。
+
+### 逸脱・特記事項
+
+- **GATE 1 でユーザーが承認した逸脱**: 計画の「Files to Change」では `prepare-service.ts` にプレビュー経路を足す予定だったが、すでに 566 行あったため、プレビュー経路を新しい `app/src/services/preview-flow.ts` に分けた。`prepare-service.ts` が持つ投稿の共通処理（`postOnce`・聞き返しの投稿・`TERMINAL_FAILED` への遷移）は、`PreviewPostingHelpers` として注入し、重複なし・循環 import なし（`preview-flow.ts` は `prepare-service.ts` から型だけを import する）で共有した。テストも対応する `preview-flow.test.ts` に置いた。
+- **本番コードの大きさ**: 追加 725 行・削除 92 行（差し引き 633 行）・5 ファイルで、「およそ 600 行・15 ファイル」を差し引きで約 5%、追加行だけでは約 20% 超えた。計画の見込み（250 行・4 ファイル）は、`AGENTS.md` 必須の JSDoc、Zod の契約（`FileStateSchema`・`ApprovalRequestSchema`）、投稿後の失敗の扱い、`prepare-service.ts` から切り出した `postOnce`（再インデントによる差分 約 80 行）を見込んでいなかった。冗長な実装や説明は足していない。
+- **チェックポイント tree**: 取得できた（上の表）。
+- 計画の Task 11 は `firestore.ts` へのメソッド追加としていたが、スライス 5 の方針に合わせ、独立ストア `createApprovalStore` とした（`prepare-service.ts` の依存は `approvalStore`）。
+- 検証のために作った Docker イメージ `vivastack-invoice-app:s6` は、ローカルに残している。
+
+### 後続（スライス 7）への引き継ぎ
+
+- `dev` 実機受入で、実際の Drive テストフォルダの PDF が取得できること（共有ドライブでないこと）と、`approval_requests`（`POSTING` → `PENDING`）・`file_states` の読み取りが `dev` の Firestore で動くことを確かめる。
+- Phase 5 は `approval_requests` の `status === 'PENDING'` だけを承認の対象にする。`POSTING` のまま残った承認依頼にも Slack ではボタンが見えるので、`PENDING` 以外でボタンが押されたら、無視せず「このプレビューは無効です。もう一度依頼してください」と ephemeral で返す（R1-7）。承認時の `file_states` の更新では、送信前に失敗した再送で既存のフィールドを上書きしない。
+- Phase 5 の最初に入れるログアラートの対象: `prepare.preview_unsaved`・`prepare.post_unknown`・`prepare.post_ambiguous`・`prepare.terminal_mark_failed`・`slack.enqueue_failed`。アラートが入るまでは、スライス 7 の受入でこれらの ERROR ログの有無を手で確かめる（R1-6）。
+- **Phase 5 の着手前に PRD で決めること**: プレビューから承認までの間（最大 72 時間）に、同じ `fileId` の PDF が差し替え・改名された場合の扱い（`md5Checksum` などを `files[]` に保存し、承認時に照合する案。R1-5）と、再アップロードで `fileId` が変わり送信済みの警告が出ない場合の扱い（R1-16）。
+- Phase 5 は承認時に `file_states` を読み直す。プレビューの警告は投稿した時点の値で、同じファイルの `PENDING` は複数作れる。保存した `webViewLink` は、表示する前に `sanitizeDriveUrl` を通す（R1-17）。
+- Phase 6 の失効バッチは、`createdAt` から 72 時間を過ぎた `POSTING` の文書（顧客名・宛先を含む）も対象にする（R1-14）。
+
+### 1 回目レビュー修正（R1-1〜R1-4・R1-9〜R1-12）
+
+- **対象指摘**: `docs/PRPs/reviews/phase-4-request-preview-s6-review.md` の `R1-1`〜`R1-4`・`R1-9`〜`R1-12`（すべて `fixed`。`R1-6`〜`R1-8` はメインが修正済み）。
+- **RED**: 先に再現テストを書いて失敗を確かめた。`firestore.test.ts` は 6 件（`fileId` 不一致・実在しない日付・月 13 と 00・実在しない想定期限・保存済みの冪等）、`drive.test.ts` は 5 件（`DriveSchemaError` 3 件・`incompleteSearch`・項目の指定）、`preview-formatter.test.ts` は 7 件（改行 5 種・`SEND_UNKNOWN` の共有状態 2 件）、`preview-flow.test.ts` は 1 件（`ts` がないときのログ）が意図どおりに失敗した。
+- **直した内容**:
+  - `R1-1`（`preview-flow.ts`）: `prevMonthGuidance`・`buildFiles`・`savePreview`・`finishPosted`・`buildDraft`・`toPreviewFile` に切り出した。`run` は 49 行（270 行のファイル）。挙動は変えず、`ts` がないときは再試行の前で分け、ログに `problems: [missing_message_ts]` を付けて保存の失敗と区別した（ログの許可項目は増やしていない）。
+  - `R1-2`（`firestore.ts`）: `saveApprovalPreview` を冪等にした。上の「二重投稿を防ぐ不変条件」の表の該当行を更新した。ts が違えば従来どおり `LeaseLostError`。
+  - `R1-3`（`drive.test.ts`・`drive.ts`）: `googleapis` をモックし、既定の `GoogleAuth` の分岐を通した。`as DriveListClient` は外せた。
+  - `R1-4`（`drive.ts`・`prepare-service.ts`）: `DriveSchemaError` を追加し、`classifyPrepareError` で `DriveLimitError` と同じ非リトライにした。`fields` に `incompleteSearch` を足し、`true` なら `DriveLimitError`。
+  - `R1-9`・`R1-10`（`preview-formatter.ts`。計画の外だが、メインが許可した）: ヘッダーの会社名・担当者名の改行・タブを空白にした。`SEND_UNKNOWN` の警告に共有状態と期限を併記した。
+  - `R1-11`（`firestore.ts`）: `fileId` と文書 ID の不一致を `FileStateSchemaError` にし、日付は `z.iso.date()`、`targetMonth` は月 01〜12 だけにした。
+  - `R1-12`（`preview-flow.test.ts`・`tests/fake-firestore.ts`）: `firestore.test.ts` の Fake を `tests/fake-firestore.ts` に切り出して共有し、実際の `createApprovalStore` とつないで `PENDING` で保存されることと、「1 回目は時間切れだがコミット済み → 2 回目で `preview_sent`」を確かめた。
+- **修正後の検証**:
+
+| コマンド | 結果 | 備考 |
+|---|---|---|
+| `cd app && pnpm check` | PASS（終了コード 0） | `biome ci .`（51 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage` 22 files / 618 passed、全体の行カバレッジ `94.83%`（`drive.ts` 100%、`firestore.ts` 98.93%、`prepare-service.ts` 88.58%） |
+| `docker build --build-arg "APP_VERSION=$(git rev-parse HEAD)" --tag vivastack-invoice-app:s6 app` | PASS（終了コード 0） | `pnpm check` と同時に実行し、終了コードを個別に確認した |

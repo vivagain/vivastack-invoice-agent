@@ -18,8 +18,10 @@ import {
 } from '../domain/preview-formatter.ts';
 import type { PrepareTaskPayload } from '../handlers/internal-prepare.ts';
 import type { LogComponent, Logger, LogOutcome } from '../utils/logger.ts';
-import { LeaseLostError, type PrepareStore } from './firestore.ts';
+import type { DriveFolderReader } from './drive.ts';
+import { type ApprovalStore, LeaseLostError, type PrepareStore } from './firestore.ts';
 import { type GeminiExtractor, GeminiOutputError } from './gemini.ts';
+import { createPreviewFlow, type PostOnceResult } from './preview-flow.ts';
 import { type CustomerSheetReader, SheetsSchemaError } from './sheets.ts';
 import { type SlackPoster, SlackPostRejectedError } from './slack-poster.ts';
 
@@ -27,19 +29,6 @@ const MAX_PREPARE_RETRY_COUNT = 4;
 const MAX_CAUSE_DEPTH = 3;
 const TERMINAL_HTTP_STATUSES = new Set([400, 401, 403, 404]);
 const SLACK_TERMINAL_HTTP_STATUSES = new Set([400, 401, 403]);
-
-const PROVISIONAL_SLICE5_NOTICE: SlackMessagePayload = {
-  text: '請求書送信プレビュー機能は現在準備中です',
-  blocks: [
-    {
-      type: 'section',
-      text: {
-        type: 'mrkdwn',
-        text: '依頼内容と取引先を確認しましたが、Drive 検索・プレビュー投稿機能は後続スライスで接続予定のため、現在はここまでで完了します。'
-      }
-    }
-  ]
-};
 
 /** 統一エラー分類の結果型。 */
 export type PrepareErrorClassification =
@@ -60,7 +49,9 @@ export type PrepareTaskResult = Readonly<{
     | 'usage_guidance'
     | 'retryable_error'
     | 'terminal_failed'
-    | 'post_unknown';
+    | 'post_unknown'
+    | 'preview_sent'
+    | 'preview_unsaved';
 }>;
 
 /** {@link createPrepareService} に注入する依存関係と設定。 */
@@ -69,7 +60,12 @@ export type PrepareServiceOptions = Readonly<{
   geminiExtractor: GeminiExtractor;
   customerSheetReader: CustomerSheetReader;
   slackPoster: SlackPoster;
+  driveFolderReader: DriveFolderReader;
+  approvalStore: ApprovalStore;
   invoiceFilePrefixes: readonly string[];
+  appEnv: 'dev' | 'prod';
+  shareTtlDays: number;
+  mailSignature?: string | undefined;
   logger: Logger;
   clock?: () => Date;
 }>;
@@ -167,7 +163,7 @@ export function classifyPrepareError(
     if (name === 'LeaseLostError') return { kind: 'terminal', component: 'firestore' };
     if (name === 'SheetsSchemaError') return { kind: 'terminal', component: 'sheets' };
     if (name === 'GeminiOutputError') return { kind: 'terminal', component: 'gemini' };
-    if (name === 'DriveLimitError') return { kind: 'terminal', component: 'drive' };
+    if (name === 'DriveLimitError' || name === 'DriveSchemaError') return { kind: 'terminal', component: 'drive' };
     if (name === 'FileStateSchemaError') return { kind: 'terminal', component: 'firestore' };
 
     const status = readHttpStatus(error);
@@ -224,6 +220,22 @@ function customerErrorToClarification(match: Exclude<CustomerMatchResult, { kind
 export function createPrepareService(options: PrepareServiceOptions): PrepareService {
   const clock = options.clock ?? (() => new Date());
   const { prepareStore, geminiExtractor, customerSheetReader, slackPoster, invoiceFilePrefixes, logger } = options;
+  // プレビュー経路も下で宣言する投稿の共通処理を通し、二重投稿の不変条件を共有する
+  const previewFlow = createPreviewFlow({
+    driveFolderReader: options.driveFolderReader,
+    approvalStore: options.approvalStore,
+    invoiceFilePrefixes,
+    appEnv: options.appEnv,
+    shareTtlDays: options.shareTtlDays,
+    mailSignature: options.mailSignature,
+    logger,
+    helpers: {
+      postClarification: (task, leaseToken, retryCount, message) =>
+        postOnceAndFinish(task, leaseToken, retryCount, message, 'clarification_sent', 'clarification_sent'),
+      postOnce,
+      markTerminalFailed: safeMarkTerminalFailed
+    }
+  });
 
   async function safeMarkTerminalFailed(eventId: string, leaseToken: string, replyMessageTs?: string): Promise<void> {
     try {
@@ -340,6 +352,96 @@ export function createPrepareService(options: PrepareServiceOptions): PrepareSer
     return { httpStatus: 503, status: 'retryable_error' };
   }
 
+  async function handlePostFailure(
+    task: PrepareTaskPayload,
+    leaseToken: string,
+    retryCount: number,
+    postError: unknown
+  ): Promise<PrepareTaskResult> {
+    const classified = classifyPrepareError(postError, { phase: 'slack_post' });
+    if (classified.kind === 'definite_slack_reject') {
+      try {
+        await prepareStore.clearPostAttempted(task.eventId, leaseToken);
+      } catch (clearError) {
+        if (clearError instanceof LeaseLostError) {
+          logger.warn('prepare.lease_lost', {
+            eventId: task.eventId,
+            outcome: 'terminal_failed',
+            component: 'firestore'
+          });
+          return { httpStatus: 200, status: 'terminal_failed' };
+        }
+        logger.error('prepare.clear_post_attempted_failed', {
+          eventId: task.eventId,
+          outcome: 'post_unknown',
+          component: 'firestore',
+          error: clearError
+        });
+        return { httpStatus: 200, status: 'post_unknown' };
+      }
+
+      if (classified.retryable) {
+        return handleRetryableError(task, leaseToken, retryCount, 'slack', postError);
+      }
+      logger.error('prepare.terminal_failed', {
+        eventId: task.eventId,
+        outcome: 'terminal_failed',
+        retryCount,
+        component: 'slack',
+        error: postError
+      });
+      return sendErrorNotice(task, leaseToken);
+    }
+
+    try {
+      await prepareStore.markPostUnknown(task.eventId, leaseToken);
+    } catch (markUnknownError) {
+      if (markUnknownError instanceof LeaseLostError) {
+        logger.warn('prepare.lease_lost', {
+          eventId: task.eventId,
+          outcome: 'post_unknown',
+          component: 'firestore'
+        });
+      } else {
+        logger.error('prepare.post_unknown_mark_failed', {
+          eventId: task.eventId,
+          outcome: 'post_unknown',
+          component: 'firestore',
+          error: markUnknownError
+        });
+      }
+    }
+    logger.error('prepare.post_unknown', {
+      eventId: task.eventId,
+      outcome: 'post_unknown',
+      component: 'prepare',
+      error: postError
+    });
+    return { httpStatus: 200, status: 'post_unknown' };
+  }
+
+  /** `beforePost`（`postAttempted` の確定）の後に `chat.postMessage` を 1 回だけ呼ぶ。失敗は分類して最終結果にする。 */
+  async function postOnce(
+    task: PrepareTaskPayload,
+    leaseToken: string,
+    retryCount: number,
+    message: SlackMessagePayload,
+    beforePost: () => Promise<void>
+  ): Promise<PostOnceResult> {
+    await beforePost();
+    try {
+      const posted = await slackPoster.postThreadMessage({
+        channelId: task.channelId,
+        threadTs: task.threadTs,
+        text: message.text,
+        blocks: message.blocks
+      });
+      return { posted: true, ts: posted.ts };
+    } catch (postError) {
+      return { posted: false, result: await handlePostFailure(task, leaseToken, retryCount, postError) };
+    }
+  }
+
   async function postOnceAndFinish(
     task: PrepareTaskPayload,
     leaseToken: string,
@@ -348,79 +450,11 @@ export function createPrepareService(options: PrepareServiceOptions): PrepareSer
     outcome: Extract<LogOutcome, 'clarification_sent' | 'usage_guidance' | 'accepted'>,
     resultStatus: 'clarification_sent' | 'usage_guidance' | 'accepted'
   ): Promise<PrepareTaskResult> {
-    await prepareStore.markPostAttempted(task.eventId, leaseToken);
-
-    let replyMessageTs: string | undefined;
-    try {
-      const posted = await slackPoster.postThreadMessage({
-        channelId: task.channelId,
-        threadTs: task.threadTs,
-        text: message.text,
-        blocks: message.blocks
-      });
-      replyMessageTs = posted.ts;
-    } catch (postError) {
-      const classified = classifyPrepareError(postError, { phase: 'slack_post' });
-      if (classified.kind === 'definite_slack_reject') {
-        try {
-          await prepareStore.clearPostAttempted(task.eventId, leaseToken);
-        } catch (clearError) {
-          if (clearError instanceof LeaseLostError) {
-            logger.warn('prepare.lease_lost', {
-              eventId: task.eventId,
-              outcome: 'terminal_failed',
-              component: 'firestore'
-            });
-            return { httpStatus: 200, status: 'terminal_failed' };
-          }
-          logger.error('prepare.clear_post_attempted_failed', {
-            eventId: task.eventId,
-            outcome: 'post_unknown',
-            component: 'firestore',
-            error: clearError
-          });
-          return { httpStatus: 200, status: 'post_unknown' };
-        }
-
-        if (classified.retryable) {
-          return handleRetryableError(task, leaseToken, retryCount, 'slack', postError);
-        }
-        logger.error('prepare.terminal_failed', {
-          eventId: task.eventId,
-          outcome: 'terminal_failed',
-          retryCount,
-          component: 'slack',
-          error: postError
-        });
-        return sendErrorNotice(task, leaseToken);
-      }
-
-      try {
-        await prepareStore.markPostUnknown(task.eventId, leaseToken);
-      } catch (markUnknownError) {
-        if (markUnknownError instanceof LeaseLostError) {
-          logger.warn('prepare.lease_lost', {
-            eventId: task.eventId,
-            outcome: 'post_unknown',
-            component: 'firestore'
-          });
-        } else {
-          logger.error('prepare.post_unknown_mark_failed', {
-            eventId: task.eventId,
-            outcome: 'post_unknown',
-            component: 'firestore',
-            error: markUnknownError
-          });
-        }
-      }
-      logger.error('prepare.post_unknown', {
-        eventId: task.eventId,
-        outcome: 'post_unknown',
-        component: 'prepare',
-        error: postError
-      });
-      return { httpStatus: 200, status: 'post_unknown' };
-    }
+    const posted = await postOnce(task, leaseToken, retryCount, message, () =>
+      prepareStore.markPostAttempted(task.eventId, leaseToken)
+    );
+    if (!posted.posted) return posted.result;
+    const replyMessageTs = posted.ts;
 
     try {
       await prepareStore.markPrepareDone(task.eventId, leaseToken, {
@@ -502,8 +536,7 @@ export function createPrepareService(options: PrepareServiceOptions): PrepareSer
       return postOnceAndFinish(task, leaseToken, retryCount, msg, 'clarification_sent', 'clarification_sent');
     }
 
-    // スライス 6 で Drive 検索・file_states・プレビュー生成を接続するまで暫定案内を投稿して完了する
-    return postOnceAndFinish(task, leaseToken, retryCount, PROVISIONAL_SLICE5_NOTICE, 'accepted', 'accepted');
+    return previewFlow.run({ task, leaseToken, retryCount, target, customer: customerMatch.customer, now });
   }
 
   async function handlePrepareTask(task: PrepareTaskPayload, retryCount: number): Promise<PrepareTaskResult> {
