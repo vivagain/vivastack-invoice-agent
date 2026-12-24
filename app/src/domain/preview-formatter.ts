@@ -357,7 +357,7 @@ function renderClarificationText(input: ClarificationInput): string {
       );
     case 'duplicate_conflict':
       return [
-        '同じ日付・採番・請求先コードの PDF が複数見つかりました。送るファイル名を直接指定してやり直してください:',
+        '同じ日付・採番・請求先コードの PDF が複数見つかりました。同じ請求書ごとに 1 件だけを残し、ほかは請求書フォルダの中の「旧版」フォルダへ移してから、もう一度ご依頼ください:',
         ...sanitizeList(input.conflictingFilenames)
       ].join('\n');
     case 'prev_month_available':

@@ -254,14 +254,29 @@ describe('file lookup clarifications', () => {
     expect(s.approvalStore.beginApprovalPosting).not.toHaveBeenCalled();
   });
 
-  test('asks the user to name the file when duplicate invoices collide', async () => {
+  test('TC-FR-05-11: asks the user to move superseded files when duplicate invoices collide', async () => {
     const s = setup({ files: [F1, { id: 'f9', name: 'VG26-1031-01_CLS.pdf' }] });
 
     const result = await s.run();
 
     expect(result.status).toBe('clarification_sent');
     expect(s.postedText()).toContain('複数見つかりました');
+    expect(s.postedText()).toContain('「旧版」フォルダへ移して');
+    // ファイル名を指定しても重複のままなので、指定を求めない
+    expect(s.postedText()).not.toContain('直接指定');
     expect(s.approvalStore.beginApprovalPosting).not.toHaveBeenCalled();
+  });
+
+  test('TC-FR-05-11: asks to keep one file per invoice when several invoices are duplicated', async () => {
+    const files = ['VS26-1031-01_CLS.pdf', 'VS26-1031-1_CLS.pdf', 'VS26-1031-02_CLS.pdf', 'VS26-1031-2_CLS.pdf'];
+    const s = setup({ files: files.map((name, i) => ({ id: `dup${i}`, name })) });
+
+    const result = await s.run();
+
+    expect(result.status).toBe('clarification_sent');
+    // 「1 件だけ残す」とだけ伝えると、別の請求書まで移してしまう
+    expect(s.postedText()).toContain('同じ請求書ごとに 1 件だけを残し');
+    for (const name of files) expect(s.postedText()).toContain(name);
   });
 });
 
