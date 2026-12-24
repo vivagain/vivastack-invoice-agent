@@ -296,3 +296,88 @@ Slack `@viva-worker` メンションの入口（`POST /slack/events`、`@slack/b
   - `R1-8` (`app/src/services/firestore.ts`): `claimSlackEvent` で `data.postAttempted === true` および未知 `status`（`undefined` 含む `'ENQUEUED'` / `'ENQUEUING'` / `'FAILED'` 以外）を `{ claimed: false, reason: 'already_handled' }` として拒否するよう修正。
   - `R1-9` (`app/src/handlers/slack-events.ts`): `markEventEnqueued` が `false` を返した場合も `WARNING slack.enqueue_mark_failed` を記録し、失敗・`false` 分岐では `slack.enqueued` を出さずに `return` するよう修正。
   - `R1-10` (`app/src/handlers/slack-events.ts`, `app/src/services/firestore.ts`, `app/src/services/tasks.ts`): `emptyErrorCode` で空応答 `>= 500` を `'internal_error'`・`413` を `'payload_too_large'`（401 は `'unauthorized'`、その他 4xx は `'bad_request'`）へ整理し、`new App({ ..., convoStore: false })` を指定、`firestore.ts` の `Record<string, unknown>` 明示と `toMillis` / `tasks.ts` `isAlreadyExistsError` の `in` 絞り込みで `as` キャストを排除。
+
+## スライス 4
+
+### 概要
+
+Gemini 抽出プロンプト YAML（`app/prompts/extract-invoice-request.yaml`、`gemini-3.5-flash-lite`・`<request_text>...</request_text>` 分離・Few-shot 10 例・`temperature`/`topP`/`topK` 不使用）、`app/Dockerfile` への `COPY prompts ./prompts` 追加、および純粋ドメイン 4 モジュール（`invoice-request.ts`, `customer-matcher.ts`, `drive-matcher.ts`, `preview-formatter.ts`）と単体テスト（`app/tests/domain/*.test.ts`）をテスト先行（TDD）で実装した。
+
+### タスク一覧
+
+| タスク | 内容 | 状態 | チェックポイント tree |
+|---|---|---|---|
+| Task 7 | 抽出プロンプト YAML（`extract-invoice-request.yaml`）作成・`app/Dockerfile` 更新 | 完了 | 未取得（サンドボックス内で `.git/` が読み取り専用のため `Read-only file system` で `checkpoint` 不可） |
+| Task 8 | 純粋ドメイン 4 モジュール（`invoice-request.ts`, `customer-matcher.ts`, `drive-matcher.ts`, `preview-formatter.ts`）および単体テスト実装 | 完了 | 未取得（同上） |
+
+### TDD 記録（RED → GREEN → REFACTOR）
+
+- **Task 8 RED**:
+  - 先に `app/tests/domain/invoice-request.test.ts`・`customer-matcher.test.ts`・`drive-matcher.test.ts`・`preview-formatter.test.ts` を作成し、NFKC/ゼロ幅・暦日検証・年のみ指定・年/月/取引先食い違い・拡張子/パス不正・フィルタ前曖昧/重複 ID 検査・遅延メール検証・`by_month`/`explicit_files` 両方での無条件重複衝突・`webViewLink` 検証・`escapeMrkdwn`・50 ブロック/3000 字上限・警告併記・メール文面のテストを書いた。
+  - 実行コマンド: `cd app && pnpm test tests/domain/invoice-request.test.ts tests/domain/customer-matcher.test.ts tests/domain/drive-matcher.test.ts tests/domain/preview-formatter.test.ts`
+  - 失敗要約: 4 ファイルすべてが対象ドメインモジュール未実装（`Cannot find module '../../src/domain/...'`）により失敗。
+- **Task 8 GREEN**:
+  - 4 モジュールを実装し同コマンドを実行。4 ファイル・35 テストがすべて通過。
+- **REFACTOR**:
+  - `customer-matcher.test.ts` の non-null assertion 解消、`invoice-request.ts` の `noCommaOperator` 解消、`extract-invoice-request.yaml` の `yamllint` `braces` 準拠（ブロック YAML 化）、`preview-formatter.ts` のメール文面テンプレート整理と分岐網羅テスト追加を実施し、`cd app && pnpm check` を再実行。
+  - 結果: `16 passed (16), Tests 450 passed (450)`、全体行カバレッジ `94.48%`（`src/domain` 行カバレッジ `99.56%`）。
+
+### 変更したファイル
+
+- **本番コード（7 ファイル・新規 917 行 + 更新 +2 / -0 行、テスト・文書除く、1 回目レビュー修正後）**:
+  - `app/prompts/extract-invoice-request.yaml`（CREATE, 93 行）: `model: gemini-3.5-flash-lite`・`<request_text>...</request_text>` 分離・Few-shot 10 例（拒否/キャンセル・指示上書き試行の `unknown` 例含む）・サンプリングパラメータ非記載。
+  - `app/Dockerfile`（UPDATE, +1 / -0 行）: `COPY src ./src` の直後に `COPY prompts ./prompts` を追加。
+  - `app/.dockerignore`（UPDATE, +1 / -0 行）: `!prompts/**` を追記し、Docker ビルドコンテキストにプロンプト YAML を含める設定を追加。
+  - `app/src/domain/invoice-request.ts`（CREATE, 190 行）: `ExtractedRequestSchema`・`MAX_REQUEST_TEXT_LENGTH`・NFKC 前不可視/bidi/制御文字検出・`extractFilenameCandidates`・`parseInvoiceFilename`・`previousYearMonth`・`resolveRequestTarget` を実装。
+  - `app/src/domain/customer-matcher.ts`（CREATE, 137 行）: `normalizeCustomerToken`・`matchCustomer`・`matchCustomerById`・`checkCustomerConflict`（フィルタ前曖昧/重複 ID 検査・空 ID 拒否・NFKC 正規化・厳密メール分割・遅延メール検証）を実装。
+  - `app/src/domain/drive-matcher.ts`（CREATE, 111 行）: `matchDriveFiles`（厳密フィルタ・昇順ソート・`by_month`/`explicit_files` 両方での無条件重複衝突・`fileId` 重複除去・欠落判定）を実装。
+  - `app/src/domain/preview-formatter.ts`（CREATE, 386 行）: `escapeMrkdwn`・コード/インラインコード無害化・`sanitizeDriveUrl`・`buildEmailPreview`・`buildPreviewMessage`（要素単位折り返し・上限超過時ボタンなしフェイルクローズ）・`buildClarificationMessage`・`buildSystemErrorMessage` を実装。
+- **テスト（4 ファイル）**:
+  - `app/tests/domain/invoice-request.test.ts`（CREATE）
+  - `app/tests/domain/customer-matcher.test.ts`（CREATE）
+  - `app/tests/domain/drive-matcher.test.ts`（CREATE）
+  - `app/tests/domain/preview-formatter.test.ts`（CREATE）
+- **計画・レポート・レビュー記録（3 ファイル）**:
+  - `docs/PRPs/plans/phase-4-request-preview.plan.md`（UPDATE）: スライス 4 の Status を `complete` に更新。
+  - `docs/PRPs/reports/phase-4-request-preview-report.md`（UPDATE）: 本節および 1 回目レビュー修正節を追記。
+  - `docs/PRPs/reviews/phase-4-request-preview-s4-review.md`（UPDATE）: 1 回目レビュー指摘と修正状態を記録。
+
+### Validation Commands 実行結果
+
+| コマンド | 結果 | 備考 |
+|---|---|---|
+| `cd app && pnpm check` | PASS | `biome ci .`（38 files, 0 issues）、`tsc --noEmit` PASS、`vitest run --coverage`（16 files, 455 passed, 全体行カバレッジ `94.76%`, `src/domain` 行カバレッジ `99.3%`：`customer-matcher.ts` 100%, `drive-matcher.ts` 100%, `invoice-request.ts` 100%, `preview-formatter.ts` 98.47%） |
+| `yamllint app/prompts/extract-invoice-request.yaml` | PASS | exit 0（0 errors, 0 warnings）。`temperature`/`topP`/`top_p`/`topK`/`top_k` 不在を確認済み |
+| `docker build --tag vivastack-invoice-app:s4 app && docker run --rm --entrypoint ls vivastack-invoice-app:s4 /app/prompts` | PASS（親セッションで実施） | `app/.dockerignore` に `!prompts/**` を追記した状態で親セッションにて `docker build` および `/app/prompts` に `extract-invoice-request.yaml` のみが含まれることを確認済み |
+| `markdownlint-cli2 "docs/PRPs/plans/phase-4-request-preview.plan.md" "docs/PRPs/reports/phase-4-request-preview-report.md" "docs/PRPs/reviews/phase-4-request-preview-s4-review.md"` | PASS | 本節更新後に実行して確認 |
+
+### 確認した受入基準（スライス 4 範囲）
+
+- **TC-FR-02-01 / TC-FR-02-02**: `intent: 'unknown'`（有効ファイル名併記含む）での `usage_guidance` と、`customerQuery` 欠落時の `missing_customer` をテストで確認済み。
+- **TC-FR-03-01〜04**: ファイル名優先（`explicit_files`）・年未指定未来月の前年補正・UTC 境界を跨ぐ JST 当月推論・年のみ指定の `missing_month`・ファイル名と年/月/取引先の食い違い検出をテストで確認済み。
+- **TC-FR-04-01〜04**: 別名正規化一致・`is_active` フィルタ前での曖昧/重複 ID 検出・複数 To と空 CC・空 `to_emails` や空要素/不正メールの厳密拒否（遅延検証含む）をテストで確認済み。
+- **TC-FR-05-01/02/05〜11**: 昇順ソート・`CLS`/`CLS2` 非混在・一部指定・取引先/月不揃い・欠落通知・不正ファイル名（`.pdf.exe`, `.pdf_bak`, `.pdf-copy`, `.pdf2`, `.pdf/../../other`, `.pdf\evil.exe`, `../`, 不可視/bidi/制御文字, 全角不正, `0230`, 拡張子なし, 助詞隣接）・`VS`/`VG` 昇順・無条件重複衝突（先頭違い/同名別 ID/大小/`01`/`1` 差を `by_month`・`explicit_files` 両方で検出）をテストで確認済み。
+- **TC-FR-06-02〜04**: `SENT` / `SEND_UNKNOWN` と `REVOKE_FAILED` のファイルごと併記警告、本日承認時の目安期限注記、PRD 準拠メール文面、`escapeMrkdwn`・コードブロック/インラインコード無害化・`webViewLink` 厳格検証・非 PII fallback `text`・50 ブロック/3000 字超過時のボタンなしフェイルクローズ案内をテストで確認済み。
+- **TC-NFR-03-01 / TC-NFR-05-01**: プロンプト YAML にサンプリングパラメータが含まれず `<request_text>` 分離されていること、`cd app && pnpm check`（行カバレッジ `94.76%` >= 80%）通過を確認済み。
+
+### 逸脱・特記事項
+
+- **チェックポイント tree**: スライス 1〜3 と同様、サンドボックス内で `.git/` が読み取り専用のため `checkpoint()`（`git add -A` / `git write-tree`）は実行不可だった。
+- **本番コード行数（1 回目レビュー修正後 919 行 / 7 ファイル）**: 計画目安 547 行 / 上限 600 行に対し、`AGENTS.md` 必須の JSDoc・Biome `lineWidth: 120` 整形・`yamllint` `braces` 準拠・1 回目レビュー指摘（不可視/bidi/制御文字対策・Slack 上限超過時フェイルクローズ・URL/mrkdwn 強化・Few-shot 10 例化）を反映した結果、7 ファイル合計 919 行（新規 917 行 + `Dockerfile` +1 行 + `.dockerignore` +1 行）となった。単一ファイルは最大 386 行で責務ごとに分割されている。
+- **`app/.dockerignore` の更新と `docker build` 確認**: `app/Dockerfile` の `COPY prompts ./prompts` を機能させるため `app/.dockerignore` に `!prompts/**` を追記し、親セッションにて `docker build` と `/app/prompts` の配置を実機確認済みである（本レビュー修正サブエージェントのサンドボックス内では `/var/run/docker.sock` が利用不可のため、コード・YAML・テスト・lint の最終検証を実施）。
+
+### 1 回目レビュー修正（R1-1〜R1-11）
+
+- **修正前 tree**: `86f12791adfff1379d6e8929015eb39e38b0a229`
+- **TDD（RED → GREEN）**:
+  - **RED**: `app/tests/domain/{invoice-request,customer-matcher,drive-matcher,preview-formatter}.test.ts` に `R1-1`〜`R1-5`, `R1-7`〜`R1-9`, `R1-11` の再現テストを先行追加して `pnpm test` を実行し、4 ファイル中 10 テストが意図どおりに失敗することを確認した。
+  - **GREEN**:
+    - `R1-1`: `app/src/domain/invoice-request.ts` で NFKC 前の不可視/bidi/制御文字（`\t`, `\n`, `\r` 除く）検出と `CANDIDATE_RE` 拡張（`.pdf` 後ろの不正派生捕捉と第 2 分岐の `[A-Za-z]+` / `[A-Za-z0-9_-]+` 揃え）を実装。
+    - `R1-2`: `app/src/domain/preview-formatter.ts` で 3,000 字 / 50 ブロック超過による欠落時に `approve_invoice`/`reject_invoice` ボタンを出さず分割依頼案内へフェイルクローズ、宛先 `To:`/`CC:` の要素単位折り返し、`sanitizeList` の `…他 N 件` 表示を実装。
+    - `R1-3`: `escapeMrkdwn` での bidi/制御文字（`\n`, `\t` 除く）除去、コードブロック/インラインコード脱出無害化、`requestedBy` の `/^[UW][A-Z0-9]+$/` 検証、日付項目エスケープ、`sanitizeDriveUrl` の `port === ''`・制御文字禁止・`p.href` + `&` エスケープを実装。
+    - `R1-4`・`R1-5`・`R1-7`: `app/src/domain/customer-matcher.ts` で空 `customerId` 拒否、`matches.length > 1` 時の正規化単一非空 ID による `duplicate_id` 判定、ID 比較の NFKC 正規化統一、`checkCustomerConflict` の空文字/空白のみ許容を実装。
+    - `R1-6`: `app/prompts/extract-invoice-request.yaml` で Example 1 の `targetYear` を `null` に統一し、拒否/キャンセル・指示上書き試行を `unknown` とする Few-shot 例 2 件を追加（計 10 例、サンプリングパラメータ不在維持）。
+    - `R1-8`: `app/src/domain/drive-matcher.ts` の `explicit_files` 構築時に `fileId` 重複除去を追加。
+    - `R1-9`: `buildClarificationMessage` を `switch (input.kind)` + `never` 網羅チェック化して `as` キャストを排除し、`buildPreviewMessage` で `contactName.trim()` を適用。
+    - `R1-10`・`R1-11`: `previousYearMonth` の JSDoc に `YYYY-MM` 前提を明記し、未網羅テストケースおよびレポート/レビュー記録を更新。
+  - **再検証結果**: 対象ドメインテスト 4 ファイル（40/40 passed）確認後、`cd app && pnpm check`（`biome ci .`・`tsc --noEmit`・`vitest run --coverage`: 16 files, 455 passed, 全体行カバレッジ `94.76%`）、`yamllint app/prompts/extract-invoice-request.yaml`、`markdownlint-cli2` を実行して PASS を確認した。

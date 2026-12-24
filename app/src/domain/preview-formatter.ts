@@ -1,0 +1,386 @@
+/**
+ * @module domain/preview-formatter
+ * Slack プレビュー・各種聞き返し/案内・メール文面プレビューを生成する純粋フォーマッタモジュール。
+ */
+import type { MatchedCustomer } from './customer-matcher.ts';
+
+const MAX_BLOCK_TEXT = 3000;
+const MAX_BLOCKS = 50;
+const MAX_TOKENS = 10;
+const MAX_TOKEN_LEN = 80;
+const MAX_ADDRESS_LINE_LEN = 1000;
+const ALLOWED_HOSTS: ReadonlySet<string> = new Set(['drive.google.com', 'docs.google.com']);
+const SLACK_USER_ID_RE = /^[UW][A-Z0-9]+$/;
+
+const isStrippedControlCode = (code: number): boolean =>
+  (code >= 0x0000 && code <= 0x0008) ||
+  (code >= 0x000b && code <= 0x001f) ||
+  (code >= 0x007f && code <= 0x009f) ||
+  code === 0x00ad ||
+  code === 0x034f ||
+  code === 0x061c ||
+  code === 0x180e ||
+  (code >= 0x200b && code <= 0x200f) ||
+  (code >= 0x202a && code <= 0x202e) ||
+  (code >= 0x2060 && code <= 0x206f) ||
+  code === 0xfeff;
+
+function stripControlChars(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    if (!isStrippedControlCode(text.charCodeAt(i))) out += text[i];
+  }
+  return out;
+}
+
+function hasUnsafeUrlChar(url: string): boolean {
+  if (/[|<>\s]/.test(url)) return true;
+  for (let i = 0; i < url.length; i++) {
+    const code = url.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** 共有状態コード。 */
+export type ShareStatus = 'PRIVATE' | 'PUBLIC' | 'REVOKED' | 'REVOKE_FAILED';
+
+/** 過去の送信状態コード。 */
+export type SendStatus = 'SENT' | 'SEND_UNKNOWN' | null;
+
+/** プレビューに表示する 1 ファイル分の状態情報。 */
+export type FilePreviewState = Readonly<{
+  fileId: string;
+  fileName: string;
+  webViewLink?: string;
+  lastSentAtJst: string | null;
+  lastSendStatus: SendStatus;
+  shareStatus: ShareStatus | null;
+  shareExpiresAt: string | null;
+}>;
+
+/** Slack Block Kit ブロックの最小互換型。 */
+export type SlackBlock =
+  | { type: 'section'; text: { type: 'mrkdwn'; text: string } }
+  | { type: 'divider' }
+  | { type: 'context'; elements: Array<{ type: 'mrkdwn'; text: string }> }
+  | {
+      type: 'actions';
+      elements: Array<{
+        type: 'button';
+        action_id: string;
+        text: { type: 'plain_text'; text: string };
+        value: string;
+        style?: 'primary' | 'danger';
+      }>;
+    };
+
+/** Slack スレッド投稿ペイロード。`text` は通知用の非 PII 固定文言。 */
+export type SlackMessagePayload = Readonly<{ text: string; blocks: readonly SlackBlock[] }>;
+
+/** プレビュー生成に必要な入力パラメータ。 */
+export type PreviewMessageInput = Readonly<{
+  requestId: string;
+  requestedBy: string;
+  appEnv: 'dev' | 'prod';
+  customer: MatchedCustomer;
+  targetMonth: string;
+  files: readonly FilePreviewState[];
+  previewEstimatedExpiresAt: string;
+  shareTtlDays: number;
+  mailSignature: string | undefined;
+}>;
+
+/** プレビュー用メール件名・本文。 */
+export type EmailPreview = Readonly<{ subject: string; body: string }>;
+
+/** 聞き返し・案内メッセージの種別入力。 */
+export type ClarificationInput =
+  | { kind: 'usage_guidance' }
+  | { kind: 'request_too_long'; maxLength: number }
+  | { kind: 'missing_customer' }
+  | { kind: 'missing_month'; targetYear: number }
+  | { kind: 'invalid_filename'; invalidTokens: readonly string[]; expectedFormat: string }
+  | { kind: 'inconsistent_filenames' }
+  | { kind: 'conflict_with_filename'; conflictReason: 'year_or_month' | 'customer' }
+  | { kind: 'customer_not_found' }
+  | { kind: 'customer_ambiguous' }
+  | { kind: 'customer_duplicate_id'; customerId: string }
+  | { kind: 'customer_inactive'; companyName: string }
+  | { kind: 'customer_invalid_emails'; companyName: string }
+  | { kind: 'files_not_found'; targetMonth: string }
+  | { kind: 'missing_files'; missingFilenames: readonly string[] }
+  | { kind: 'duplicate_conflict'; conflictingFilenames: readonly string[] }
+  | { kind: 'prev_month_available'; prevTargetMonth: string; companyName: string }
+  | { kind: 'prev_month_unknown_only'; prevTargetMonth: string; companyName: string };
+
+/**
+ * Slack `mrkdwn` 向けに bidi・制御文字（`\n`・`\t` 除く）を除去し、`&`, `<`, `>` をエスケープする。
+ * @param text 対象文字列 @returns エスケープ済み文字列
+ */
+export const escapeMrkdwn = (text: string): string =>
+  stripControlChars(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+const escapeInlineCode = (text: string): string =>
+  escapeMrkdwn(text)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replaceAll('`', "'");
+
+const escapeCodeBlock = (text: string): string => escapeMrkdwn(text).replace(/`{3,}/g, m => "'".repeat(m.length));
+
+/**
+ * Drive 社内確認リンクを検証し、安全な場合のみ Slack `mrkdwn` 用に `&` をエスケープした正規化 URL（`p.href`）を返す。
+ * @param url 対象 URL @returns 安全な正規化 URL または `null`
+ */
+export function sanitizeDriveUrl(url: string | undefined): string | null {
+  if (!url || hasUnsafeUrlChar(url)) return null;
+  try {
+    const p = new URL(url);
+    return p.protocol === 'https:' &&
+      p.port === '' &&
+      p.username === '' &&
+      p.password === '' &&
+      ALLOWED_HOSTS.has(p.hostname)
+      ? p.href.replaceAll('&', '&amp;')
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+const jpYm = (ym: string): string => {
+  const [y, m] = ym.split('-');
+  return `${Number(y)}年${Number(m)}月`;
+};
+const jpDate = (ymd: string): string => {
+  const [y, m, d] = ymd.split('-');
+  return `${Number(y)}年${Number(m)}月${Number(d)}日`;
+};
+const sanitizeList = (tokens: readonly string[]): string[] => {
+  const items = tokens
+    .slice(0, MAX_TOKENS)
+    .map(r => `• \`${escapeInlineCode(r.length > MAX_TOKEN_LEN ? `${r.slice(0, MAX_TOKEN_LEN)}…` : r)}\``);
+  if (tokens.length > MAX_TOKENS) items.push(`…他 ${tokens.length - MAX_TOKENS} 件`);
+  return items;
+};
+
+function formatAddressLines(label: string, items: readonly string[]): string {
+  if (items.length === 0) return `${label}: なし`;
+  const lines: string[] = [];
+  let current = `${label}: ${items[0]}`;
+  for (const item of items.slice(1)) {
+    const next = `${current}, ${item}`;
+    if (next.length > MAX_ADDRESS_LINE_LEN) {
+      lines.push(`${current},`);
+      current = `  ${item}`;
+    } else {
+      current = next;
+    }
+  }
+  lines.push(current);
+  return lines.join('\n');
+}
+
+function pushSections(blocks: SlackBlock[], text: string, maxBlocks: number): boolean {
+  let chunk = '';
+  let overflowed = false;
+  const flush = (): void => {
+    if (chunk === '') return;
+    if (blocks.length < maxBlocks) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: chunk } });
+    else overflowed = true;
+    chunk = '';
+  };
+  for (const raw of text.split('\n')) {
+    if (raw.length > MAX_BLOCK_TEXT) overflowed = true;
+    const line = raw.length > MAX_BLOCK_TEXT ? `${raw.slice(0, MAX_BLOCK_TEXT - 1)}…` : raw;
+    const next = chunk === '' ? line : `${chunk}\n${line}`;
+    if (next.length > MAX_BLOCK_TEXT) {
+      flush();
+      chunk = line;
+    } else chunk = next;
+  }
+  flush();
+  return overflowed;
+}
+
+/**
+ * PRD「メールの文面」に準拠した件名・本文プレビューを生成する。
+ * @param input 環境・顧客・対象月・ファイル一覧・想定期限・任意署名 @returns 件名と本文
+ */
+export function buildEmailPreview(
+  input: Pick<
+    PreviewMessageInput,
+    'appEnv' | 'customer' | 'targetMonth' | 'files' | 'previewEstimatedExpiresAt' | 'mailSignature'
+  >
+): EmailPreview {
+  const subject = `${input.appEnv === 'dev' ? '[DEV] ' : ''}請求書送付・VivaStack（${input.targetMonth.replace('-', '')}）`;
+  const contact = input.customer.contactName.trim() ? `${input.customer.contactName.trim()} 様` : 'ご担当者様';
+  const files = input.files.map(f => `・${f.fileName}\n  （承認・公開後に発行）`).join('\n');
+  const sig = input.mailSignature?.trim() ? input.mailSignature.trim() : '（署名は送信時に環境設定から挿入）';
+  const body = `${input.customer.companyName}
+${contact}
+
+いつもお世話になっております。
+株式会社VivaStackでございます。
+
+${jpYm(input.targetMonth)}分の請求書をご案内いたします。
+下記URLよりダウンロードをお願いいたします。
+
+${files}
+
+※有効期限：${jpDate(input.previewEstimatedExpiresAt)}まで（期限を過ぎた場合は再送をご依頼ください）
+※お手数ですが、期限内にダウンロードのうえ、貴社にて保存をお願いいたします
+
+ご査収のほどよろしくお願いいたします。
+
+${sig}`;
+  return { subject, body };
+}
+
+function formatFileLine(file: FilePreviewState): string {
+  const url = sanitizeDriveUrl(file.webViewLink);
+  const name = url ? `<${url}|${escapeMrkdwn(file.fileName)}>` : escapeMrkdwn(file.fileName);
+  const warnings: string[] = [];
+  if (file.lastSendStatus === 'SENT') {
+    const exp = file.shareExpiresAt ? ` / 期限: ${escapeMrkdwn(file.shareExpiresAt)}` : '';
+    warnings.push(
+      `  ⚠️ 送信済み（前回送信: ${escapeMrkdwn(file.lastSentAtJst ?? '不明')} / 共有状態: ${file.shareStatus ?? '不明'}${exp}）`
+    );
+  } else if (file.lastSendStatus === 'SEND_UNKNOWN') {
+    warnings.push(
+      '  ⚠️ 送信結果不明（送信済みの可能性があります。送信元 Gmail の「送信済み」を確認してから承認してください）'
+    );
+  }
+  if (file.shareStatus === 'REVOKE_FAILED') warnings.push('  🚨 前回の共有解除に失敗しています（REVOKE_FAILED）');
+  else if (file.shareStatus === 'PUBLIC' && file.lastSendStatus === null) warnings.push('  ⚠️ 共有状態: PUBLIC');
+  return [`• ${name}`, ...warnings].join('\n');
+}
+
+/**
+ * 承認・拒否ボタン付きの Slack プレビュー投稿ペイロードを生成する。
+ * 宛先・ファイル・警告・本文のいずれかが 3,000 文字 / 50 ブロック上限で欠落する場合は承認ボタンを出さず分割依頼案内へ切り替える。
+ * @param input プレビュー対象データ @returns Slack 投稿ペイロード
+ */
+export function buildPreviewMessage(input: PreviewMessageInput): SlackMessagePayload {
+  const email = buildEmailPreview(input);
+  const toLine = formatAddressLines('To', input.customer.toEmails.map(escapeMrkdwn));
+  const ccLine = formatAddressLines('CC', input.customer.ccEmails.map(escapeMrkdwn));
+  const contactName = input.customer.contactName.trim();
+  const contact = contactName ? `（${escapeMrkdwn(contactName)} 様）` : '';
+  const requester = SLACK_USER_ID_RE.test(input.requestedBy)
+    ? `<@${input.requestedBy}>`
+    : escapeMrkdwn(input.requestedBy);
+  const header = [
+    '*請求書送信の承認プレビュー*',
+    `申請者: ${requester}`,
+    `取引先: ${escapeMrkdwn(input.customer.companyName)}（\`${escapeInlineCode(input.customer.customerId)}\`）${contact}`,
+    `対象月: ${jpYm(input.targetMonth)}`,
+    toLine,
+    ccLine,
+    `共有解除予定日: ${escapeMrkdwn(input.previewEstimatedExpiresAt)}（*本日承認した場合の目安*。翌日以降に承認すると「承認日 + ${input.shareTtlDays}日」で再計算されます）`
+  ].join('\n');
+  const files = `*対象ファイル（${input.files.length} 件 / プレビュー時点では非公開のまま）*\n${input.files.map(formatFileLine).join('\n')}`;
+  const mail = `*メールプレビュー*\n件名: \`${escapeInlineCode(email.subject)}\`\n\`\`\`\n${escapeCodeBlock(email.body)}\n\`\`\``;
+  const maxContentBlocks = MAX_BLOCKS - 1;
+  const blocks: SlackBlock[] = [];
+  let overflowed = pushSections(blocks, header, maxContentBlocks);
+  overflowed = pushSections(blocks, files, maxContentBlocks) || overflowed;
+  if (blocks.length < maxContentBlocks) {
+    blocks.push({ type: 'divider' });
+    overflowed = pushSections(blocks, mail, maxContentBlocks) || overflowed;
+  } else {
+    overflowed = true;
+  }
+  if (overflowed) {
+    return {
+      text: '請求書送信のプレビューが表示上限を超えました',
+      blocks: [
+        {
+          type: 'section',
+          text: {
+            type: 'mrkdwn',
+            text: 'プレビュー内容が Slack の表示上限（3,000 文字 / 50 ブロック）を超えたため、内容を省略せず安全に表示できません。対象ファイルや依頼を分割して再度ご依頼ください。'
+          }
+        }
+      ]
+    };
+  }
+  const btn = (action_id: string, text: string, style: 'primary' | 'danger') =>
+    ({ type: 'button', action_id, text: { type: 'plain_text', text }, style, value: input.requestId }) as const;
+  blocks.push({
+    type: 'actions',
+    elements: [btn('approve_invoice', '承認して送信', 'primary'), btn('reject_invoice', '拒否', 'danger')]
+  });
+  return { text: '請求書送信の承認プレビューです', blocks };
+}
+
+function renderClarificationText(input: ClarificationInput): string {
+  switch (input.kind) {
+    case 'usage_guidance':
+      return '請求書送信ボットです。例: `@viva-worker 10月の請求書をCLSに送ってください` または `@viva-worker VS26-0731-01_CLS.pdf を送って` のようにご依頼ください。';
+    case 'request_too_long':
+      return `依頼文が長すぎます（${input.maxLength} 文字以内）。要点を短くして再度ご依頼ください。`;
+    case 'missing_customer':
+      return '取引先を特定できませんでした。会社名または請求先コードを含めて再度ご依頼ください。';
+    case 'missing_month':
+      return `${input.targetYear}年のどの月の請求書か指定してください（例: ${input.targetYear}年10月）。`;
+    case 'invalid_filename':
+      return [
+        `ファイル名が命名規則に合いません。正しい形式: \`${escapeInlineCode(input.expectedFormat)}\``,
+        ...sanitizeList(input.invalidTokens)
+      ].join('\n');
+    case 'inconsistent_filenames':
+      return '指定されたファイル名で取引先または対象月が揃っていません。同じ取引先・同じ月ごとに分けてご依頼ください。';
+    case 'conflict_with_filename':
+      return input.conflictReason === 'customer'
+        ? 'ファイル名の請求先コードと依頼文中の取引先が食い違っています。正しい取引先またはファイル名を指定してやり直してください。'
+        : 'ファイル名の年月と依頼文中の年・月が食い違っています。正しい年月またはファイル名を指定してやり直してください。';
+    case 'customer_not_found':
+      return '指定された取引先が顧客マスタに見つかりませんでした。会社名・別名・顧客マスタをご確認ください。';
+    case 'customer_ambiguous':
+      return '該当する取引先が複数見つかりました。正式社名または請求先コードで一意に指定してください。';
+    case 'customer_duplicate_id':
+      return `顧客マスタで顧客コード \`${escapeInlineCode(input.customerId)}\` が重複しています。顧客マスタを修正してください。`;
+    case 'customer_inactive':
+      return `取引先「${escapeMrkdwn(input.companyName)}」は無効（is_active=FALSE）のため送信できません。`;
+    case 'customer_invalid_emails':
+      return `取引先「${escapeMrkdwn(input.companyName)}」のメールアドレス設定（to_emails / cc_emails）に空欄または不正な形式があります。顧客マスタを修正してください。`;
+    case 'files_not_found':
+      return `${jpYm(input.targetMonth)}の請求書 PDF が Drive に見つかりませんでした。`;
+    case 'missing_files':
+      return ['指定されたファイルの一部が Drive に見つかりませんでした:', ...sanitizeList(input.missingFilenames)].join(
+        '\n'
+      );
+    case 'duplicate_conflict':
+      return [
+        '同じ日付・採番・請求先コードの PDF が複数見つかりました。送るファイル名を直接指定してやり直してください:',
+        ...sanitizeList(input.conflictingFilenames)
+      ].join('\n');
+    case 'prev_month_available':
+      return `当月分の請求書は見つかりませんでしたが、${escapeMrkdwn(input.companyName)} の前月（${jpYm(input.prevTargetMonth)}）に未送信の請求書があります。送る場合は「${jpYm(input.prevTargetMonth)}の請求書を${escapeMrkdwn(input.companyName)}に送って」のように月を指定してご依頼ください。`;
+    case 'prev_month_unknown_only':
+      return `当月分の請求書は見つかりませんでした。${escapeMrkdwn(input.companyName)} の前月（${jpYm(input.prevTargetMonth)}）には送信結果不明（SEND_UNKNOWN）のファイルがあります。送信元 Gmail の「送信済み」をご確認のうえ、必要な場合のみ月またはファイル名を指定してご依頼ください。`;
+    default: {
+      const _exhaustive: never = input;
+      return _exhaustive;
+    }
+  }
+}
+
+/** 聞き返し・案内・業務エラー用の Slack メッセージペイロードを生成する。@param input 案内種別 @returns Slack 投稿ペイロード */
+export function buildClarificationMessage(input: ClarificationInput): SlackMessagePayload {
+  const blocks: SlackBlock[] = [];
+  pushSections(blocks, renderClarificationText(input), MAX_BLOCKS);
+  return { text: '請求書送信依頼の確認事項があります', blocks: blocks.slice(0, MAX_BLOCKS) };
+}
+
+/** システムエラー時の非 PII 定型 Slack 通知ペイロードを生成する。@returns 定型エラー通知ペイロード */
+export const buildSystemErrorMessage = (): SlackMessagePayload => ({
+  text: '請求書送信の処理中にエラーが発生しました',
+  blocks: [
+    {
+      type: 'section',
+      text: { type: 'mrkdwn', text: '一時的なエラーにより処理を完了できませんでした。時間をおいて再度お試しください。' }
+    }
+  ]
+});
