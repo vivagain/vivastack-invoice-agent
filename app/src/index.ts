@@ -17,7 +17,7 @@ import { createCustomerSheetReader } from './services/sheets.ts';
 import { createSlackPoster } from './services/slack-poster.ts';
 import { createTaskEnqueuer } from './services/tasks.ts';
 import { createLogger, type Logger } from './utils/logger.ts';
-import { createOidcAuthMiddleware, verifyRuntimeProjectId } from './utils/oidc-auth.ts';
+import { createInternalOidcAuth, verifyRuntimeProjectId } from './utils/oidc-auth.ts';
 
 /**
  * 登録されたすべてのクリーンアップ関数を並列実行し、失敗したものがあればエラーログに記録する。
@@ -92,11 +92,7 @@ async function start(): Promise<void> {
     taskEnqueuer,
     logger: defaultLogger
   });
-  const oidcAuth = createOidcAuthMiddleware({
-    audience: config.serviceUrl,
-    allowedServiceAccount: config.tasksInvokerSaEmail,
-    logger: defaultLogger
-  });
+  const { oidcAuth, prepareOidcAuth } = createInternalOidcAuth(config, defaultLogger);
   const prepareHandler = createInternalPrepareHandler({
     allowedChannelId: config.allowedChannelId,
     prepareService,
@@ -109,7 +105,7 @@ async function start(): Promise<void> {
     app => {
       app.use(slackEventsRouter);
     },
-    { oidcAuth, prepareHandler }
+    { oidcAuth, prepareOidcAuth, prepareHandler }
   ).listen(config.port, error => {
     if (error) return exitOnCrash(error);
     defaultLogger.info('server.started', {

@@ -511,13 +511,13 @@ else
 fi
 curl --silent https://vivastack-invoice-dev-app-1089256227774.asia-northeast1.run.app/health
 curl --silent https://vivastack-invoice-dev-slack-1089256227774.asia-northeast1.run.app/health   # 受け口（作った後）
-#    違うときだけ：gh workflow run deploy-dev.yml --ref main（受け口も更新するのは、Phase 8 のスライス 3 の後）
+#    違うときだけ：gh workflow run deploy-dev.yml --ref main（本体と受け口の両方を、同じ commit のイメージに更新する）
 
 # 4. main の plan を再実行し、成功したら完了
 gh workflow run terraform-plan.yml --ref main
 ```
 
-受け口（`vivastack-invoice-dev-slack`）が見本のイメージの間は、`/health` が JSON でなく HTML（見本のページ）を返す。これは異常ではない。受け口のイメージに入れ替わった後（Phase 8 のスライス 3 の後）は、本体と同じ形の JSON を返す。
+受け口（`vivastack-invoice-dev-slack`）を Terraform で作ってから、Phase 8 のスライス 3 の PR のマージの後の最初のデプロイが成功するまでは、受け口は見本のイメージで、`/health` は JSON でなく HTML（見本のページ）を返す。これは異常ではない。そのデプロイが、受け口を本体と同じイメージ（`node src/receiver.ts`）に替え、同じ形の JSON（版は本体と同じ）を返すことを確かめる。
 
 ### 8-(d) 作成が途中で失敗したとき
 
@@ -585,7 +585,7 @@ gcloud run services describe vivastack-invoice-dev-app \
 
 1. 出力された ID を、`infra/envs/dev/main.tf` の `module "app"` の `alert_notification_channel` に書く（ID は秘密ではなく、アドレスを含まない）。書いた後に `terraform validate` が通る。
 2. 確認：`gcloud beta monitoring channels list --project vivastack-invoice-dev-518512 --format='value(name,type,displayName,enabled,verificationStatus)'`。`labels` は出さない。同じ表示名の通知先が 2 つ以上あれば、作り直したものなので、使わない方を消す（`gcloud beta monitoring channels delete <ID>`。[承認]）。
-3. 適用の後、`dev` で 2 つの組を、わざと起こして通知が届くことを確かめる（Phase 8 のタスク 6 の検証。どちらも [承認]）。通知は 30 分に 1 回までなので、2 つの間は 30 分以上あける。2 通目が届くことで、警告が開いたままでも次の通知が出ることも確かめられる。1 回ごとに、1 日 20 件の上限を 1 件使う。以下のコマンドは、まだ実行して確かめていない。
+3. 適用の後、`dev` で 2 つの組を、わざと起こして通知が届くことを確かめる（Phase 8 のタスク 6 の検証。どちらも [承認]）。通知は 30 分に 1 回までなので、2 つの間は 30 分以上あける。2 通目が届くことで、警告が開いたままでも次の通知が出ることも確かめられる。1 回ごとに、1 日 20 件の上限を 1 件使う。**警告を作った直後は、一致しても発火しないことがある**（2026-12-24 は、作成の 32 秒後の呼び出しでは発火せず、約 6 分後の同じ呼び出しで発火した）。作成から 5 分以上あけて起こす。発火したかは、Monitoring のアラートの一覧で確かめられる。
    - 2 つ目の組（Cloud Tasks から本体への、受け付けられない依頼）：本体の URL の `/internal/tasks/prepare` に、User-Agent を `Google-Cloud-Tasks` にした POST を、認証なしで送る。401 になり、処理は動かない。
 
      ```bash
@@ -787,7 +787,9 @@ done
 `app/` を変える PR を main にマージすると、`.github/workflows/deploy-dev.yml` が動く。文書・infra・フック・ワークフローだけの変更では動かない（イメージの中身は `app/` だけで決まるため）。`deploy.yml`・`deploy-dev.yml` を変えたときは、マージの後に手動実行（`gh workflow run deploy-dev.yml --ref main`）で確かめる。流れは次のとおり。
 
 1. `ci.yml` と同じ検査（`check`）。失敗したら、デプロイのジョブは動かない。
-2. `deploy.yml`（`@main`）：同じ環境へのデプロイが動いていれば、終わるのを待つ → 環境の選択 → commit が `origin/main` の祖先かの確認 → 鍵なし認証 → イメージを作って push（同じ commit のイメージがあれば、それを使う）→ Cloud Run の更新 → `/health` が、この commit の SHA を返すまで確かめる（5 秒おきに 12 回）。
+2. `deploy.yml`（`@main`）：同じ環境へのデプロイが動いていれば、終わるのを待つ → 環境の選択 → commit が `origin/main` の祖先かの確認 → 鍵なし認証 → イメージを作って push（同じ commit のイメージがあれば、それを使う）→ **本体**の Cloud Run の更新 → 本体の `/health` が、この commit の SHA を返すまで確かめる（5 秒おきに 12 回）→ **受け口**（同じイメージ。`--args=node,src/receiver.ts`）の更新 → 受け口の `/health` の確認（同じ確かめ方）。本体の確認に失敗すると、受け口は更新されない。受け口が先に新しくなって、古い本体がその依頼を捨てることを避けるため。
+
+   2 つの確認は、同じ処理（`deploy.yml` のステップが一時的なスクリプトに書き、2 回呼ぶ）である。別のファイルや composite action にしないのは、呼び出し元の commit のものが動くのを避けるため（信頼の境界）。
 
 Terraform は、イメージと `gcloud` が書く項目の差分を無視する（`ignore_changes`）。インフラは Terraform が、イメージの版はこのワークフローが替える。
 
@@ -813,10 +815,15 @@ Terraform は、イメージと `gcloud` が書く項目の差分を無視する
 | 検査（`check`） | 前の版 | なし | revert か修正の PR |
 | 環境の選択・main の commit の確認・認証 | 前の版 | なし | 設定・起動した ref・適用の状態を確かめる |
 | イメージの作成・push | 前の版 | イメージが残ることがある | 再実行（同じ SHA のイメージがあれば、それを使う） |
-| Cloud Run の更新（新しい版が起動しない） | 前の版 | 起動しないリビジョン。サービスの設定は新しいイメージを指したままなので、**このまま `terraform apply` をしない** | revert か修正の PR。設定が足りないなら、適用してから再実行 |
-| 新しい版の確認 | 新しい版か、確かめられない | 新しいリビジョン | `/health` とログを確かめる。壊れていれば、前に成功した実行の `deploy` のジョブだけを再実行し（下）、revert の PR |
+| 本体の Cloud Run の更新（新しい版が起動しない） | 前の版（本体・受け口とも） | 起動しないリビジョン。サービスの設定は新しいイメージを指したままなので、**このまま `terraform apply` をしない** | revert か修正の PR。設定が足りないなら、適用してから再実行 |
+| 本体の版の確認 | 新しい本体か、確かめられない。受け口は前の版のまま（更新されない） | 新しいリビジョン | `/health` とログを確かめる。壊れていれば、前に成功した実行の `deploy` のジョブだけを再実行し（下）、revert の PR |
+| 受け口の Cloud Run の更新（新しい版が起動しない） | 新しい本体と、前の受け口（最初のデプロイでは見本のイメージ）。**本体だけが新しい** | 起動しない受け口のリビジョン。サービスの設定は新しいイメージを指したまま（**`terraform apply` をしない**） | 本体が新旧のペイロードを受ける規則を守っていれば、前の受け口は動き続ける。受け口のログで原因を確かめ、修正の PR（か、一時的な失敗なら `deploy` のジョブだけの再実行）。**Slack の向き先を受け口に替えた後は、受け口が止まっていないか、すぐ確かめる** |
+| 受け口の版の確認 | 新しい本体と、新しい受け口か確かめられない。**本体だけが新しい**かもしれない | 新しい受け口のリビジョン | 受け口の `/health` とログを確かめる。版が違うだけなら、`deploy` のジョブだけの再実行（2 つのサービスが同じ commit にそろう） |
 
+- **本体だけが新しい状態**（受け口の更新・確認の失敗）で、本体の検査が受け口の依頼を捨てないのは、ペイロードを変えるときの規則を守っているときだけである。本体が新旧の両方を受ける PR を先に出し、受け口は次の PR で変える。**戻すときは、受け口 → 本体の順**（受け口の変更の revert を先にデプロイし、その後で本体）にする。
+- 2 つのサービスは、同じ commit のイメージで更新される。`deploy` のジョブだけを再実行すると、本体 → 受け口の順に、2 つが同じ版にそろう（途中で止まっていた場合の復旧にも使える）。前の版に戻す再実行は本体を先に替えるので、受け口のペイロードが前の版と違うときは、その数分間の依頼を、前の本体が捨てることがある（`prepare.invalid_payload` の警告。再メンションで直る）。ペイロードを変えた版から戻すときは、上の順番（受け口 → 本体）を、PR で 1 つずつデプロイして守る。
 - 再実行（前の版に戻す）は応急処置である。前に成功した実行を開き、**`deploy` のジョブだけ**を再実行する。Actions の画面の「Re-run jobs」から `deploy` を選ぶか、`gh run rerun --job <job の ID>` を使う。ID は `gh run view <実行の ID> --json jobs --jq '.jobs[] | {name, databaseId}'` で得る `deploy` の `databaseId` である（ブラウザーの URL にある番号では 404 になる）。`check` は動かない。「Re-run all jobs」（すべてのジョブの再実行）だと `check` も動くので使わない。元の実行から 30 日以内だけできる。`deploy.yml` は、元の実行のときの版が使われる。**ジョブだけの再実行で、前の版に戻ることは、実機では未確認である。** main と稼働中の版が違うままになるので、戻した後に、続けて revert か修正の PR を出す。トラフィックや版を `gcloud` で手で変えない。
+- **スライス 3（本体が `…-intake` を受ける版）のマージより前の実行は、再実行しない。** その実行の `deploy.yml` は、本体だけを、`…-intake` を知らない版に戻す。Slack の向き先を受け口に替えた後は、受け口の依頼がすべて 403 になる。
 - ワークフローのファイル名を変えると、認証を通らなくなる（GCP の条件がファイル名を見ている）。
 
 ### `prod`（Phase 7 から）

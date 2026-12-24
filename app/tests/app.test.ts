@@ -4,7 +4,7 @@ import type { LoginTicket } from 'google-auth-library';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createApp, type InternalAppRoutes } from '../src/app.ts';
 import { createInternalPrepareHandler } from '../src/handlers/internal-prepare.ts';
-import { createOidcAuthMiddleware } from '../src/utils/oidc-auth.ts';
+import { createInternalOidcAuth } from '../src/utils/oidc-auth.ts';
 import { createCapturingLogger } from './helpers.ts';
 
 const servers: ReturnType<Express['listen']>[] = [];
@@ -233,33 +233,43 @@ describe('/internal/* protection and routing', () => {
   const ALLOWED_SA = 'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com';
   const VALID_JWT = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl';
 
-  async function serveWithInternal() {
+  const INTAKE_SA = 'vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com';
+  const OTHER_SA = 'vivastack-invoice-dev-other@vivastack-invoice-dev-000001.iam.gserviceaccount.com';
+  const INTAKE_JWT = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiI0NTYifQ.c2lnbmF0dXJl';
+  const OTHER_JWT = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiI3ODkifQ.c2lnbmF0dXJl';
+  const EMAIL_OF_TOKEN: Readonly<Record<string, string>> = {
+    [VALID_JWT]: ALLOWED_SA,
+    [INTAKE_JWT]: INTAKE_SA,
+    [OTHER_JWT]: OTHER_SA
+  };
+
+  async function serveWithInternal(addRoutes?: (app: Express) => void) {
     const { logger, lines } = createCapturingLogger();
-    const oidcAuth = createOidcAuthMiddleware({
-      audience: AUDIENCE,
-      allowedServiceAccount: ALLOWED_SA,
-      logger,
-      verifier: {
-        verifyIdToken: async ({ idToken }) => {
-          if (idToken !== VALID_JWT) throw new Error('invalid token');
-          return {
-            getPayload: () => ({ email: ALLOWED_SA, email_verified: true })
-          } as LoginTicket;
-        }
+    const verifier = {
+      verifyIdToken: async ({ idToken }: { idToken: string }) => {
+        const email = EMAIL_OF_TOKEN[idToken];
+        if (email === undefined) throw new Error('invalid token');
+        return { getPayload: () => ({ email, email_verified: true }) } as LoginTicket;
       }
-    });
+    };
+    const { oidcAuth, prepareOidcAuth } = createInternalOidcAuth(
+      { serviceUrl: AUDIENCE, tasksInvokerSaEmail: ALLOWED_SA, tasksIntakeSaEmail: INTAKE_SA },
+      logger,
+      verifier
+    );
+    const handlePrepareTask = vi.fn(async () => ({ httpStatus: 200, status: 'accepted' }) as const);
     const prepareHandler = createInternalPrepareHandler({
       allowedChannelId: 'C0000001',
-      prepareService: { handlePrepareTask: async () => ({ httpStatus: 200, status: 'accepted' }) },
+      prepareService: { handlePrepareTask },
       logger
     });
-    const app = createApp(logger, VERSION, undefined, { oidcAuth, prepareHandler });
+    const app = createApp(logger, VERSION, addRoutes, { oidcAuth, prepareOidcAuth, prepareHandler });
     const server = await new Promise<ReturnType<Express['listen']>>(resolve => {
       const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
     });
     servers.push(server);
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    return { base, lines };
+    return { base, lines, handlePrepareTask };
   }
 
   test('denies /internal/tasks/prepare by default even when internal routes are omitted', async () => {
@@ -383,5 +393,120 @@ describe('/internal/* protection and routing', () => {
     });
     expect(validRes.status).toBe(200);
     expect(await validRes.json()).toEqual({ status: 'accepted' });
+  });
+
+  describe('which account may call which /internal/* route', () => {
+    const PREPARE_BODY = JSON.stringify({
+      eventId: 'Ev123',
+      channelId: 'C0000001',
+      threadTs: '1700000000.000100',
+      messageTs: '1700000000.000200',
+      requestedBy: 'U0000001',
+      text: 'send invoice'
+    });
+    const call = (base: string, path: string, token: string | undefined, method = 'POST') =>
+      fetch(`${base}${path}`, {
+        method,
+        headers: {
+          connection: 'close',
+          'content-type': 'application/json',
+          ...(token !== undefined && { authorization: `Bearer ${token}` })
+        },
+        ...(method === 'POST' || method === 'PUT' ? { body: PREPARE_BODY } : {})
+      });
+
+    test('lets the intake account call /internal/tasks/prepare, and the tasks account too', async () => {
+      const { base, handlePrepareTask } = await serveWithInternal();
+
+      expect((await call(base, '/internal/tasks/prepare', INTAKE_JWT)).status).toBe(200);
+      expect((await call(base, '/internal/tasks/prepare', VALID_JWT)).status).toBe(200);
+      expect(handlePrepareTask).toHaveBeenCalledTimes(2);
+    });
+
+    test('rejects an account that is on neither list with 403 and a missing token with 401', async () => {
+      const { base, handlePrepareTask } = await serveWithInternal();
+
+      expect((await call(base, '/internal/tasks/prepare', OTHER_JWT)).status).toBe(403);
+      expect((await call(base, '/internal/tasks/prepare', undefined)).status).toBe(401);
+      expect((await call(base, '/internal/tasks/prepare', 'bad.token.here')).status).toBe(401);
+      expect(handlePrepareTask).not.toHaveBeenCalled();
+    });
+
+    // 受け口のアカウントが prepare 以外に届かないこと。許可は、パスを比べず、ルートごとに付けた認証で決める。
+    // `/internal` の下は、…-intake に 403（既定の認証）、…-tasks に 404 か 200。`/internal` の外は、どちらにも 404
+    test.each([
+      ['an unknown route', 'POST', '/internal/unknown', 403, 404],
+      ['a route that is added later below prepare', 'POST', '/internal/tasks/prepare/send', 403, 404],
+      ['a trailing slash', 'POST', '/internal/tasks/prepare/', 403, 404],
+      ['another case', 'POST', '/internal/tasks/PREPARE', 403, 404],
+      ['another case of the prefix', 'POST', '/INTERNAL/tasks/prepare', 403, 404],
+      ['a double slash in the middle', 'POST', '/internal//tasks/prepare', 403, 404],
+      ['a double slash at the start', 'POST', '//internal/tasks/prepare', 404, 404],
+      ['a percent-encoded letter', 'POST', '/internal/tasks/%70repare', 403, 404],
+      ['a percent-encoded prefix', 'POST', '/%69nternal/tasks/prepare', 404, 404],
+      ['a route registered by addRoutes', 'POST', '/internal/custom', 403, 200],
+      ['the GET method', 'GET', '/internal/tasks/prepare', 403, 404],
+      ['the PUT method', 'PUT', '/internal/tasks/prepare', 403, 404],
+      ['the DELETE method', 'DELETE', '/internal/tasks/prepare', 403, 404],
+      ['the PATCH method', 'PATCH', '/internal/tasks/prepare', 403, 404],
+      ['the HEAD method', 'HEAD', '/internal/tasks/prepare', 403, 404]
+    ])(
+      'answers the intake account with its own status on %s (%s %s)',
+      async (_name, method, path, intakeStatus, tasksStatus) => {
+        const custom = vi.fn((_req, res) => {
+          res.json({ ok: true });
+        });
+        const { base, handlePrepareTask } = await serveWithInternal(app => {
+          app.post('/internal/custom', custom);
+        });
+
+        const intake = await call(base, path, INTAKE_JWT, method);
+
+        expect(intake.status).toBe(intakeStatus);
+        expect(handlePrepareTask).not.toHaveBeenCalled();
+        expect(custom).not.toHaveBeenCalled();
+        // HEAD の応答には本文がない
+        if (intakeStatus === 403 && method !== 'HEAD') expect(await intake.json()).toEqual({ error: 'forbidden' });
+        expect((await call(base, path, VALID_JWT, method)).status).toBe(tasksStatus);
+      }
+    );
+
+    // Express は、OPTIONS に、一致したルートのメソッドを自分で答える。POST 以外はルーターを抜けて既定の認証に進むので、認証が先に行われる
+    test('checks the account before it answers OPTIONS on /internal/tasks/prepare', async () => {
+      const { base, handlePrepareTask } = await serveWithInternal();
+
+      expect((await call(base, '/internal/tasks/prepare', undefined, 'OPTIONS')).status).toBe(401);
+      expect((await call(base, '/internal/tasks/prepare', INTAKE_JWT, 'OPTIONS')).status).toBe(403);
+      expect((await call(base, '/internal/tasks/prepare', OTHER_JWT, 'OPTIONS')).status).toBe(403);
+      expect((await call(base, '/internal/tasks/prepare', VALID_JWT, 'OPTIONS')).status).toBe(404);
+      expect(handlePrepareTask).not.toHaveBeenCalled();
+    });
+
+    test('still sends other routes of /internal to the tasks account only, and 401 without a token', async () => {
+      const custom = vi.fn((_req, res) => {
+        res.json({ ok: true });
+      });
+      const { base } = await serveWithInternal(app => {
+        app.post('/internal/custom', custom);
+      });
+
+      expect((await call(base, '/internal/custom', VALID_JWT)).status).toBe(200);
+      expect((await call(base, '/internal/custom', OTHER_JWT)).status).toBe(403);
+      expect((await call(base, '/internal/custom', undefined)).status).toBe(401);
+      expect(custom).toHaveBeenCalledTimes(1);
+    });
+
+    test('checks the account of the prepare route before it reads the body', async () => {
+      const { base, handlePrepareTask } = await serveWithInternal();
+
+      const response = await fetch(`${base}/internal/tasks/prepare`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${OTHER_JWT}`, 'content-type': 'application/json', connection: 'close' },
+        body: '{invalid-json'
+      });
+
+      expect(response.status).toBe(403);
+      expect(handlePrepareTask).not.toHaveBeenCalled();
+    });
   });
 });

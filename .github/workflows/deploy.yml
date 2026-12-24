@@ -4,6 +4,8 @@ name: Deploy
 # deploy-dev.yml and deploy-prod.yml call this file as it is on main (@main), and GCP accepts no other
 # version. The callers can be edited on a branch or a tag, so nothing here trusts their input:
 # `environment` only selects a fixed target, and the commit is always the one that started the run.
+# For the same reason the version check is written in this file (as a script made by a step), not in another
+# file or a composite action: those would be taken from the commit that started the run.
 "on":
   workflow_call:
     inputs:
@@ -97,23 +99,42 @@ jobs:
           fi
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "IMAGE=$repository@$digest" >> "$GITHUB_ENV"
-      - name: Deploy the image
+      # Written by a step and run by the steps below, so that the app and the receiver are checked in the same way
+      - name: Define the version check
         run: |
-          gcloud run services update "$NAME-app" --image "$IMAGE" \
-            --project "$PROJECT_ID" --region "$REGION" --quiet
-      - name: Check that the new version answers
-        run: |
-          url="https://$NAME-app-$PROJECT_NUMBER.$REGION.run.app/health"
+          cat > "$RUNNER_TEMP/wait-for-version.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          # Waits until the service answers /health with the version of this commit (12 tries, 5 seconds apart)
+          set -euo pipefail
+          service=$1
+          url="https://$service-$PROJECT_NUMBER.$REGION.run.app/health"
           version=
           for _ in $(seq 12); do
-            # Print the version only, and only when it looks like one
+            # Print the version only, and only when it looks like one. A body that is not JSON (the sample
+            # image of a new receiver answers with HTML) makes jq fail, and the check goes on.
             version=$(curl --fail --silent --max-time 10 "$url" | jq --raw-output .version) || version=
             [[ "$version" =~ ^[0-9a-f]{40}$ ]] || version=
             if [ "$version" = "$GITHUB_SHA" ]; then
-              echo "$NAME-app answers with version $version" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "$service answers with version $version" | tee -a "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             sleep 5
           done
-          echo "::error::Expected version $GITHUB_SHA, but the service answered with '${version:-unknown}'."
+          echo "::error::$service: expected version $GITHUB_SHA, but it answered with '${version:-unknown}'."
           exit 1
+          SCRIPT
+      # The app goes first. If it does not answer with the new version, the receiver is not updated
+      # (a step does not run after a failed step), so the receiver never sends tasks that the old app drops.
+      - name: Deploy the app
+        run: |
+          gcloud run services update "$NAME-app" --image "$IMAGE" \
+            --project "$PROJECT_ID" --region "$REGION" --quiet
+      - name: Check that the new app answers
+        run: bash "$RUNNER_TEMP/wait-for-version.sh" "$NAME-app"
+      # The receiver runs the same image as the app, started from another file
+      - name: Deploy the Slack receiver
+        run: |
+          gcloud run services update "$NAME-slack" --image "$IMAGE" --args=node,src/receiver.ts \
+            --project "$PROJECT_ID" --region "$REGION" --quiet
+      - name: Check that the new Slack receiver answers
+        run: bash "$RUNNER_TEMP/wait-for-version.sh" "$NAME-slack"
