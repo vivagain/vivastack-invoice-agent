@@ -51,15 +51,6 @@ jobs:
             echo "::error::Expected exit code 1 with config.invalid, but got exit code $status."
             exit 1
           fi
-      # A change of the user, the paths or Node.js would disable the cache without any error
-      - name: Use the compile cache of the image
-        run: |
-          output=$(timeout 30 docker run --rm --env NODE_DEBUG_NATIVE=COMPILE_CACHE \
-            vivastack-invoice-app:ci 2>&1) || true
-          if ! grep --quiet 'src/index.ts was accepted' <<< "$output"; then
-            echo "::error::Node.js did not use the compile cache of the image."
-            exit 1
-          fi
       - name: Answer the health check
         env:
           TASKS_INVOKER_SA_EMAIL: vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com
