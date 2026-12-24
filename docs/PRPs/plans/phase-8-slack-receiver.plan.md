@@ -54,7 +54,7 @@ Slack ─→ 受け口（vivastack-invoice-{env}-slack） ─→ Cloud Tasks ─
 | 時間切れになったが、タスクは作られていた | タスクあり、500 | 再送が `ALREADY_EXISTS` で 200 になる。処理は 1 回 |
 | 本体が、再試行の上限（5 回かつ 20 分）まで失敗した | 本体のログだけ | 警告で気づいて再メンション |
 | 受け口と本体の形が食い違い、本体が依頼を捨てた | `prepare.invalid_payload`（ERROR） | 警告で気づき、版をそろえて再メンション |
-| 署名の鍵が食い違った | 401 と `slack.signature_rejected`（WARNING） | 切り替えのときは、Request URL の検証の失敗で分かる。その後は、警告の対象にする |
+| 署名の鍵が食い違った | 401 と `slack.signature_rejected`（WARNING） | 切り替えのときは、Request URL の検証の失敗で分かる。その後は警告の対象にせず、依頼しても返事がないことで依頼した人が気づく。鍵を直して再メンション |
 | デプロイで、本体だけが新しくなった | 新しい本体と古い受け口 | 上の規則を守っていれば動く。デプロイを再実行する |
 
 ## スライス
@@ -83,7 +83,7 @@ Slack ─→ 受け口（vivastack-invoice-{env}-slack） ─→ Cloud Tasks ─
 | 3 | 1 | 受け口のサーバー・設定・組み立て・エントリーポイント。読み込むファイルの数の上限（160）と、重いライブラリがないことを確かめる | `app/src/receiver/`、`app/src/config/receiver-env.ts`、`app/src/receiver.ts` | `tests/receiver/`、`tests/config/receiver-env.test.ts` |
 | 4 | 1 | CI で、同じイメージが受け口として起動し、署名なしを 401 で断ることを確かめる | `.github/workflows/ci.yml` | CI の成功 |
 | 5 | 2 | 受け口のサービスと 2 つのアカウント。設定は本体にならう（`invoker_iam_disabled`・`ingress`・`deletion_protection`・`cpu_idle`・最小 0・最大 2・CPU の増強・1 秒間隔の確認・秘密の値の権限への `depends_on`）。`SERVICE_URL` は本体の URL、秘密の値は `SLACK_SIGNING_SECRET` だけで、版は本体と同じ変数を使う。最初は見本のイメージなので `args` は書かず、`image` と同じく `ignore_changes` に入れる。デプロイ用アカウントには、このサービスだけの `run.developer` と、`…-slack` だけの `serviceAccountUser` を付ける。本体に `TASKS_INTAKE_SA_EMAIL` を足す（今の本体は読まない）。`infra/README.md` の 8（稼働中のイメージの確認・復旧）を 2 つのサービスに直す | `infra/modules/gcp-app/` | モジュールのテストで、受け口の環境変数と権限の一覧を固定する。`plan`、適用後の差分なし |
-| 6 | 2 | 警告。両方のサービスの ERROR のログ、`/internal/tasks/prepare` の 2xx 以外、署名の拒否を対象にする。署名の拒否は、外からの探りでも起きるので、1 件ごとではなく、一定の時間の件数がしきい値を超えたときだけ知らせる。料金は、2027-09 以降に 1 件あたり月 0.35 ドル以下の見込みなので、条件の数を抑える | `infra/modules/gcp-app/` | `dev` でわざと失敗させ、通知が届くこと |
+| 6 | 2 | 警告。料金を抑えるため、条件はログの一致の 1 つだけにする。1 つのフィルタで、両方のサービスの ERROR 以上のログと、`/internal/tasks/prepare` の 2xx 以外のリクエストログを対象にする。再試行のたびに通知が続かないよう、通知の間隔に下限を付ける。署名の拒否（WARNING）は対象にしない。料金は、早くても 2027-09-01 から、1 環境で月 0.35 ドルの見込み（ログの一致の条件は、読み取った点の料金がかからない） | `infra/modules/gcp-app/` | モジュールのテストで、条件が 1 つであることを固定する。`dev` で、ERROR のログと `prepare` の 2xx 以外をそれぞれわざと起こし、どちらも通知が届くこと |
 | 7 | 3 | 本体の OIDC の検査を、パスごとの許可アカウントにする。`/internal/tasks/prepare` は `…-tasks` と `…-intake`、ほかは `…-tasks` だけ | `app/src/utils/oidc-auth.ts`、`app/src/app.ts`、`app/src/config/env.ts`、`app/tests/helpers.ts`、`.github/workflows/ci.yml` | `…-intake` で `prepare` 以外を呼ぶと 403 |
 | 8 | 3 | `deploy.yml` を「本体の更新 → 本体の版の確認 → 受け口の更新（`--args=node,src/receiver.ts`）→ 受け口の版の確認」にする。本体の確認に失敗したら、受け口に進まない。`infra/README.md` の 10 の失敗の表に、片方だけ更新された場合を足す | `.github/workflows/deploy.yml` | `deploy-dev.yml` の成功 |
 | 9 | 4 | 停止した状態の測定（上の「切り替えの判断」） | レポート | 最大が 2.7 秒未満 |
@@ -153,5 +153,7 @@ yamllint . && markdownlint-cli2 "**/*.md" "#**/node_modules"    # すべて
 | P-13 | MEDIUM | 本体を非公開にする時期が決まっていない | 直す | NOT Building と PRD の Phase 7 |
 | P-14 | MEDIUM | 本体に届く前に打ち切られたタスクは、再送が 409 で「成功」になり、消える | 直す | 警告で気づく（タスク 6）。再開は再メンション |
 | P-15 | LOW | 接続を閉じる処理、受入の条件の分け方、URL の検証の時間切れ、上限のテスト、秘密の値の範囲の固定、キューに残る依頼文 | 直す | タスク 3・5・10・11、受入の条件、リスク |
+
+レビューの後の変更（2026-12-24、ユーザーの判断）：警告の条件を 3 つから 1 つにまとめ、署名の拒否を対象から外した（タスク 6）。条件ごとに料金がかかるためである。外からの探りには、警告では気づけない。
 
 確かめて問題がなかったこと：切り替えの途中に新旧の両方へ届いても、同じキューと同じタスク名なので二重にならない。`plan` 用のアカウントは、受け口のサービスだけなら権限の追加が要らない（警告のリソースを足すときは要る）。
