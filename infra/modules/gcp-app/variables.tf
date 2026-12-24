@@ -49,7 +49,7 @@ variable "approver_user_ids" {
 variable "invoice_file_prefixes" {
   description = "Accepted prefixes of invoice file names."
   type        = list(string)
-  default     = ["VS", "VG"]
+  default     = ["VS"]
 
   # The same rule as INVOICE_FILE_PREFIXES in app/src/config/env.ts.
   validation {
