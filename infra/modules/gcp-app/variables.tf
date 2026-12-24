@@ -165,3 +165,15 @@ variable "spreadsheet_id_version" {
     error_message = "spreadsheet_id_version must be a version number (not \"latest\")."
   }
 }
+
+variable "keep_warm_schedule" {
+  description = "Cron schedule (Asia/Tokyo) of the calls that keep the service from stopping. Null turns them off."
+  type        = string
+  nullable    = true
+  default     = "*/10 8-19 * * 1-5"
+
+  validation {
+    condition     = var.keep_warm_schedule == null || can(regex("^[0-9*/,-]+( [0-9*/,-]+){4}$", var.keep_warm_schedule))
+    error_message = "keep_warm_schedule must have five cron fields, or be null."
+  }
+}

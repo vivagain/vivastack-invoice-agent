@@ -25,6 +25,7 @@ resource "google_project_iam_custom_role" "plan" {
   permissions = [
     "artifactregistry.repositories.get",
     "artifactregistry.repositories.getIamPolicy",
+    "cloudscheduler.jobs.get",
     "cloudtasks.queues.get",
     "cloudtasks.queues.getIamPolicy",
     "datastore.databases.get",
