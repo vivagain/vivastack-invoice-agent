@@ -65,12 +65,12 @@ Slack ─→ 受け口（vivastack-invoice-{env}-slack） ─→ Cloud Tasks ─
 | 2 | 受け口のサービス・アカウント・権限・警告（infra） | 5・6 | 約 250 行・5 ファイル | なし | `feat/phase-8-s2` | complete | #37 |
 | 3 | 本体の、アカウントごとの許可。両方のサービスへのデプロイ | 7・8 | 約 100 行・5 ファイル | なし | `feat/phase-8-s3` | complete | #38 |
 | 4 | 停止した状態の測定と、Slack の向き先の切り替え、受入 | 9・10 | 約 5 行・1 ファイル | **切り替わる** | `feat/phase-8-s4` | complete | #41 |
-| 5 | 本体から `/slack/events` と Bolt を外す（コードだけ） | 11 | 約 400 行の削除 | なし | `feat/phase-8-s5` | pending | - |
+| 5 | 本体から `/slack/events` と Bolt を外す（コードだけ） | 11 | 約 600 行の削除・約 9 ファイル | なし | `feat/phase-8-s5` | complete | #44 |
 | 6 | 使わなくなった権限・環境変数・日中の呼び出しを外す。届けられなかったタスクを警告に足す（infra だけ） | 12 | 約 60 行・5 ファイル | なし | `feat/phase-8-s6` | pending | - |
 
 - **切り替えの判断（スライス 4）**：停止した状態で、署名付きのメンションを受け口に直接送り、投入までの応答を 5 回以上測る。最大が 2.7 秒未満なら切り替える。毎回、`server.started` のログで、停止からの起動だったことを確かめる。`/health` の時間では判断しない（トークンの取得と、Cloud Tasks への最初の接続が入らないため）。
 - **収まらなかったとき**：次の順に試し、そのつど測る。① Zod・pino を受け口から外すか、1 つのファイルにまとめる ② 日中の呼び出しの向き先を受け口に変える ③ 時間外の扱いを、料金と一緒にユーザーに諮る。
-- **戻し方**：スライス 5 までは本体の `/slack/events` が残るので、Request URL を戻すだけで元に戻る。スライス 5 は、切り替えから 1 日以上、エラーと、本体の `/slack/events` への到着がないことを確かめてから始める。
+- **戻し方**：スライス 5 までは本体の `/slack/events` が残るので、Request URL を戻すだけで元に戻る。スライス 5 は、エラーと、本体の `/slack/events` への到着がないことを確かめてから**マージする**。はじめは切り替えから 1 日以上待つとしていたが、2026-12-25 にユーザーが約 4 時間に短縮した（`dev` に届くのはほぼテストの依頼だけで、待っても情報が増えにくいため。06:41 UTC までに、受け口は 6 件すべて 200、停止した状態からの応答は最大 2.4 秒、本体の `/slack/events` への到着と WARNING 以上のログは 0 件）。
 - **人の作業**：Slack の管理画面で Request URL を変えること（1 回）。
 - **了承が必要なこと**：スライス 2 と 6 の `terraform apply`。スライス 4 の測定で、署名の鍵を使うこと（表示せず、コマンドの中だけで使う）。
 
@@ -88,8 +88,40 @@ Slack ─→ 受け口（vivastack-invoice-{env}-slack） ─→ Cloud Tasks ─
 | 8 | 3 | `deploy.yml` を「本体の更新 → 本体の版の確認 → 受け口の更新（`--args=node,src/receiver.ts`）→ 受け口の版の確認」にする。本体の確認に失敗したら、受け口に進まない。`infra/README.md` の 10 の失敗の表に、片方だけ更新された場合を足す | `.github/workflows/deploy.yml` | `deploy-dev.yml` の成功 |
 | 9 | 4 | 停止した状態の測定（上の「切り替えの判断」） | レポート | 最大が 2.7 秒未満 |
 | 10 | 4 | manifest と Slack の管理画面の Request URL を変え、受入の条件を `dev` で確かめる。保存の直前に受け口の `/health` を呼び、起動しておく | `slack/manifest.dev.yaml` | 受入の条件 |
-| 11 | 5 | 本体から `/slack/events`・Bolt・`claimSlackEvent` などのリース・署名の鍵の設定を外す。Firestore の接続を閉じる処理は `eventStore` から移す | `app/src/` | 全テスト、`dev` での依頼 1 件 |
+| 11 | 5 | 本体から `/slack/events`・Bolt・`claimSlackEvent` などのリース・署名の鍵の設定を外す。Firestore の接続を閉じる処理は `eventStore` から移す。詳しくは下の「タスク 11 の詳細」 | `app/src/`・`app/tests/`・`app/package.json`・`ci.yml`・`infra/README.md`・`AGENTS.md` | 全テスト、`dev` での依頼 1 件 |
 | 12 | 6 | 本体から、署名の鍵・キューへの投入・`…-tasks` の使用の権限と、不要な環境変数を外す（Phase 5 で本体が投入するなら、残す理由を書く）。3 秒に収まっていれば `keep_warm_schedule` を `null` にする。キューのログを有効にし、本体に届けられなかった試行（`cloud_tasks_queue` のこのキューの `attemptResponseLog.status` があり、`OK` でないもの。`!=` だけだと、この項目のないログにも一致しうる）を、警告の 1 つの条件に足す（スライス 2 のレビューの R1-5。条件の数は増やさない）。成功した試行では鳴らず、わざと失敗させると鳴ることを `dev` で確かめる。`infra/README.md` の 8-(a) の、日中の呼び出しの説明も直す | `infra/modules/gcp-app/`、`infra/envs/dev/` | `plan`、適用後の差分なし |
+
+### タスク 11 の詳細
+
+**外すもの**
+
+- `app/src/handlers/slack-events.ts` と `app/src/services/tasks.ts`（ファイルごと）、それぞれのテスト
+- `app/src/services/firestore.ts` の `EventStore`・`createEventStore`・`ClaimSlackEventResult` と、それだけが使う定数・関数。`EventStoreOptions` はほかのストアも使うので、残して `FirestoreStoreOptions` に改名する
+- `app/src/index.ts` の結線。終了のときは `db.terminate()` を閉じる（今の `eventStore.close()` の代わり）
+- `app/src/config/env.ts` の本体の `SLACK_SIGNING_SECRET` と `CLOUD_TASKS_QUEUE`。受け口（`config/receiver-env.ts`）には残す。キューの設定は、はじめ「残すもの」に入れていたが、レビューで外すほうに直した（R1-2。Phase 5 が使うのは送信専用の `CLOUD_TASKS_SEND_QUEUE` で、必須のまま残すと、スライス 6 で環境変数を外したときに本体が起動しない）
+- `app/package.json` の `@slack/bolt` と `@google-cloud/tasks`（`pnpm-lock.yaml` も `pnpm remove` で更新する。ほかの依存の版は動かさない）
+- `app/.env.example` と `ci.yml` の、本体の起動の `SLACK_SIGNING_SECRET` と `CLOUD_TASKS_QUEUE`（受け口の起動のほうは残す）
+
+**残すもの**
+
+- `claimPrepare`・`postAttempted` と、`slack_events` コレクション（プレビューの二重投稿を防ぐ）。古い入口が作った `status` などの項目がある文書も、`claimPrepare` が今と同じに扱う
+- `GCP_REGION`・`SERVICE_URL`・`TASKS_INVOKER_SA_EMAIL` の設定（Phase 5 の投入と、`/internal` の認証が使う）
+- `createApp` の `addRoutes`（Phase 5 のルートの追加で使う。`/internal` の既定拒否のテストもこれを使う）
+- `infra/` の Terraform（権限と環境変数はスライス 6）。本体に残る `SLACK_SIGNING_SECRET`・`CLOUD_TASKS_QUEUE` の環境変数は、本体が読まないだけで害はない
+
+**テスト（先に書く）**
+
+- `SLACK_SIGNING_SECRET` がなくても、本体の設定を読み込める。受け口では、ないと `ConfigError` になる
+- 本体のエントリーポイントが読み込むファイルに、`@slack/bolt` と `@google-cloud/tasks` がない（`tests/receiver/startup.test.ts` のやり方にならう）
+- 実際に起動した本体の `POST /slack/events` が 404 を返す。SIGTERM で終わる（既存のテストがあれば、それに足す）
+- 消すテストのうち、`parseAppMentionEvent`・署名のヘッダ・投入のように、受け口でも要る振る舞いが、受け口か `domain` のテストで確かめられていることを、消す前に突き合わせる。なければ、そちらへ移す
+
+**文書**
+
+- `infra/README.md` の 7 の「本体に戻すとき」：Request URL を戻すだけでは戻らないと直す。戻す順は、スライス 6 の revert の適用（適用した後だけ）→ スライス 5 の revert のデプロイ → Request URL
+- `infra/README.md` の 10 の、`…-intake` の許可の revert の説明：同じ前提に直す
+- スライス 6 への引き継ぎ：本体から外す環境変数は `SLACK_SIGNING_SECRET` と `CLOUD_TASKS_QUEUE` の 2 つで、`GCP_REGION` は残す。`infra/modules/gcp-app/tests/module.tftest.hcl` の「The app still verifies Slack signatures…」の検査を反転する。スライス 5 が `dev` にデプロイされてから適用する
+- `AGENTS.md` の「Slack の受け口は Slack Bolt（`ExpressReceiver`）」：受け口は `node:http` の小さいサービス（`app/src/receiver.ts`）と直す
 
 ## Validation Commands
 

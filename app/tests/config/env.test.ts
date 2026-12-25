@@ -39,13 +39,11 @@ describe('loadConfig', () => {
       gcpProjectId: 'vivastack-invoice-dev-000001',
       gcpRegion: 'asia-northeast1',
       firestoreDatabaseId: 'vivastack-invoice-dev-db',
-      cloudTasksQueue: 'vivastack-invoice-dev-app',
       tasksInvokerSaEmail: 'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
       tasksIntakeSaEmail: 'vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
       serviceUrl: 'https://invoice-dev.example.com',
       allowedChannelId: 'C0000001',
       slackBotToken: 'xoxb-dummy',
-      slackSigningSecret: 'test-secret-0000',
       geminiApiKey: 'dummy-gemini-key-0001',
       driveInvoiceFolderId: 'dummy-folder-id',
       spreadsheetId: 'dummy-spreadsheet-id',
@@ -242,13 +240,11 @@ describe('loadConfig', () => {
     'GCP_PROJECT_ID',
     'GCP_REGION',
     'FIRESTORE_DATABASE_ID',
-    'CLOUD_TASKS_QUEUE',
     'TASKS_INVOKER_SA_EMAIL',
     'TASKS_INTAKE_SA_EMAIL',
     'SERVICE_URL',
     'ALLOWED_CHANNEL_ID',
     'SLACK_BOT_TOKEN',
-    'SLACK_SIGNING_SECRET',
     'GEMINI_API_KEY',
     'DRIVE_INVOICE_FOLDER_ID',
     'SPREADSHEET_ID'
@@ -371,22 +367,26 @@ describe('loadConfig', () => {
     });
   });
 
-  describe('SLACK_SIGNING_SECRET and GEMINI_API_KEY', () => {
-    test.each(['short-secret', '123456789012345', 'abcd efgh ijkl mnop'])('rejects secret/key %j', value => {
-      expect(problemsOf({ ...validEnv, SLACK_SIGNING_SECRET: value })).toEqual([
-        expect.stringContaining('SLACK_SIGNING_SECRET')
-      ]);
+  describe('GEMINI_API_KEY', () => {
+    test.each(['short-secret', '123456789012345', 'abcd efgh ijkl mnop'])('rejects key %j', value => {
       expect(problemsOf({ ...validEnv, GEMINI_API_KEY: value })).toEqual([expect.stringContaining('GEMINI_API_KEY')]);
     });
 
     test('trims outer whitespace when value has at least 16 non-space characters', () => {
-      const config = loadConfig({
-        ...validEnv,
-        SLACK_SIGNING_SECRET: '  test-secret-0000\n',
-        GEMINI_API_KEY: '  dummy-gemini-key-0001\n'
-      });
-      expect(config.slackSigningSecret).toBe('test-secret-0000');
+      const config = loadConfig({ ...validEnv, GEMINI_API_KEY: '  dummy-gemini-key-0001\n' });
       expect(config.geminiApiKey).toBe('dummy-gemini-key-0001');
+    });
+  });
+
+  test.each([undefined, '', 'bad queue'])('does not need CLOUD_TASKS_QUEUE (only the receiver enqueues): %j', value => {
+    const config = loadConfig({ ...validEnv, CLOUD_TASKS_QUEUE: value });
+    expect(config).not.toHaveProperty('cloudTasksQueue');
+  });
+
+  describe('SLACK_SIGNING_SECRET (only the Slack receiver verifies signatures, since Phase 8)', () => {
+    test.each([undefined, '', 'short'])('is not needed, and not checked, when it is %j', value => {
+      const config = loadConfig({ ...validEnv, SLACK_SIGNING_SECRET: value });
+      expect(config).not.toHaveProperty('slackSigningSecret');
     });
   });
 

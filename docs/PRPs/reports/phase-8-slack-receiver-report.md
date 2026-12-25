@@ -305,3 +305,131 @@ Slack の受け口の Cloud Run サービス（`vivastack-invoice-<env>-slack`�
 - 投入（トークンの取得とタスクの作成）は、11 回のうち 10 回は約 0.3 秒だが、1 回だけ 1.1 秒かかった（受入の 2 回目）。停止した状態からの起動と重なると 2.6 秒になる。Phase 5 の `/slack/interactions` は再送がないので、応答の時間を見直すときはこの分も見込む。
 - スライス 5 の `dev` での依頼 1 件は、上の Phase 5 の問題が直ってから確かめる。
 - 測定と受入で、`dev` のチャンネルにテスト用のプレビューが 10 件（測定のスレッドに 8 件）残っている。
+
+## スライス 5（2026-12-25、ブランチ `feat/phase-8-s5`）
+
+### 概要
+
+本体から、Slack のイベントの入口（`POST /slack/events`）・Bolt・Firestore のエンキューのリース・Cloud Tasks のライブラリ・署名の鍵の設定を外した（コードだけ。infra は変えていない）。Slack の向き先は 2026-12-25 02:48 UTC から受け口なので、本体のこの入口は使われていない。マージの条件は、はじめ切り替えから 1 日以上としていたが、ユーザーの決定で約 4 時間に短縮した（計画の「戻し方」）。
+
+### タスク一覧
+
+タスク 11 は 1 つなので、3 つに分けてチェックポイントを取った。
+
+| 段階 | 内容 | チェックポイント（tree） |
+|---|---|---|
+| (a) | 突き合わせ、移すテストの追加、RED | `065ac8438501c811c9893f02f053a3379fca1f47` |
+| (b) | 本体のコードと依存の削除、GREEN | `5b7e7f2d89f4d85daf0c94c0277efaeb1a2221ee` |
+| (c) | 文書（`infra/README.md`・`AGENTS.md`・このレポート・計画の表） | `5ff26e3f3623fb96efdd961304f5cd27db77e047`（この欄を書く前の状態） |
+
+(b) の tree には、(b) の前に書いた `infra/README.md`・`AGENTS.md` の変更も入っている。(a) の tree には、まだ消していない `slack-events.test.ts`・`tasks.test.ts` が残っている。
+
+### TDD の記録
+
+- RED（(a)）：先に、本体が署名の鍵なしで読み込めること・読み込むファイルに Bolt と Cloud Tasks のライブラリがないこと・`POST /slack/events` が 404 になることのテストを書いた。
+  - `pnpm exec vitest run tests/config`：4 件失敗・198 件成功。理由は、本体の設定が `slackSigningSecret` を返すこと、`SLACK_SIGNING_SECRET` が空・短いと `ConfigError` になること。
+  - `pnpm exec vitest run tests/startup.test.ts`：7 件失敗・9 件成功。本体が `config.invalid`（`SLACK_SIGNING_SECRET must be at least 16 non-whitespace characters`）で終わるため。新しく書いた 2 件（404・読み込みの確認）のほか、本体を起動して待つ既存のテストも、同じ理由で失敗した（ここでは、署名の鍵を渡さない形に直したため）。
+  - 読み込みの確認の正規表現（`@slack[/+](bolt|oauth|socket-mode)|@google-cloud[/+]tasks`）は、削除の前の本体が実際に `@google-cloud+tasks@7.4.1/…` を読み込んでいたことで、一致することを確かめた。
+- 移したテスト（下の突き合わせ）は、すでにある本番コードを確かめるので、書いた時点で成功した（RED にならない）。
+- GREEN（(b)）：削除の後、`pnpm typecheck` が通り、`tests/config`・`firestore`・`startup`・`index`・`receiver`・`domain` の 17 ファイル・538 件が成功。全体は `pnpm check` で、33 ファイル・937 件が成功した。
+- 確かめられていないこと：終了のときに `db.terminate()` が呼ばれること。起動のテストは、SIGTERM で終了コード 0 になり、`server.close_failed` が出ないことだけを確かめる（Firestore に接続する前は、`terminate()` を呼ばなくても終了する）。呼び出しは 1 行（`closeResources([() => db.terminate()], …)`）。
+
+### 消したテストと、受け口・domain 側のテストの突き合わせ
+
+消したテストは `handlers/slack-events.test.ts`（520 行）・`services/tasks.test.ts`（108 行）と、`services/firestore.test.ts` の `createEventStore` の節。
+
+#### `handlers/slack-events.test.ts`
+
+| 消したテストが確かめていたこと | 受け口・domain 側のテスト | 結果 |
+|---|---|---|
+| 署名なし・別の鍵・6 分前の時刻・未来の時刻（+305 秒）・小数の時刻・形の誤った署名・署名なしの `url_verification` は 401。署名つきの `url_verification` は challenge を返す。署名の鍵がログに出ない | `tests/receiver/server.test.ts` の「signature (TC-NFR-01-01)」（6 通りの 401。ログは `slack.signature_rejected` の 1 行だけで署名・本文なし）と、`url_verification` のテスト | 対応あり |
+| 本文を変えると 401、マルチバイトの本文を受け付ける | 同じ（「rejects a body that was changed after signing」「verifies the raw bytes」） | 対応あり（新しい確認） |
+| `app_mention` 以外のイベント（`reaction_added`）は 200 で処理しない | `server.test.ts` の「another event type」・「another payload type」（`message` と `app_rate_limited`。`reaction_added` そのものではないが、同じ分岐） | 対応あり |
+| 許可外のチャンネルは 200 で投入せず、`slack.event_ignored`・`disallowed_channel` を残す（TC-FR-01-01） | `server.test.ts` の「TC-FR-01-01: ignores a channel that is not allowed」。`domain/slack-mention.test.ts` にも追加 | 対応あり |
+| 無視する形 14 通り（`bot_id`・空の `bot_id`・`subtype`・空の `subtype`・不正な user・user なし・不正な `event_id`・予約の `event_id`・ts なし・`thread_ts` の型と形・text なし・空白だけ・4001 字） | `server.test.ts` の 12 通りは、空の `bot_id`・空の `subtype`・user なし・`bad/id`・ts なし・`thread_ts` の文字列の誤り・text なしを**含まない**。`parseAppMentionEvent` には直接のテストがなかった | **足りなかったので移した**：新規 `tests/domain/slack-mention.test.ts`（16 通りの無視する形と、`event_id` が不正な 6 通り、`event` が不正な 3 通り、4000 字ちょうどの受け付け） |
+| `event_id` の形（`bad/id`・予約形式・129 字）の検査 | `server.test.ts` は予約形式と欠落だけ。`domain/event-id.ts` に直接のテストがなかった | **移した**：新規 `tests/domain/event-id.test.ts`（受け付ける 6 つ・断る 8 つ・`assertValidEventId`） |
+| 投入する内容（`threadTs` は、トップレベルの投稿では `ts`、スレッドでは `thread_ts`）（TC-FR-01-04） | `server.test.ts` は `thread_ts` ありの 1 通りだけ。`ts` への代替は受け口のテストになかった | **移した**：`domain/slack-mention.test.ts` の最初の 2 件 |
+| 応答が 3 秒未満、ログに依頼文・宛先・Bot トークン・署名の鍵が出ない（NFR-06） | `server.test.ts` の「enqueues a mention…logs no request text」（依頼文・宛先・鍵の不在）。3 秒は、`dev` の測定（スライス 4）で確かめた | 対応あり（時間は自動テストなし） |
+| 同じイベントの 2 回目は 200 で、再投入しない（TC-FR-01-02） | `server.test.ts` の「TC-FR-01-02」（`duplicate` で 200・`slack.event_duplicate`）。`tasks-rest.test.ts` の `ALREADY_EXISTS` | 対応あり。Firestore のリースによる判定は消えた |
+| 投入の失敗は 500・ERROR ログ・失敗の内容がログに出ない。次の再送は成功する（TC-FR-01-03） | `server.test.ts` の「answers 500 when enqueueing fails」（`slack.enqueue_failed`・メールアドレスが出ない）。再送は新しいリクエストで、受け口に状態がないので、別のテストはない | 対応あり |
+| 本文 64 KB 超は 413、不正な JSON は 400 | `server.test.ts` の「answers 413…（宣言あり・chunked）」「answers 400…」 | 対応あり |
+| `enqueue_in_progress` で 503（リースが有効なとき） | なし | **対象外**：Firestore のリースがなくなったため。再送は `ALREADY_EXISTS` で判定する |
+| `markEventEnqueued` の失敗・`false`、`markEventFailed` の失敗、`claimSlackEvent` の例外、Bolt の `UnknownError` の取り出し | なし | **対象外**：リースと Bolt がなくなったため |
+| `createSafeBoltLogger`・`emptyErrorCode` | なし | **対象外**：Bolt と Express のルーターがなくなったため。受け口は、固定のエラー本文を持つ |
+
+#### `services/tasks.test.ts`
+
+| 消したテストが確かめていたこと | 受け口側のテスト | 結果 |
+|---|---|---|
+| 決まったタスク名（`prepare-<event_id>`）・`dispatchDeadline` 180 秒・URL・ヘッダ・本文・OIDC トークンのアカウントと audience | `tests/services/tasks-rest.test.ts` の「creates a task named after the event, signed as the tasks account」。受け口が作るタスクを本体の検査が受け付けることは `tests/receiver/task-auth.test.ts` | 対応あり |
+| `ALREADY_EXISTS` は成功。それ以外のエラーは投げ直す | `tasks-rest.test.ts` の「reports a task that already exists as a duplicate」「treats %s as a failure」（ほかの 409）・「throws the status only」（403） | 対応あり（gRPC の code 6 は HTTP の 409 に変わった） |
+| 2 秒（既定）を超えたら失敗する | `tasks-rest.test.ts` の「gives up after the time limit」（上限は 200 ミリ秒に変えて確かめる。既定は 2000） | 対応あり |
+| 不正・予約の `eventId` は、Cloud Tasks を呼ぶ前に断る | `tasks-rest.test.ts` の「refuses an invalid event id before any request」（`../x`）。形の検査そのものは `domain/event-id.test.ts` | 対応あり |
+| `close` が Cloud Tasks のクライアントを閉じる | なし | **対象外**：REST で呼ぶのでクライアントがない |
+
+#### `services/firestore.test.ts` の `createEventStore` の節
+
+| 消したテストが確かめていたこと | 残した・移したテスト | 結果 |
+|---|---|---|
+| `claimSlackEvent`・`markEventEnqueued`・`markEventFailed`（新規・重複・リースの有効と期限切れ・`FAILED` の再取得・文書の閉じた失敗・リーストークンの照合） | なし | **対象外**：エンキューのリースがなくなったため |
+| 古い入口が作った `status`（`ENQUEUING`・`FAILED`・`ENQUEUED`）と `enqueueLease*` を持つ文書を、`claimPrepare` が今と同じに扱う | **移した**：`createPrepareStore` の節に、3 つの状態の文書を `claimPrepare` で取得でき、`status`・`enqueueLeaseToken`・`channelId` が変わらないテストを足した | 移した（計画の「残すもの」） |
+| 不正な `eventId` は例外 | **移した**：`createPrepareStore` の `claimPrepare`・`markPostAttempted`・`markPrepareDone`（`createPrepareStore` には、このテストがなかった） | 移した |
+| トランザクションの `maxAttempts: 2` とタイマーの解除 | **移した**：`claimPrepare` で確かめる | 移した |
+| トランザクションの時間切れ | **移した**：`claimPrepare`・`markPostAttempted`・`markPrepareDone` で確かめる | 移した |
+| `close` が Firestore を終了する | なし（`db.terminate()` を `index.ts` で呼ぶ。上の「確かめられていないこと」） | 本番コードの 1 行だけ。テストなし |
+
+### 変えたもの
+
+| ファイル | 変更 |
+|---|---|
+| `app/src/handlers/slack-events.ts`・`app/src/services/tasks.ts` | 削除（287 行・138 行） |
+| `app/src/services/firestore.ts` | `EventStore`・`createEventStore`・`ClaimSlackEventResult`・`ENQUEUE_LEASE_TTL_MS` を削除。`EventStoreOptions` を `FirestoreStoreOptions` に改名。モジュールの説明を直した。`claimPrepare`・`postAttempted`・`slack_events` は変えていない |
+| `app/src/index.ts` | Slack のルーターとタスクの投入の結線を外し、`createApp` に追加のルートを渡さない。終了のときは `db.terminate()` を閉じる |
+| `app/src/config/env.ts` | 本体の `SLACK_SIGNING_SECRET`・`slackSigningSecret` と `CLOUD_TASKS_QUEUE`・`cloudTasksQueue` を削除。`nonBlankSecret` を export（受け口が使う） |
+| `app/src/config/receiver-env.ts` | `SLACK_SIGNING_SECRET` と `CLOUD_TASKS_QUEUE` を受け口の項目として足した（検査と文言は同じ） |
+| `app/src/app.ts` | `addRoutes` のコメントだけ（Slack の入口はない、と直した） |
+| `app/package.json`・`app/pnpm-lock.yaml` | `pnpm remove @slack/bolt @google-cloud/tasks`。ロックファイルは 149 行の削除だけで、追加はない（ほかの依存の版は動いていない）。`pnpm typecheck` が通り、残りの依存が Bolt の型などに頼っていないことを確かめた |
+| `app/.env.example`・`.github/workflows/ci.yml` | 本体の起動の `SLACK_SIGNING_SECRET` と `CLOUD_TASKS_QUEUE` を外した（受け口の起動のほうは残した） |
+| `infra/README.md` | 7 の「本体に戻すとき」：Request URL を戻すだけでは戻らない。戻す順は、スライス 6 の revert の適用（適用した後だけ）→ スライス 5 の revert のデプロイ → Request URL。10 の再実行と revert の説明も同じ前提に直した |
+| `AGENTS.md` | 「Slack の受け口は Slack Bolt（`ExpressReceiver`）」を、`node:http` の小さいサービス（`app/src/receiver.ts`）に直した |
+| テスト | 削除：`handlers/slack-events.test.ts`・`services/tasks.test.ts`。追加：`domain/slack-mention.test.ts`・`domain/event-id.test.ts`。変更：`config/env.test.ts`・`config/receiver-env.test.ts`（署名の鍵の検査を受け口へ）・`services/firestore.test.ts`・`startup.test.ts`（署名の鍵なしの起動・404・Bolt と Cloud Tasks のライブラリを読み込まないこと） |
+
+古い言及の探索（`app/src`・`app/tests`・`.github`・`AGENTS.md`・`infra/README.md`）：Bolt・`services/tasks.ts`・本体の `/slack/events` に触れる記述は、上で直したものだけだった。`app/src/receiver/server.ts` の「Express・Bolt・Google のライブラリを読み込まない」は、受け口の説明なので残した。過去のレポート・レビュー記録・PRD の経緯は直していない。
+
+### 検証
+
+- `cd app && pnpm check`：lint・型 PASS。33 ファイル・937 件成功。カバレッジ 行 94.47%・分岐 92.77%・関数 95.46%・文 94.2%（基準 80%）。`firestore.ts` は行 98.7%、`config/env.ts` は 100%。`index.ts`・`receiver.ts`（エントリーポイント）は、プロセスを起動するテストで確かめるので、カバレッジには数えない（0〜28%）。
+- `yamllint .`：終了コード 0（`.yamllint`・`pnpm-workspace.yaml` の `document-start` の警告は既存）。`markdownlint-cli2 "**/*.md" "#**/node_modules"`：0 件。
+- Docker（手元。イメージ `phase8s5-check:tmp` を作り、終わったらコンテナとイメージを消した）：
+  - 本体（`ci.yml` と同じ環境変数で、`SLACK_SIGNING_SECRET` なし）：`/health` が 200 と版を返す。`POST /slack/events` は 404。`server.started` のログが出る。
+  - 受け口（`node src/receiver.ts`）：`/health` が 200 と同じ版を返す。署名なしの `POST /slack/events` は 401。
+  - 設定なしの本体：`config.invalid` で終了コード 1。
+
+### 計画からの逸脱と判断
+
+- 計画にない `tests/domain/slack-mention.test.ts`・`tests/domain/event-id.test.ts` を足した。`parseAppMentionEvent` と `isValidEventId` に直接のテストがなく、消す `slack-events.test.ts` が間接的に確かめていた形（上の表の「移した」）を移すため。
+- `config/env.ts` の `nonBlankSecret` を export した。受け口の設定が `SLACK_SIGNING_SECRET` の検査を持つため（`sharedFields` から外した）。
+- `.env.example` は、署名の鍵の行を消し、受け口だけが使う、という 1 行の説明に替えた。
+- `app.ts` のコメントの修正は、計画の「主なファイル」にないが、古い記述の修正にあたる。
+- 計画の「`dev` での依頼 1 件」は、このセッションでは行っていない（GCP・Slack には触れない指示のため。下）。
+
+### 確かめられなかったこと
+
+- `dev` での依頼 1 件（検証欄の「`dev` での依頼 1 件」）：マージの後の `deploy-dev.yml` の成功の後に、メインのセッションが確かめる（スライス 4 の引き継ぎにある Drive の SHA-256 の問題は、PR #42 で直っている）。
+- マージの条件（エラーと本体の `/slack/events` への到着がない）：実装の後、2026-12-25 06:41 UTC にメインのセッションがログで確かめた。本体の `/slack/events` への到着 0 件、両方のサービスの WARNING 以上のログ 0 件、受け口への 6 件はすべて 200。長い時間がたってから出る問題は、この確認では見つからない。
+- 終了のときに `db.terminate()` が呼ばれること（上のとおり、テストなし）。
+- 戻し方（`infra/README.md` の 7）の手順の実機での確認。
+
+### レビューの後の修正（記録は `docs/PRPs/reviews/phase-8-slack-receiver-s5-review.md`）
+
+- **`CLOUD_TASKS_QUEUE` も本体の設定から外した（R1-2）。**計画では残すとしていたが、Phase 5 が使うのは送信専用の `CLOUD_TASKS_SEND_QUEUE` だった。必須のまま残すと、スライス 6 で環境変数を外したときに、本体が `config.invalid` で起動しない。RED：キューの設定を渡さない形にテストを直すと、11 件が失敗した。
+- `infra/README.md` の「本体に戻すとき」の順番を直した（R1-1）。スライス 6 の適用の後は、その revert の適用を、スライス 5 の revert のデプロイより先に行う。
+- 受け口の 401 と 500 で、署名の鍵がログに出ないことをテストに足した（R1-5）。
+- 修正の後の `pnpm check`：33 ファイル・940 件成功。行カバレッジ 94.47%。
+- PR の CI で、「loads neither Bolt nor the Cloud Tasks library」のテストが 1 回失敗した。アプリの動作ではなく、読み込んだファイルの一覧（約 15 万字）を標準出力で受け渡す途中で JSON が壊れたため（何が割り込んだかは特定できていない。手元の 30 回と、読み取りを遅らせた実行では再現しなかった）。一覧をファイルで受け渡す形に直した。
+
+### 次のスライスへの引き継ぎ
+
+- 本体から外す環境変数は、`SLACK_SIGNING_SECRET` と `CLOUD_TASKS_QUEUE` の 2 つ。`GCP_REGION` は残す（Q2）。本体の、署名の鍵の読み取りとキューへの投入の権限も外す。
+- スライス 5 が `dev` にデプロイされた後に適用する。先に適用すると、本体が起動しない。
+- `module.tftest.hcl` の、本体が署名の鍵を読めることを確かめる検査を反転する（R1-6）。

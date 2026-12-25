@@ -1,7 +1,7 @@
 /**
  * @module services/firestore
- * Firestore 上の `slack_events` コレクションを用いたイベント重複排除、エンキューリース管理、
- * `prepare` タスク実行リース・`postAttempted` / `POST_UNKNOWN` 管理、および Phase 5・6 と共有する
+ * Firestore 上の `slack_events` コレクションを用いた `prepare` タスク実行リース・`postAttempted` / `POST_UNKNOWN` 管理
+ * （Slack の受け口は Firestore を使わず、重複は Cloud Tasks のタスク名で防ぐ。Phase 8）、および Phase 5・6 と共有する
  * `file_states`・`approval_requests` の契約（Zod スキーマとストア）を提供する。
  */
 import { randomUUID } from 'node:crypto';
@@ -11,7 +11,6 @@ import { assertValidEventId } from '../domain/event-id.ts';
 import { INVOICE_KEY_PATTERN, SEND_HISTORIES, SHA256_HEX_PATTERN, SHARE_STATUSES } from '../domain/invoice-history.ts';
 
 const SLACK_EVENTS_COLLECTION = 'slack_events';
-const ENQUEUE_LEASE_TTL_MS = 30_000;
 const PREPARE_LEASE_TTL_MS = 240_000;
 const DEFAULT_TRANSACTION_TIMEOUT_MS = 2000;
 const TRANSACTION_MAX_ATTEMPTS = 2;
@@ -29,32 +28,12 @@ export class LeaseLostError extends Error {
   }
 }
 
-/** {@link createEventStore} / {@link createPrepareStore} の動作オプション。 */
-export type EventStoreOptions = Readonly<{
+/** {@link createPrepareStore} などの、Firestore のストアの動作オプション。 */
+export type FirestoreStoreOptions = Readonly<{
   /** 現在時刻を返すクロック関数（テスト差し替え用）。 */
   clock?: () => Date;
   /** トランザクションのタイムアウト時間（ミリ秒）。 */
   transactionTimeoutMs?: number;
-}>;
-
-/**
- * {@link EventStore.claimSlackEvent} の戻り値型。
- * リース取得成功時は `leaseToken` を返し、失敗時は重複・処理中などの理由を返す。
- */
-export type ClaimSlackEventResult =
-  | { claimed: true; leaseToken: string }
-  | { claimed: false; reason: 'already_handled' | 'already_enqueued' | 'enqueue_in_progress' };
-
-/** Slack イベントのエンキュー状態を Firestore で管理するストアインターフェース。 */
-export type EventStore = Readonly<{
-  /** イベントのエンキューリースをトランザクションで取得する。 */
-  claimSlackEvent: (eventId: string, channelId: string) => Promise<ClaimSlackEventResult>;
-  /** 取得済みリースのイベントを `ENQUEUED` へ遷移させる。 */
-  markEventEnqueued: (eventId: string, leaseToken: string) => Promise<boolean>;
-  /** 取得済みリースのイベントを `FAILED` へ遷移させ、再試行可能にする。 */
-  markEventFailed: (eventId: string, leaseToken: string) => Promise<boolean>;
-  /** 背後にある Firestore クライアント接続を終了する。 */
-  close: () => Promise<void>;
 }>;
 
 /** {@link PrepareStore.claimPrepare} の戻り値型。 */
@@ -133,11 +112,11 @@ function runTransactionWithTimeout<T>(
   return withTimeout(timeoutMs, db.runTransaction(fn, { maxAttempts: TRANSACTION_MAX_ATTEMPTS }));
 }
 
-function resolveStoreConfig(clockOrOptions?: (() => Date) | EventStoreOptions): {
+function resolveStoreConfig(clockOrOptions?: (() => Date) | FirestoreStoreOptions): {
   clock: () => Date;
   transactionTimeoutMs: number;
 } {
-  const options: EventStoreOptions =
+  const options: FirestoreStoreOptions =
     typeof clockOrOptions === 'function' ? { clock: clockOrOptions } : (clockOrOptions ?? {});
   return {
     clock: options.clock ?? (() => new Date()),
@@ -146,113 +125,13 @@ function resolveStoreConfig(clockOrOptions?: (() => Date) | EventStoreOptions): 
 }
 
 /**
- * Slack イベントの重複排除およびエンキューリース管理を行う {@link EventStore} を生成する。
- *
- * @param db - 使用する Firestore クライアントインスタンス。
- * @param clockOrOptions - 現在時刻関数または {@link EventStoreOptions}。省略時はシステム時刻と既定タイムアウトを使用。
- * @returns {@link EventStore} 実装オブジェクト。
- */
-export function createEventStore(db: Firestore, clockOrOptions?: (() => Date) | EventStoreOptions): EventStore {
-  const { clock, transactionTimeoutMs } = resolveStoreConfig(clockOrOptions);
-
-  const eventDoc = (eventId: string) => {
-    assertValidEventId(eventId);
-    return db.collection(SLACK_EVENTS_COLLECTION).doc(eventId);
-  };
-
-  async function claimSlackEvent(eventId: string, channelId: string): Promise<ClaimSlackEventResult> {
-    const ref = eventDoc(eventId);
-    return runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
-      const snap = await tx.get(ref);
-      const now = clock();
-      const nowTs = Timestamp.fromDate(now);
-      const leaseUntilTs = Timestamp.fromDate(new Date(now.getTime() + ENQUEUE_LEASE_TTL_MS));
-
-      if (snap.exists) {
-        const data: Record<string, unknown> = snap.data() ?? {};
-        if (typeof data.prepareState === 'string' && TERMINAL_PREPARE_STATES.has(data.prepareState)) {
-          return { claimed: false, reason: 'already_handled' };
-        }
-        if (data.postAttempted === true) {
-          return { claimed: false, reason: 'already_handled' };
-        }
-        if (data.status === 'ENQUEUED') {
-          return { claimed: false, reason: 'already_enqueued' };
-        }
-        if (data.status === 'ENQUEUING') {
-          if (isLeaseActive(data.enqueueLeaseUntil, now)) {
-            return { claimed: false, reason: 'enqueue_in_progress' };
-          }
-        } else if (data.status !== 'FAILED') {
-          return { claimed: false, reason: 'already_handled' };
-        }
-        const leaseToken = randomUUID();
-        tx.update(ref, {
-          channelId,
-          status: 'ENQUEUING',
-          enqueueLeaseToken: leaseToken,
-          enqueueLeaseUntil: leaseUntilTs,
-          updatedAt: nowTs
-        });
-        return { claimed: true, leaseToken };
-      }
-
-      const leaseToken = randomUUID();
-      tx.set(ref, {
-        eventId,
-        channelId,
-        status: 'ENQUEUING',
-        enqueueLeaseToken: leaseToken,
-        enqueueLeaseUntil: leaseUntilTs,
-        createdAt: nowTs,
-        updatedAt: nowTs
-      });
-      return { claimed: true, leaseToken };
-    });
-  }
-
-  async function finishEnqueue(
-    eventId: string,
-    leaseToken: string,
-    nextStatus: 'ENQUEUED' | 'FAILED',
-    timestampField: 'enqueuedAt' | 'failedAt'
-  ): Promise<boolean> {
-    const ref = eventDoc(eventId);
-    return runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
-      const snap = await tx.get(ref);
-      if (!snap.exists) return false;
-      const data: Record<string, unknown> = snap.data() ?? {};
-      if (data.status !== 'ENQUEUING' || data.enqueueLeaseToken !== leaseToken) {
-        return false;
-      }
-      const nowTs = Timestamp.fromDate(clock());
-      tx.update(ref, {
-        status: nextStatus,
-        enqueueLeaseToken: null,
-        enqueueLeaseUntil: null,
-        [timestampField]: nowTs,
-        updatedAt: nowTs
-      });
-      return true;
-    });
-  }
-
-  return {
-    claimSlackEvent,
-    markEventEnqueued: (eventId, leaseToken) => finishEnqueue(eventId, leaseToken, 'ENQUEUED', 'enqueuedAt'),
-    markEventFailed: (eventId, leaseToken) => finishEnqueue(eventId, leaseToken, 'FAILED', 'failedAt'),
-    close: () => db.terminate()
-  };
-}
-
-/**
  * `prepare` タスクの実行リースおよび `postAttempted` / `POST_UNKNOWN` を管理する {@link PrepareStore} を生成する。
  *
  * @param db - 使用する Firestore クライアントインスタンス。
- * @param clockOrOptions - 現在時刻関数または {@link EventStoreOptions}。
+ * @param clockOrOptions - 現在時刻関数または {@link FirestoreStoreOptions}。
  * @returns {@link PrepareStore} 実装オブジェクト。
  */
-export function createPrepareStore(db: Firestore, clockOrOptions?: (() => Date) | EventStoreOptions): PrepareStore {
+export function createPrepareStore(db: Firestore, clockOrOptions?: (() => Date) | FirestoreStoreOptions): PrepareStore {
   const { clock, transactionTimeoutMs } = resolveStoreConfig(clockOrOptions);
 
   const eventDoc = (eventId: string) => {
@@ -562,10 +441,13 @@ function readHeldLease(snap: DocumentSnapshot, leaseToken: string): Record<strin
  * `file_states` の参照と `approval_requests` の保存を行う {@link ApprovalStore} を生成する。
  *
  * @param db - 使用する Firestore クライアントインスタンス。
- * @param clockOrOptions - 現在時刻関数または {@link EventStoreOptions}。
+ * @param clockOrOptions - 現在時刻関数または {@link FirestoreStoreOptions}。
  * @returns {@link ApprovalStore} 実装オブジェクト。
  */
-export function createApprovalStore(db: Firestore, clockOrOptions?: (() => Date) | EventStoreOptions): ApprovalStore {
+export function createApprovalStore(
+  db: Firestore,
+  clockOrOptions?: (() => Date) | FirestoreStoreOptions
+): ApprovalStore {
   const { clock, transactionTimeoutMs } = resolveStoreConfig(clockOrOptions);
 
   const eventDoc = (eventId: string) => {

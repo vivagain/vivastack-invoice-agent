@@ -3,7 +3,7 @@
  * Slack の受け口（`receiver.ts`）の環境変数を検証する。本体の秘密の値（Bot トークン・Gemini・Drive など）は求めない。
  */
 import { z } from 'zod';
-import { checkTasksAccount, sharedFields, toConfigError } from './env.ts';
+import { checkTasksAccount, nonBlankSecret, sharedFields, toConfigError } from './env.ts';
 
 /** 検証済みの、受け口の起動設定。 */
 export type ReceiverConfig = Readonly<{
@@ -21,17 +21,24 @@ export type ReceiverConfig = Readonly<{
   slackSigningSecret: string;
 }>;
 
+// 署名の検証と依頼の投入は、受け口だけが行う（本体は読まない。Phase 8）
+const receiverFields = {
+  ...sharedFields,
+  CLOUD_TASKS_QUEUE: z.string().regex(/^[A-Za-z0-9-]+$/),
+  SLACK_SIGNING_SECRET: nonBlankSecret
+} as const;
+
 const receiverSchema = z
   .discriminatedUnion('APP_ENV', [
     z.object({
       APP_ENV: z.literal('dev'),
       GCP_PROJECT_ID: z.string().regex(/^vivastack-invoice-dev-[a-z0-9-]+$/),
-      ...sharedFields
+      ...receiverFields
     }),
     z.object({
       APP_ENV: z.literal('prod'),
       GCP_PROJECT_ID: z.string().regex(/^vivastack-invoice-prod-[a-z0-9-]+$/),
-      ...sharedFields
+      ...receiverFields
     })
   ])
   .superRefine(checkTasksAccount('intake'));
