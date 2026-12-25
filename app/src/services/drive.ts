@@ -4,6 +4,7 @@
  */
 import { auth, drive } from '@googleapis/drive';
 import type { DrivePdfFile } from '../domain/drive-matcher.ts';
+import { SHA256_HEX_PATTERN } from '../domain/invoice-history.ts';
 
 /** Google Drive 読み取り専用 OAuth スコープ。 */
 export const DRIVE_READONLY_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
@@ -62,7 +63,7 @@ export type DriveFolderReader = Readonly<{
   /**
    * フォルダ直下の PDF（ゴミ箱を除く）を全ページ取得する。部分一覧は返さない。
    *
-   * @returns `id`・`name`（と文字列の `webViewLink`）を持つ PDF 一覧。
+   * @returns `id`・`name`（と文字列の `webViewLink`、小文字 64 桁の 16 進の `sha256Checksum` を `sha256` として）を持つ PDF 一覧。
    * @throws {DriveLimitError} ページ上限または全体締切に達しても続きのページが残る場合、または Drive が検索の不完全（`incompleteSearch`）を返した場合。
    * @throws {DriveSchemaError} 要素の `id`・`name` が文字列でない場合。
    * @throws {Error} ページのタイムアウトまたは Drive API 通信失敗時。
@@ -70,11 +71,20 @@ export type DriveFolderReader = Readonly<{
   listPdfFiles: () => Promise<DrivePdfFile[]>;
 }>;
 
+/**
+ * 一覧の 1 要素を {@link DrivePdfFile} にする。`sha256Checksum` は小文字 64 桁の 16 進のときだけ `sha256` に入れる。
+ * ハッシュ値がない・形が違うことは一覧の失敗にしない（関係のないファイル 1 つで、すべての依頼を止めないため）。
+ */
 function toPdfFile(entry: unknown): DrivePdfFile {
   if (typeof entry !== 'object' || entry === null) throw new DriveSchemaError();
-  const { id, name, webViewLink } = entry as Record<string, unknown>;
+  const { id, name, webViewLink, sha256Checksum } = entry as Record<string, unknown>;
   if (typeof id !== 'string' || typeof name !== 'string') throw new DriveSchemaError();
-  return { id, name, ...(typeof webViewLink === 'string' && { webViewLink }) };
+  return {
+    id,
+    name,
+    ...(typeof webViewLink === 'string' && { webViewLink }),
+    ...(typeof sha256Checksum === 'string' && SHA256_HEX_PATTERN.test(sha256Checksum) && { sha256: sha256Checksum })
+  };
 }
 
 /**
@@ -115,7 +125,7 @@ export function createDriveFolderReader(options: DriveFolderReaderOptions): Driv
           {
             q: query,
             pageSize: PAGE_SIZE,
-            fields: 'nextPageToken, incompleteSearch, files(id, name, webViewLink)',
+            fields: 'nextPageToken, incompleteSearch, files(id, name, webViewLink, sha256Checksum)',
             ...(pageToken !== undefined && { pageToken })
           },
           { timeout: timeoutMs, signal: controller.signal }

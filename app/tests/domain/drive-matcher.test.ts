@@ -3,7 +3,8 @@
  * Drive PDF フィルタリング・ソート・重複衝突検出・欠落検出をテストする。
  */
 import { describe, expect, it } from 'vitest';
-import { type DrivePdfFile, matchDriveFiles } from '../../src/domain/drive-matcher.ts';
+import { type DrivePdfFile, invoiceKeyOf, matchDriveFiles } from '../../src/domain/drive-matcher.ts';
+import { parseInvoiceFilename } from '../../src/domain/invoice-request.ts';
 
 const PREFIXES = ['VS', 'VG'] as const;
 
@@ -138,5 +139,51 @@ describe('matchDriveFiles', () => {
         'VS26-0731-01_CLS.pdf'
       ]);
     }
+  });
+});
+
+describe('invoiceKeyOf (D4)', () => {
+  const keyOf = (name: string, prefixes: readonly string[] = PREFIXES): string => {
+    const parsed = parseInvoiceFilename(name, prefixes);
+    if (!parsed) throw new Error(`not parsable: ${name}`);
+    return invoiceKeyOf(parsed);
+  };
+
+  it('builds {yy}-{mmdd}-{seq number}_{lowercase customer code}', () => {
+    expect(keyOf('VS26-0731-1_CLS.pdf')).toBe('26-0731-1_cls');
+  });
+
+  it.each([
+    ['a zero-padded sequence number', 'VS26-0731-01_CLS.pdf'],
+    ['another prefix', 'VG26-0731-1_CLS.pdf'],
+    ['a lowercase customer code', 'vs26-0731-1_cls.pdf']
+  ])('gives the same key for %s', (_name, name) => {
+    expect(keyOf(name)).toBe(keyOf('VS26-0731-1_CLS.pdf'));
+  });
+
+  it('keeps CLS and CLS2 apart and a different sequence number apart', () => {
+    expect(keyOf('VS26-0731-1_CLS2.pdf')).not.toBe(keyOf('VS26-0731-1_CLS.pdf'));
+    expect(keyOf('VS26-0731-2_CLS.pdf')).not.toBe(keyOf('VS26-0731-1_CLS.pdf'));
+  });
+
+  it('writes a 15-digit sequence number without an exponent', () => {
+    expect(keyOf('VS26-0731-999999999999999_CLS.pdf')).toBe('26-0731-999999999999999_cls');
+  });
+
+  it('puts invoiceKey and sha256 on matched files and leaves sha256 out when Drive had none', () => {
+    const sha = 'b'.repeat(64);
+    const result = matchDriveFiles(
+      [
+        { id: 'f1', name: 'VS26-0731-01_CLS.pdf', sha256: sha },
+        { id: 'f2', name: 'VS26-0731-02_CLS.pdf' }
+      ],
+      { kind: 'by_month', customerId: 'CLS', targetMonth: '2026-07' },
+      PREFIXES
+    );
+    expect(result.kind).toBe('matched');
+    if (result.kind !== 'matched') return;
+    expect(result.files[0]).toMatchObject({ fileId: 'f1', invoiceKey: '26-0731-1_cls', sha256: sha });
+    expect(result.files[1]).toMatchObject({ fileId: 'f2', invoiceKey: '26-0731-2_cls' });
+    expect(result.files[1]).not.toHaveProperty('sha256');
   });
 });

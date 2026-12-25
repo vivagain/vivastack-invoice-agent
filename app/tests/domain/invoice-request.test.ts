@@ -92,6 +92,22 @@ describe('parseInvoiceFilename', () => {
   });
 });
 
+describe('parseInvoiceFilename: sequence number length (A-19)', () => {
+  it.each([
+    ['1', 1],
+    ['01', 1],
+    ['99', 99],
+    ['123456789012345', 123456789012345]
+  ])('accepts a %s-digit-or-fewer sequence number up to 15 digits', (seq, expected) => {
+    const parsed = parseInvoiceFilename(`VS26-0731-${seq}_CLS.pdf`, PREFIXES);
+    expect(parsed?.seqNumber).toBe(expected);
+  });
+
+  it('rejects a 16-digit sequence number, which JavaScript cannot represent exactly', () => {
+    expect(parseInvoiceFilename('VS26-0731-1234567890123456_CLS.pdf', PREFIXES)).toBeNull();
+  });
+});
+
 describe('previousYearMonth', () => {
   it('handles normal months and January year boundary', () => {
     expect(previousYearMonth('2026-10')).toBe('2026-09');

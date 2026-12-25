@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { addDays, jstDate, jstYearMonth } from '../../src/utils/jst-date.ts';
+import { addDays, jstDate, jstDateTime, jstYearMonth } from '../../src/utils/jst-date.ts';
 
 describe('jstDate', () => {
   test.each([
@@ -50,5 +50,20 @@ describe('addDays', () => {
 
   test.each([1.5, Number.NaN, Number.POSITIVE_INFINITY])('throws a RangeError for %s days', days => {
     expect(() => addDays('2026-12-23', days)).toThrow(RangeError);
+  });
+});
+
+describe('jstDateTime', () => {
+  test.each([
+    ['midnight in Japan (the UTC date is still the day before)', '2026-12-23T15:00:00.000Z', '2026-12-24 00:00 JST'],
+    ['a morning with a zero-padded hour and minute', '2026-10-01T00:05:59.999Z', '2026-10-01 09:05 JST'],
+    ['the last minute of a day', '2026-12-31T14:59:59.999Z', '2026-12-31 23:59 JST'],
+    ['a new year in Japan', '2026-12-31T15:00:00.000Z', '2027-01-01 00:00 JST']
+  ])('returns the Japanese date and time at %s', (_name, instant, expected) => {
+    expect(jstDateTime(new Date(instant))).toBe(expected);
+  });
+
+  test('throws a RangeError for an invalid date', () => {
+    expect(() => jstDateTime(new Date('not a date'))).toThrow(RangeError);
   });
 });

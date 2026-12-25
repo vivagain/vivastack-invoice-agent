@@ -4,14 +4,21 @@
  */
 import { type ParsedInvoiceFilename, parseInvoiceFilename } from './invoice-request.ts';
 
-/** Google Drive API から取得した PDF ファイルの最小表現。 */
-export type DrivePdfFile = Readonly<{ id: string; name: string; webViewLink?: string }>;
+/**
+ * Google Drive API から取得した PDF ファイルの最小表現。
+ * `sha256` は Drive の `sha256Checksum`（小文字 64 桁の 16 進）。Drive が返さない・形が違うときは持たない。
+ */
+export type DrivePdfFile = Readonly<{ id: string; name: string; webViewLink?: string; sha256?: string }>;
 
 /** 命名規則・対象条件を満たした Drive ファイル。 */
 export type MatchedDriveFile = Readonly<{
   fileId: string;
   fileName: string;
   webViewLink?: string;
+  /** Drive の `sha256Checksum`。取得できなかったファイルは持たない。 */
+  sha256?: string;
+  /** 請求書のキー（{@link invoiceKeyOf}）。 */
+  invoiceKey: string;
   parsed: ParsedInvoiceFilename;
 }>;
 
@@ -27,8 +34,16 @@ export type DriveMatchResult =
   | { kind: 'missing_files'; missingFilenames: readonly string[] }
   | { kind: 'duplicate_conflict'; conflictingFilenames: readonly string[] };
 
-const duplicateKey = (p: ParsedInvoiceFilename): string =>
-  `${p.yy}|${p.mmdd}|${p.seqNumber}|${p.customerId.toLowerCase()}`;
+/**
+ * 請求書のキー `{yy}-{mmdd}-{採番の数値}_{請求先コードの小文字}`（例: `26-0731-1_cls`）を返す。
+ * 先頭の文字（`VS`・`VG`）・大文字と小文字・採番の `01` と `1` の違いは無視する。重複の判定と送信履歴の検索に使う。
+ * `file_states` に保存するので、この形は後から変えない。採番は 15 桁まで（命名規則で保証。JavaScript の数値で正確に表せる桁数）。
+ *
+ * @param p - 命名規則の検証を通った分解結果。
+ * @returns 請求書のキー。
+ */
+export const invoiceKeyOf = (p: ParsedInvoiceFilename): string =>
+  `${p.yy}-${p.mmdd}-${p.seqNumber}_${p.customerId.toLowerCase()}`;
 const yearMonthOf = (p: ParsedInvoiceFilename): string => `${p.year}-${String(p.month).padStart(2, '0')}`;
 
 const compareFiles = (a: MatchedDriveFile, b: MatchedDriveFile): number =>
@@ -41,7 +56,7 @@ const compareFiles = (a: MatchedDriveFile, b: MatchedDriveFile): number =>
 function findConflicts(files: readonly MatchedDriveFile[]): string[] {
   const byKey = new Map<string, MatchedDriveFile[]>();
   for (const file of files) {
-    const key = duplicateKey(file.parsed);
+    const key = invoiceKeyOf(file.parsed);
     const list = byKey.get(key) ?? [];
     list.push(file);
     byKey.set(key, list);
@@ -66,6 +81,8 @@ export function matchDriveFiles(
         fileId: file.id,
         fileName: file.name,
         ...(file.webViewLink !== undefined && { webViewLink: file.webViewLink }),
+        ...(file.sha256 !== undefined && { sha256: file.sha256 }),
+        invoiceKey: invoiceKeyOf(parsed),
         parsed
       }
     ];
@@ -86,10 +103,10 @@ export function matchDriveFiles(
   const requestedKeys = new Set(
     request.filenames.flatMap(name => {
       const p = parseInvoiceFilename(name, invoiceFilePrefixes);
-      return p ? [duplicateKey(p)] : [];
+      return p ? [invoiceKeyOf(p)] : [];
     })
   );
-  const keyScope = parsedAll.filter(f => requestedKeys.has(duplicateKey(f.parsed)));
+  const keyScope = parsedAll.filter(f => requestedKeys.has(invoiceKeyOf(f.parsed)));
   const conflicts = findConflicts(keyScope);
   if (conflicts.length > 0) return { kind: 'duplicate_conflict', conflictingFilenames: conflicts };
 

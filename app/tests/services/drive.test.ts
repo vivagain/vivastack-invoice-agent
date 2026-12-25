@@ -43,11 +43,39 @@ describe('createDriveFolderReader', () => {
     const params = list.mock.calls[0]?.[0];
     expect(params).toMatchObject({
       pageSize: 1000,
-      fields: 'nextPageToken, incompleteSearch, files(id, name, webViewLink)'
+      fields: 'nextPageToken, incompleteSearch, files(id, name, webViewLink, sha256Checksum)'
     });
     expect(params?.q).toContain("'Folder_01-x' in parents");
     expect(params?.q).toContain("mimeType = 'application/pdf'");
     expect(params?.q).toContain('trashed = false');
+  });
+
+  test('TC-FR-06-06: keeps a lowercase 64-hex sha256Checksum and leaves it out when it is missing, uppercase, short or not a string', async () => {
+    const good = `${'a'.repeat(63)}0`;
+    const { client } = createClient([
+      {
+        files: [
+          { id: 'ok', name: 'ok.pdf', sha256Checksum: good },
+          { id: 'none', name: 'none.pdf' },
+          { id: 'upper', name: 'upper.pdf', sha256Checksum: good.toUpperCase().replace('0', 'F') },
+          { id: 'short', name: 'short.pdf', sha256Checksum: 'abc123' },
+          { id: 'num', name: 'num.pdf', sha256Checksum: 5 },
+          { id: 'null', name: 'null.pdf', sha256Checksum: null }
+        ]
+      }
+    ]);
+    const reader = createDriveFolderReader({ folderId: 'F1', driveClient: client });
+
+    const files = await reader.listPdfFiles();
+
+    expect(files).toEqual([
+      { id: 'ok', name: 'ok.pdf', sha256: good },
+      { id: 'none', name: 'none.pdf' },
+      { id: 'upper', name: 'upper.pdf' },
+      { id: 'short', name: 'short.pdf' },
+      { id: 'num', name: 'num.pdf' },
+      { id: 'null', name: 'null.pdf' }
+    ]);
   });
 
   test('rejects a folder id containing characters outside [A-Za-z0-9_-] without echoing it', () => {
@@ -103,7 +131,9 @@ describe('createDriveFolderReader', () => {
     const reader = createDriveFolderReader({ folderId: 'F1', driveClient: client });
 
     await expect(reader.listPdfFiles()).rejects.toBeInstanceOf(DriveLimitError);
-    expect(list.mock.calls[0]?.[0].fields).toBe('nextPageToken, incompleteSearch, files(id, name, webViewLink)');
+    expect(list.mock.calls[0]?.[0].fields).toBe(
+      'nextPageToken, incompleteSearch, files(id, name, webViewLink, sha256Checksum)'
+    );
   });
 
   test('fails closed with DriveLimitError when the page limit is reached while a nextPageToken remains', async () => {

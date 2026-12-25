@@ -2,6 +2,7 @@ import { Timestamp } from '@google-cloud/firestore';
 import { describe, expect, test, vi } from 'vitest';
 import {
   type ApprovalRequestDraft,
+  ApprovalRequestSchema,
   createApprovalStore,
   createEventStore,
   createPrepareStore,
@@ -480,11 +481,19 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
         fileId: 'f1',
         fileName: 'VS26-1031-01_CLS.pdf',
         webViewLink: 'https://drive.google.com/file/d/f1/view',
+        invoiceKey: '26-1031-1_cls',
+        sha256: 'c'.repeat(64),
+        sendHistory: 'unsent',
         alreadySent: false,
         lastSentAt: null,
         lastSendStatus: null,
+        lastFileId: null,
+        lastRequestId: null,
+        lastShareStatus: null,
+        lastShareExpiresAt: null,
         shareStatus: 'PRIVATE',
-        shareExpiresAt: null
+        shareExpiresAt: null,
+        otherRevokeFailed: false
       }
     ],
     previewEstimatedExpiresAt: '2027-01-23'
@@ -497,7 +506,9 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
     shareStatus: 'REVOKE_FAILED',
     shareExpiresAt: '2026-12-01',
     revokedAt: null,
-    lastRequestId: 'Prev1'
+    lastRequestId: 'Prev1',
+    invoiceKey: '26-1031-1_cls',
+    lastSentSha256: 'a'.repeat(64)
   };
 
   test('getFileStates makes no Firestore call for an empty list', async () => {
@@ -526,11 +537,35 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
     ['non-JST-date shareExpiresAt', { ...validFileState, shareExpiresAt: '2026/12/01' }],
     ['non-existent shareExpiresAt', { ...validFileState, shareExpiresAt: '2026-02-30' }],
     ['fileId differing from the document id', { ...validFileState, fileId: 'f2' }],
-    ['missing shareStatus', { ...validFileState, shareStatus: undefined }]
+    ['missing shareStatus', { ...validFileState, shareStatus: undefined }],
+    ['missing invoiceKey', { ...validFileState, invoiceKey: undefined }],
+    ['invoiceKey with an uppercase code', { ...validFileState, invoiceKey: '26-1031-1_CLS' }],
+    ['invoiceKey with a 16-digit sequence number', { ...validFileState, invoiceKey: '26-1031-1234567890123456_cls' }],
+    ['missing lastSentSha256', { ...validFileState, lastSentSha256: undefined }],
+    ['uppercase lastSentSha256', { ...validFileState, lastSentSha256: 'A'.repeat(64) }],
+    ['short lastSentSha256', { ...validFileState, lastSentSha256: 'abc' }],
+    ['a send status without lastSentAt', { ...validFileState, lastSentAt: null }],
+    ['a send status without lastSentSha256', { ...validFileState, lastSentSha256: null }],
+    ['a send status without lastRequestId', { ...validFileState, lastRequestId: null }]
   ])('getFileStates fails closed with FileStateSchemaError on %s', async (_name, doc) => {
     const { db } = createFakeFirestore({ 'file_states/f1': doc });
 
     await expect(createApprovalStore(db, () => NOW).getFileStates(['f1'])).rejects.toBeInstanceOf(FileStateSchemaError);
+  });
+
+  test('getFileStates accepts a never-sent document (all send fields null)', async () => {
+    const never = {
+      ...validFileState,
+      lastSentAt: null,
+      lastSendStatus: null,
+      lastSentSha256: null,
+      lastRequestId: null
+    };
+    const { db } = createFakeFirestore({ 'file_states/f1': never });
+
+    const states = await createApprovalStore(db, () => NOW).getFileStates(['f1']);
+
+    expect(states.get('f1')).toMatchObject({ lastSendStatus: null, lastSentSha256: null });
   });
 
   test('getFileStates rejects unsafe Drive file ids without reading Firestore', async () => {
@@ -549,6 +584,128 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
     await expect(
       createApprovalStore(db, { clock: () => NOW, transactionTimeoutMs: 10 }).getFileStates(['f1'])
     ).rejects.toThrow(/timeout/i);
+  });
+
+  describe('ApprovalRequestSchema files[] (own file vs. last send)', () => {
+    const NOW_TS = Timestamp.fromDate(NOW);
+    const stored = (filePatch: Record<string, unknown>) => ({
+      ...DRAFT,
+      status: 'PENDING',
+      previewMessageTs: '1700000001.000100',
+      approvedBy: null,
+      createdAt: NOW_TS,
+      expiresAt: NOW_TS,
+      updatedAt: NOW_TS,
+      files: [{ ...DRAFT.files[0], ...filePatch }]
+    });
+
+    test('accepts a correction whose last send was another file, keeping own and last share states apart', () => {
+      const parsed = ApprovalRequestSchema.safeParse(
+        stored({
+          sendHistory: 'correction',
+          alreadySent: true,
+          lastSentAt: NOW_TS,
+          lastSendStatus: 'SENT',
+          lastFileId: 'old',
+          lastRequestId: 'Prev1',
+          lastShareStatus: 'PUBLIC',
+          lastShareExpiresAt: '2026-12-01',
+          shareStatus: 'REVOKE_FAILED',
+          shareExpiresAt: null,
+          otherRevokeFailed: true
+        })
+      );
+      expect(parsed.success).toBe(true);
+    });
+
+    test.each([
+      ['an unknown sendHistory', { sendHistory: 'resent' }],
+      ['a missing sha256', { sha256: undefined }],
+      ['a short sha256', { sha256: 'abc' }],
+      ['a missing invoiceKey', { invoiceKey: undefined }],
+      ['an unknown lastShareStatus', { lastShareStatus: 'OPEN' }],
+      ['a missing otherRevokeFailed', { otherRevokeFailed: undefined }],
+      ['a non-boolean otherRevokeFailed', { otherRevokeFailed: 'yes' }]
+    ])('rejects %s', (_name, patch) => {
+      expect(ApprovalRequestSchema.safeParse(stored(patch)).success).toBe(false);
+    });
+  });
+
+  describe('findFileStatesByInvoiceKeys (D5)', () => {
+    const keyDoc = (id: string, invoiceKey: string) => ({ ...validFileState, fileId: id, invoiceKey });
+
+    test('makes no Firestore call for an empty list', async () => {
+      const { db, queryCalls } = createFakeFirestore();
+
+      const found = await createApprovalStore(db, () => NOW).findFileStatesByInvoiceKeys([]);
+
+      expect(found).toEqual([]);
+      expect(queryCalls).toEqual([]);
+    });
+
+    test('finds documents of any file id by one `in` query on invoiceKey, including a renamed copy of the same invoice', async () => {
+      const { db, queryCalls } = createFakeFirestore({
+        'file_states/old': keyDoc('old', '26-1031-1_cls'),
+        'file_states/other': keyDoc('other', '26-1031-2_cls')
+      });
+
+      const found = await createApprovalStore(db, () => NOW).findFileStatesByInvoiceKeys([
+        '26-1031-1_cls',
+        '26-1031-1_cls'
+      ]);
+
+      expect(found.map(f => f.fileId)).toEqual(['old']);
+      expect(queryCalls).toEqual([
+        { collection: 'file_states', field: 'invoiceKey', op: 'in', values: ['26-1031-1_cls'] }
+      ]);
+    });
+
+    test('splits 31 unique keys into two queries of 30 and 1 (Firestore allows 30 values per in)', async () => {
+      const keys = Array.from({ length: 31 }, (_, i) => `26-1031-${i + 1}_cls`);
+      const { db, queryCalls } = createFakeFirestore({
+        'file_states/first': keyDoc('first', keys[0] as string),
+        'file_states/last': keyDoc('last', keys[30] as string)
+      });
+
+      const found = await createApprovalStore(db, () => NOW).findFileStatesByInvoiceKeys(keys);
+
+      expect(queryCalls.map(q => q.values.length)).toEqual([30, 1]);
+      expect(found.map(f => f.fileId).sort()).toEqual(['first', 'last']);
+    });
+
+    test('fails closed with FileStateSchemaError when a found document breaks the contract or its id', async () => {
+      const broken = createFakeFirestore({ 'file_states/a': { ...keyDoc('a', '26-1031-1_cls'), shareStatus: 'OPEN' } });
+      const wrongId = createFakeFirestore({ 'file_states/a': keyDoc('b', '26-1031-1_cls') });
+
+      await expect(
+        createApprovalStore(broken.db, () => NOW).findFileStatesByInvoiceKeys(['26-1031-1_cls'])
+      ).rejects.toBeInstanceOf(FileStateSchemaError);
+      await expect(
+        createApprovalStore(wrongId.db, () => NOW).findFileStatesByInvoiceKeys(['26-1031-1_cls'])
+      ).rejects.toBeInstanceOf(FileStateSchemaError);
+    });
+
+    test('rejects a malformed key without querying Firestore', async () => {
+      const { db, queryCalls } = createFakeFirestore();
+
+      await expect(
+        createApprovalStore(db, () => NOW).findFileStatesByInvoiceKeys(['26-1031-1_CLS'])
+      ).rejects.toBeInstanceOf(FileStateSchemaError);
+      expect(queryCalls).toEqual([]);
+    });
+
+    test('times out instead of hanging', async () => {
+      const { db } = createFakeFirestore();
+      (db as unknown as { collection: () => unknown }).collection = () => ({
+        where: () => ({ get: () => new Promise(() => {}) })
+      });
+
+      await expect(
+        createApprovalStore(db, { clock: () => NOW, transactionTimeoutMs: 10 }).findFileStatesByInvoiceKeys([
+          '26-1031-1_cls'
+        ])
+      ).rejects.toThrow(/timeout/i);
+    });
   });
 
   test('beginApprovalPosting creates a POSTING request and sets postAttempted atomically', async () => {

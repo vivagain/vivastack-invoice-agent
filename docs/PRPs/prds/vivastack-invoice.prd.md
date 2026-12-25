@@ -350,7 +350,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | complete | with 1 | - | `docs/PRPs/plans/completed/phase-2-app-foundation.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #5 |
 | 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | complete | with 4 | 1, 2 | `docs/PRPs/plans/completed/phase-3-infra-deploy.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #9, #10, #13 |
 | 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | complete | with 3 | 1, 2 | `docs/PRPs/plans/completed/phase-4-request-preview.plan.md` | whisper | 2026-12-23 | 2026-12-24 | #15, #16, #17, #19, #20, #21, #25 |
-| 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | in-progress | with 8（最初のスライスまで） | 3, 4, 8 | - | whisper | 2026-12-25 | - | - |
+| 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | in-progress | with 8（最初のスライスまで） | 3, 4, 8 | `docs/PRPs/plans/phase-5-approval-send.plan.md` | whisper | 2026-12-25 | - | - |
 | 6 | 自動解除と失効 | 日次バッチ、再試行、警告 | pending | - | 5 | - | - | - | - | - |
 | 7 | 本番化と受入 | `prod` 環境、手順書、試験運用 | pending | - | 6 | - | - | - | - | - |
 | 8 | Slack の受け口の分離 | 停止した状態から 3 秒以内に応答する小さいサービス | in-progress | - | 3, 4 | `docs/PRPs/plans/phase-8-slack-receiver.plan.md` | whisper | 2026-12-24 | - | #35, #37, #38 |
@@ -411,7 +411,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 - **Goal**: 事務担当者が、本番で安心して使えるようにする
 - **Scope**: `prod` 用の Gmail アカウントの用意（人の作業。Phase 7 の開始までに済ませる）、`prod` の GCP プロジェクト `vivastack-invoice-prod`（予定）の作成（請求先とラベルを含む）、この ID を通すための検査の修正（今は、`infra/modules/gcp-app/variables.tf` が `vivastack-invoice-prod-` で始まる ID だけを、`deploy.yml` が末尾に `-<数字>` の付く ID だけを通す。モジュールのテストも合わせる）、GitHub の変数 `PROD_PROJECT_ID`・`PROD_PROJECT_NUMBER` の登録、`prod` の環境・Slack アプリ・Gmail の認証、顧客マスタの登録、`INVOICE_FILE_PREFIXES` の設定（`VS` だけ）、`旧版` フォルダの作成、手順書（使い方・誤送信時の対応・Gmail の再認証・解除に失敗したときの対応と終わらせ方・ファイルの移動・PDF が変わって中止されたときの対応・訂正のしかた（「User Flow」のとおり。送信済みの PDF に上書きしない、採番を変えない。訂正版を送る前に旧ファイルを見えなくしたいときは、Drive で共有を手動で解除する））、社内宛ての試験送信、最初の取引先への送信
 - **対象の要件**: すべて（`prod` での確認）
-- **着手の条件**: 本体の Cloud Run を非公開にする（`invoker_iam_disabled` をやめ、呼び出し元のアカウントだけに `run.invoker` を付ける）。受け口を分けた後は、本体を公開する理由がないため
+- **着手の条件**: 本体の Cloud Run を非公開にする（`invoker_iam_disabled` をやめ、呼び出し元のアカウントだけに `run.invoker` を付ける）。受け口を分けた後は、本体を公開する理由がないため。あわせて、受け口が乗っ取られたときの承認の偽造への対策を、Phase 5 の案 A（ボタンに推測できないコードを入れる）から、案 B（承認者の絵文字を Slack に確かめる）か案 C（承認者だけに見える 2 回目の確認）に強めるかを決める（2026-12-25 に決定。案の比較は `docs/PRPs/plans/phase-5-approval-send.plan.md` の Q1）。案 A では、押された「拒否」を「承認」にすり替えられることを防げないため
 - **Success signal**: 事務担当者が手順書だけを見て社内宛てに送れ、その後、最初の取引先への送信が成功する
 
 **Phase 8: Slack の受け口の分離**（Phase 5 より先に行う）
