@@ -115,11 +115,17 @@ resource "google_cloud_tasks_queue" "app" {
     max_doublings      = 4
   }
 
+  # Logs every attempt, so that the alert (alert.tf) sees a task that never reached the app. The documentation
+  # does not say what the log holds, so check that no task body (the request text) is in it (NFR-06, infra/README.md 8-(f)).
+  stackdriver_logging_config {
+    sampling_ratio = 1.0
+  }
+
   depends_on = [google_project_service.this]
 }
 
-# Calls /health so that the service does not stop during working hours. Slack buttons need a reply within
-# 3 seconds and are not sent again, but a stopped service needs longer than that to start. An instance
+# Off by default. Calls /health so that the app does not stop during working hours, which makes a preview
+# about 4 seconds faster. Slack does not need it: the receiver answers in time from a stopped state. An instance
 # stops after about 15 minutes without requests. This costs less than min_instance_count = 1, because an
 # instance above the minimum is not billed while it is idle.
 resource "google_cloud_scheduler_job" "keep_warm" {

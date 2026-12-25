@@ -1,6 +1,6 @@
 # Implementation Report: Phase 8 Slack の受け口の分離
 
-- **計画**: `docs/PRPs/plans/phase-8-slack-receiver.plan.md`
+- **計画**: `docs/PRPs/plans/completed/phase-8-slack-receiver.plan.md`
 - **PRD**: `docs/PRPs/prds/vivastack-invoice.prd.md`（Phase 8、Status: `in-progress`）
 
 ## スライス 1（2026-12-24、ブランチ `feat/phase-8`）
@@ -97,7 +97,7 @@ Slack の受け口の Cloud Run サービス（`vivastack-invoice-<env>-slack`�
 | `infra/modules/gcp-app/tests/module.tftest.hcl` | 上のテスト |
 | `infra/README.md` | 8 を 2 つのサービスに直した（稼働中のイメージの確認、復旧の読み替え、API・追加の件数）。8-(f)「警告の通知先を作る」を足した |
 | `AGENTS.md` | 手作業にするものに、警告の通知先を 1 行足した |
-| `docs/PRPs/plans/phase-8-slack-receiver.plan.md` | スライス 2 の Status を `complete` にした（GATE 1 の決定の未 commit の変更は残した） |
+| `docs/PRPs/plans/completed/phase-8-slack-receiver.plan.md` | スライス 2 の Status を `complete` にした（GATE 1 の決定の未 commit の変更は残した） |
 
 本番コード（`.tf`、テスト・文書を除く）：約 277 行・10 ファイル（新 2・更新 8。レビューの修正と、`envs/dev`・`envs/prod` を含む）。
 
@@ -433,3 +433,39 @@ Slack の受け口の Cloud Run サービス（`vivastack-invoice-<env>-slack`�
 - 本体から外す環境変数は、`SLACK_SIGNING_SECRET` と `CLOUD_TASKS_QUEUE` の 2 つ。`GCP_REGION` は残す（Q2）。本体の、署名の鍵の読み取りとキューへの投入の権限も外す。
 - スライス 5 が `dev` にデプロイされた後に適用する。先に適用すると、本体が起動しない。
 - `module.tftest.hcl` の、本体が署名の鍵を読めることを確かめる検査を反転する（R1-6）。
+
+### `dev` での確認（2026-12-25、PR #44 のマージの後）
+
+- `deploy-dev.yml` は成功。両方のサービスの `/health` が `31f6ecc…` を返した。本体の `POST /slack/events` は 404、受け口は署名なしで 401。
+- テストの依頼 1 件：受け口の応答 0.29 秒、投稿からプレビューまで約 6 秒、プレビューは 1 つ。確認のための署名なしの呼び出しのほかに、WARNING 以上のログはない。
+
+## スライス 6（2026-12-25、ブランチ `feat/phase-8-s6`）
+
+### 概要
+
+本体から、使わなくなった権限と環境変数を外し、日中の呼び出しをやめ、届けられなかったタスクを警告に足した（infra だけ）。早く進めるため、phase-implementer を呼ばず、メインのセッションが実装した。
+
+### TDD の記録
+
+- RED：モジュールのテストを先に直し、`dev_service_settings` が 4 件の理由で失敗した（環境変数、秘密の値の環境変数、読める秘密の値の一覧、キューのログの設定がない）。`terraform test` は最初の失敗で残りを飛ばすので、警告の条件と日中の呼び出しのテストの失敗は、個別には見ていない。
+- GREEN：43 件成功。`terraform validate`（`dev`・`prod`）、`terraform fmt`、`yamllint`、`markdownlint-cli2` も成功。
+
+### 変えたもの
+
+| ファイル | 変更 |
+|---|---|
+| `identities.tf` | 本体の、キューへの投入（`app_enqueuer`）と署名の鍵の読み取りの権限を削除。`app_acts_as_tasks` は残す（Q2） |
+| `service.tf` | 本体の `SLACK_SIGNING_SECRET`・`CLOUD_TASKS_QUEUE` を削除。`GCP_REGION` は残す（Q2）。古い説明を直した |
+| `main.tf`・`variables.tf` | キューのログを有効にした（すべての試行）。`keep_warm_schedule` の既定を `null` にした（仕組みは残す） |
+| `alert.tf` | 1 つの条件に、キューの `OK` で終わらなかった試行を足した。条件の数は 1 のまま。説明文も直した |
+| `README.md` | 構成図から日中の呼び出しを外し、キューのログを足した |
+| `infra/README.md` | 8-(a) の日中の呼び出し、8-(b) の件数（38 → 35）、8-(f) の 3 つ目の組の確かめ方 |
+
+`dev` への `plan`（2026-12-25、適用はしていない）：追加 0・変更 3・削除 3。削除は、本体の権限 2 つと Cloud Scheduler のジョブ。
+
+### 確かめられなかったこと（適用の後に確かめる）
+
+- キューのログの形。公式の「ログ」のページには、項目の名前も、依頼文（タスクの本文）が入らないことも書かれていない。条件は、スライス 4 で見つけた公式の例（`resource.type="cloud_tasks_queue"`・`attemptResponseLog.status`）に合わせた。適用の後に、成功した試行が `OK` になること、依頼文がログに出ないこと（NFR-06）、届かないタスクで警告が鳴ることを確かめる。形が違えば直す。
+- 本体が 2xx 以外を返した試行も、キューのログに `OK` でない `status` で出るか。出るなら、User-Agent で見分ける 2 つ目の組（偽造できる）は要らなくなるので、外す PR を出せる（レビューの R1-1）。
+- 本体が停止しているときの、プレビューまでの時間（見込みは約 10 秒）。
+- 初回の適用の件数（35）は、差分から計算した値で、空の環境では確かめていない。

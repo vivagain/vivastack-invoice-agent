@@ -81,7 +81,6 @@ flowchart TB
     receiver -->|"依頼を投入"| tasks
     tasks -->|"POST /internal/tasks/prepare（OIDC）"| app
     app -->|"プレビューをスレッドに投稿"| slack
-    scheduler -->|"平日の日中に GET /health<br/>（停止を防ぐ）"| app
 
     app <-->|"状態の読み書き"| firestore
     app -->|"依頼文の解釈"| gemini
@@ -90,6 +89,7 @@ flowchart TB
     secrets -->|"秘密の値"| receiver
     secrets -->|"秘密の値"| app
     receiver -->|"ログ"| monitoring
+    tasks -->|"試行のログ"| monitoring
     app -->|"ログ"| monitoring
 
     slack -.->|"承認・拒否<br/>POST /slack/interactions"| receiver

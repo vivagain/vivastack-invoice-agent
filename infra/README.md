@@ -399,7 +399,7 @@ Cloud Run のサービスは 2 つある。本体（`vivastack-invoice-<env>-app
   - Slack のユーザー ID（`approver_user_ids`）は入れてよい。
 - `terraform apply` の前に `plan` の結果を示し、了承を得る。変更や削除が出たら、適用しない。
 - 失敗の警告（`google_monitoring_alert_policy`）の通知先は、Terraform の外で作る（8-(f)）。通知先のメールアドレスを state に入れないため、`google_monitoring_notification_channel` は resource も data も使わない。ID（`alert_notification_channel`）だけを変数で渡す。
-- 停止した状態からの起動は、Slack のボタンの 3 秒に間に合わない。そこで、平日の 8:00〜19:50（JST）は、Cloud Scheduler が 10 分おきに `/health` を呼び、停止を防ぐ（`keep_warm_schedule`。`null` で止まる）。Cloud Run の最小のインスタンスは、待機料金がかかるので 0 のままにする。Cloud Scheduler の無料枠は、請求先アカウントごとに 3 件まで（ほかのプロジェクトのジョブも数える）。
+- Cloud Run の最小のインスタンスは、待機料金がかかるので 0 のままにする。Slack には、受け口が、停止した状態からでも 3 秒以内に応答する（Phase 8）。本体が停止しているときは、プレビューが約 4 秒遅くなる。気になるときは、`keep_warm_schedule` に予定を書くと、Cloud Scheduler が本体の `/health` を定期的に呼び、停止を防ぐ（既定は `null` で、呼ばない）。Cloud Scheduler の無料枠は、請求先アカウントごとに 3 件まで（ほかのプロジェクトのジョブも数える）。
 
 ### 8-(b) 初回
 
@@ -416,7 +416,7 @@ terraform apply -input=false app.tfplan
 
 # （9 の [人] の手順で、版 1 を入れる）
 
-# 2 回目 [承認]：残り（38 件の追加だけ。受け口のサービスと 2 つのアカウント、警告を含む）
+# 2 回目 [承認]：残り（35 件の追加だけ。受け口のサービスと 2 つのアカウント、警告を含む）
 terraform plan -input=false -out=app.tfplan
 terraform apply -input=false app.tfplan
 rm -f app.tfplan
@@ -597,7 +597,7 @@ gcloud run services describe vivastack-invoice-dev-app \
 
 1. 出力された ID を、`infra/envs/dev/main.tf` の `module "app"` の `alert_notification_channel` に書く（ID は秘密ではなく、アドレスを含まない）。書いた後に `terraform validate` が通る。
 2. 確認：`gcloud beta monitoring channels list --project vivastack-invoice-dev-518512 --format='value(name,type,displayName,enabled,verificationStatus)'`。`labels` は出さない。同じ表示名の通知先が 2 つ以上あれば、作り直したものなので、使わない方を消す（`gcloud beta monitoring channels delete <ID>`。[承認]）。
-3. 適用の後、`dev` で 2 つの組を、わざと起こして通知が届くことを確かめる（Phase 8 のタスク 6 の検証。どちらも [承認]）。通知は 30 分に 1 回までなので、2 つの間は 30 分以上あける。2 通目が届くことで、警告が開いたままでも次の通知が出ることも確かめられる。1 回ごとに、1 日 20 件の上限を 1 件使う。**警告を作った直後は、一致しても発火しないことがある**（2026-12-24 は、作成の 32 秒後の呼び出しでは発火せず、約 6 分後の同じ呼び出しで発火した）。作成から 5 分以上あけて起こす。発火したかは、Monitoring のアラートの一覧で確かめられる。
+3. 適用の後、`dev` で 3 つの組を、わざと起こして通知が届くことを確かめる（Phase 8 のタスク 6 の検証。3 つとも [承認]）。通知は 30 分に 1 回までなので、それぞれの間は 30 分以上あける。2 通目が届くことで、警告が開いたままでも次の通知が出ることも確かめられる。1 回ごとに、1 日 20 件の上限を 1 件使う。**警告を作った直後は、一致しても発火しないことがある**（2026-12-24 は、作成の 32 秒後の呼び出しでは発火せず、約 6 分後の同じ呼び出しで発火した）。作成から 5 分以上あけて起こす。発火したかは、Monitoring のアラートの一覧で確かめられる。
    - 2 つ目の組（Cloud Tasks から本体への、受け付けられない依頼）：本体の URL の `/internal/tasks/prepare` に、User-Agent を `Google-Cloud-Tasks` にした POST を、認証なしで送る。401 になり、処理は動かない。
 
      ```bash
@@ -615,6 +615,27 @@ gcloud run services describe vivastack-invoice-dev-app \
        https://logging.googleapis.com/v2/entries:write \
        -d '{"entries":[{"logName":"projects/vivastack-invoice-dev-518512/logs/alert-test","severity":"ERROR","textPayload":"alert test, not a real failure","resource":{"type":"cloud_run_revision","labels":{"project_id":"vivastack-invoice-dev-518512","service_name":"vivastack-invoice-dev-slack","location":"asia-northeast1","revision_name":"alert-test","configuration_name":"vivastack-invoice-dev-slack"}}}]}'
      ```
+   - 3 つ目の組（キューのログ。Cloud Tasks が本体に届けられなかった依頼も見つける）：届かない URL へのタスクをキューに 1 件入れる。本文もトークンもなく、`.invalid` は実在しない名前なので、外にも本体にも届かない。`OK` でない `status` がログに出るのを待ってから、再試行が続かないようタスクを消す（消し忘れても、5 回・20 分で止まる）。
+
+     ```bash
+     P=vivastack-invoice-dev-518512 Q=vivastack-invoice-dev-app TASK=alert-test-$(date +%Y%m%d%H%M%S)
+     gcloud tasks create-http-task "$TASK" --queue "$Q" --location asia-northeast1 --project "$P" \
+       --url https://alert-test.invalid/ --method POST
+     for _ in $(seq 12); do   # ログが出るまで、最長で約 1 分待つ
+       STATUS=$(gcloud logging read "resource.type=\"cloud_tasks_queue\" AND \"$TASK\" AND jsonPayload.attemptResponseLog.status:*" \
+         --project "$P" --freshness 10m --limit 1 --format='value(jsonPayload.attemptResponseLog.status)')
+       [ -n "$STATUS" ] && break; sleep 5
+     done; echo "status: ${STATUS:-（ログなし）}"
+     gcloud tasks delete "$TASK" --queue "$Q" --location asia-northeast1 --project "$P" --quiet
+     ```
+
+   - 鳴らないことと、ログの中身：テスト用の依頼を 1 件 Slack に投稿し、プレビューが出た後に、そのタスクのキューのログを見る。成功した試行の `status` が `OK` であること（違えば、依頼のたびに警告が鳴り、1 日 20 件の上限を使い切る）と、項目の名前に、本文・ヘッダー・トークンに当たるものがないこと（NFR-06）を確かめる。項目の名前だけを出し、値は出さない。
+
+     ```bash
+     gcloud logging read 'resource.type="cloud_tasks_queue"' --project vivastack-invoice-dev-518512 --freshness 10m --format=json \
+       | jq -c '.[] | {status: .jsonPayload.attemptResponseLog.status, keys: [paths(scalars) | map(tostring) | join(".")]}'
+     ```
+
 4. アドレスを変えるときは、新しい通知先を作って ID を差し替え、適用してから、古い通知先を消す。
 
 通知が届いたときの確かめ方と再開の方法は、警告の説明文（`alert.tf` の `documentation`）に書いてある。再開の方法は、依頼した人が Slack でもう一度メンションすること。

@@ -18,10 +18,6 @@ locals {
       secret  = "slack-bot-token"
       version = var.slack_bot_token_version
     }
-    SLACK_SIGNING_SECRET = {
-      secret  = "slack-signing-secret"
-      version = var.slack_signing_secret_version
-    }
     SPREADSHEET_ID = {
       secret  = "spreadsheet-id"
       version = var.spreadsheet_id_version
@@ -34,7 +30,8 @@ resource "google_cloud_run_v2_service" "app" {
   location = var.region
   ingress  = "INGRESS_TRAFFIC_ALL"
 
-  # Slack cannot send a Google token. The app verifies Slack signatures and OIDC tokens itself (NFR-01).
+  # The app verifies the OIDC token of every call to /internal itself (NFR-01). Slack calls only the
+  # receiver now, so Phase 7 can close this service to calls without a Google token.
   invoker_iam_disabled = true
 
   # A failed creation leaves the service tainted. This stops the next apply from replacing it.
@@ -57,8 +54,8 @@ resource "google_cloud_run_v2_service" "app" {
         # CPU only during requests. Without this line, a `resources` block switches it off.
         cpu_idle = true
 
-        # Extra CPU while the container starts. Slack buttons need a reply within 3 seconds, and
-        # min_instance_count stays 0 because an idle instance costs money.
+        # Extra CPU while the container starts, so that the preview comes sooner. min_instance_count
+        # stays 0 because an idle instance costs money.
         startup_cpu_boost = true
 
         limits = {
@@ -98,17 +95,11 @@ resource "google_cloud_run_v2_service" "app" {
       }
 
       env {
-        name  = "CLOUD_TASKS_QUEUE"
-        value = google_cloud_tasks_queue.app.name
-      }
-
-      env {
         name  = "TASKS_INVOKER_SA_EMAIL"
         value = google_service_account.tasks.email
       }
 
-      # The account of the receiver's calls. The app does not read this yet; it will accept it for
-      # /internal/tasks/prepare only (slice 3 of Phase 8).
+      # The account of the receiver's calls. The app accepts it for /internal/tasks/prepare only.
       env {
         name  = "TASKS_INTAKE_SA_EMAIL"
         value = google_service_account.intake.email

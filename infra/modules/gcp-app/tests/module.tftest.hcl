@@ -148,7 +148,6 @@ run "dev_service_settings" {
       ALLOWED_CHANNEL_ID     = "C0123456789"
       APP_ENV                = "dev"
       APPROVER_USER_IDS      = "*"
-      CLOUD_TASKS_QUEUE      = "vivastack-invoice-dev-app"
       FIRESTORE_DATABASE_ID  = "vivastack-invoice-dev-db"
       GCP_PROJECT_ID         = "vivastack-invoice-dev-000000"
       GCP_REGION             = "asia-northeast1"
@@ -185,10 +184,6 @@ run "dev_service_settings" {
         secret  = "vivastack-invoice-dev-slack-bot-token"
         version = "1"
       }
-      SLACK_SIGNING_SECRET = {
-        secret  = "vivastack-invoice-dev-slack-signing-secret"
-        version = "1"
-      }
       SPREADSHEET_ID = {
         secret  = "vivastack-invoice-dev-spreadsheet-id"
         version = "1"
@@ -208,10 +203,9 @@ run "dev_service_settings" {
       "drive-invoice-folder-id",
       "gemini-api-key",
       "slack-bot-token",
-      "slack-signing-secret",
       "spreadsheet-id",
     ] && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-oauth-client") && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-refresh-token")
-    error_message = "The app must read only the 6 secrets used through Phase 4 (excluding gmail-*)."
+    error_message = "The app must read only the 5 secrets that it uses. The signing secret belongs to the receiver, and gmail-* is not used yet."
   }
 
   assert {
@@ -262,7 +256,7 @@ run "dev_service_settings" {
 
   assert {
     condition     = google_cloud_run_v2_service.app.invoker_iam_disabled
-    error_message = "Slack cannot send a Google token, so the service must be open to calls (the app checks them)."
+    error_message = "The service stays open to calls until Phase 7 closes it. The app checks every call to /internal itself."
   }
 
   assert {
@@ -288,9 +282,25 @@ run "dev_service_settings" {
     condition     = google_cloud_tasks_queue.app.retry_config[0].max_attempts == 5 && google_cloud_tasks_queue.app.retry_config[0].max_retry_duration == "1200s"
     error_message = "The queue must stop retrying within the time that the revoke batch relies on."
   }
+
+  assert {
+    condition     = google_cloud_tasks_queue.app.stackdriver_logging_config[0].sampling_ratio == 1
+    error_message = "Every attempt must be logged. The alert finds the tasks that never reached the app in this log."
+  }
 }
 
-run "dev_keeps_the_service_warm_in_working_hours" {
+run "service_is_not_kept_warm_by_default" {
+  assert {
+    condition     = length(google_cloud_scheduler_job.keep_warm) == 0
+    error_message = "The receiver answers Slack in time from a stopped state, so no job may call the app by default."
+  }
+}
+
+run "keep_warm_can_be_turned_on" {
+  variables {
+    keep_warm_schedule = "*/10 8-19 * * 1-5"
+  }
+
   assert {
     condition = (
       google_cloud_scheduler_job.keep_warm[0].schedule == "*/10 8-19 * * 1-5"
@@ -307,17 +317,6 @@ run "dev_keeps_the_service_warm_in_working_hours" {
       && length(google_cloud_scheduler_job.keep_warm[0].http_target[0].oauth_token) == 0
     )
     error_message = "The job must only read /health, without credentials."
-  }
-}
-
-run "keep_warm_can_be_turned_off" {
-  variables {
-    keep_warm_schedule = null
-  }
-
-  assert {
-    condition     = length(google_cloud_scheduler_job.keep_warm) == 0
-    error_message = "A null schedule must create no job."
   }
 }
 
@@ -542,12 +541,6 @@ run "dev_receiver_roles" {
     )
     error_message = "Only the app acts as the tasks account."
   }
-
-  # The secret that the receiver reads must stay readable by the app too.
-  assert {
-    condition     = contains(keys(google_secret_manager_secret_iam_member.app), "slack-signing-secret")
-    error_message = "The app still verifies Slack signatures until the receiver replaces /slack/events."
-  }
 }
 
 run "dev_deploy_account_reaches_only_the_services" {
@@ -599,8 +592,12 @@ run "dev_alert_policy" {
       "AND httpRequest.requestUrl:\"/internal/\"",
       "AND httpRequest.userAgent:\"Google-Cloud-Tasks\"",
       "AND (httpRequest.status<200 OR httpRequest.status>=300))",
+      "OR (resource.type=\"cloud_tasks_queue\"",
+      "AND resource.labels.queue_id=\"vivastack-invoice-dev-app\"",
+      "AND jsonPayload.attemptResponseLog.status:*",
+      "AND NOT jsonPayload.attemptResponseLog.status=\"OK\")",
     ])
-    error_message = "The filter must match ERROR logs of both services, and non-2xx answers of /internal/ to Cloud Tasks. Signature rejections (401 from other callers) must not match."
+    error_message = "The filter must match ERROR logs of both services, non-2xx answers of /internal/ to Cloud Tasks, and attempts of the queue that did not end with OK. Signature rejections (401 from other callers) must not match."
   }
 
   assert {

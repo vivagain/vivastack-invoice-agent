@@ -300,7 +300,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 
 **Architecture Notes**
 
-- 構成は設計書 1・2 を基に、Cloud Run を 2 つのサービスに分ける。Slack の受け口は、署名の検証と Cloud Tasks への投入だけを行う軽いサービスにし、重い処理は本体が非同期に行う（計画は `docs/PRPs/plans/phase-8-slack-receiver.plan.md`）。
+- 構成は設計書 1・2 を基に、Cloud Run を 2 つのサービスに分ける。Slack の受け口は、署名の検証と Cloud Tasks への投入だけを行う軽いサービスにし、重い処理は本体が非同期に行う（計画は `docs/PRPs/plans/completed/phase-8-slack-receiver.plan.md`）。
 - **公開の前に記録する。** Firestore に対象ファイルと期限（`share_expires_at`）を書いてから、Drive の権限を変える。解除バッチはこの記録を見る。
 - **判定の正本は Firestore にする。** 送信の状態・共有の状態・期限・送信済みかどうかは、Firestore の値で判定する。`send_logs` は人が読むための監査用の台帳で、書き換えても動作は変わらない。例外は、解除の失敗を手動で終わらせるとき（TC-FR-10-07）だけである。
 - **途中で止まった送信を後始末する。** 日次バッチは、開始から 1 時間以上 `PROCESSING` のままの依頼を調べる。タスクの再試行は 1 時間以内に終わるように設定する。`PROCESSING` だけでは送信の前か後かわからないため、次のように分ける。
@@ -353,7 +353,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | in-progress | with 8（最初のスライスまで） | 3, 4, 8 | `docs/PRPs/plans/phase-5-approval-send.plan.md` | whisper | 2026-12-25 | - | #40 |
 | 6 | 自動解除と失効 | 日次バッチ、再試行、警告 | pending | - | 5 | - | - | - | - | - |
 | 7 | 本番化と受入 | `prod` 環境、手順書、試験運用 | pending | - | 6 | - | - | - | - | - |
-| 8 | Slack の受け口の分離 | 停止した状態から 3 秒以内に応答する小さいサービス | in-progress | - | 3, 4 | `docs/PRPs/plans/phase-8-slack-receiver.plan.md` | whisper | 2026-12-24 | - | #35, #37, #38, #41, #44 |
+| 8 | Slack の受け口の分離 | 停止した状態から 3 秒以内に応答する小さいサービス | complete | - | 3, 4 | `docs/PRPs/plans/completed/phase-8-slack-receiver.plan.md` | whisper | 2026-12-24 | - | #35, #37, #38, #41, #44, #45 |
 
 ### Phase Details
 
@@ -394,7 +394,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 - **対象の要件**: FR-06（TC-FR-06-05・06）、FR-07〜FR-09、FR-12、FR-13、FR-15、NFR-01、NFR-02
 - **`send_logs` の書き方**: 1 通分の行をまとめて 1 回で追記する。追記は送信の成功を Firestore に保存した後に行い、失敗しても送信をやり直さず、記録だけを補う。やり直しで行が重複しないように、追記の前に `request_id` と `drive_file_id` の組があるかを確かめる
 - **着手の条件**: `send` の実装の前に、Phase 1 の V-13（7 日を過ぎたトークン）を確かめる。V-15（失効後の応答）は TC-FR-08-06 の判定に使う。V-13・V-15 の結果は `docs/PRPs/reports/phase-1-prerequisites-report.md` の「後日の記録」に書く
-- **先に行うこと**: `/slack/interactions` の前に、Slack の受け口を小さいサービスに分ける（`docs/PRPs/plans/phase-8-slack-receiver.plan.md`）。ボタンの操作は、3 秒以内に応答しないと押した人にエラーが出て、再送もされないが、今のアプリは停止した状態からの応答に 4.75 秒かかる（2026-12-24 に `dev` で測定）。待機料金をかけないため、最小のインスタンスは 0 のままにする。分け終わるまでは、平日の日中だけ、10 分おきの呼び出しで停止を防ぐ（`keep_warm_schedule`）。`/slack/interactions` は受け口に作る。`/internal/tasks/send` は、呼び出し元のアカウントを受け口の依頼用（`…-intake`）と分け、承認されていることを本体が Firestore で確かめる
+- **先に行うこと**: `/slack/interactions` の前に、Slack の受け口を小さいサービスに分ける（`docs/PRPs/plans/completed/phase-8-slack-receiver.plan.md`）。ボタンの操作は、3 秒以内に応答しないと押した人にエラーが出て、再送もされないが、今のアプリは停止した状態からの応答に 4.75 秒かかる（2026-12-24 に `dev` で測定）。待機料金をかけないため、最小のインスタンスは 0 のままにする。分け終わるまでは、平日の日中だけ、10 分おきの呼び出しで停止を防ぐ（`keep_warm_schedule`）。`/slack/interactions` は受け口に作る。`/internal/tasks/send` は、呼び出し元のアカウントを受け口の依頼用（`…-intake`）と分け、承認されていることを本体が Firestore で確かめる
 - **計画で決めること**: 受け口が乗っ取られたときの、承認の偽造への対策。受け口は署名の鍵を持ち、`/slack/interactions` も受けるので、押されていない承認を本体に伝えられる。承認の記録が受け口からの連絡だけをもとに作られるなら、本体が Firestore で確かめても防げない。鍵が漏れれば署名も作れるので、本体で署名を検証し直すだけでは足りない
 - **Success signal**: `dev` で許可リストのアドレスに 1 通届く。各段階で失敗を起こすテストで、TC-FR-08 と、TC-FR-09-01・02 の結果になる
 

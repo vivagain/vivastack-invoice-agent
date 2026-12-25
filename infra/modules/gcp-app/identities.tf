@@ -29,27 +29,22 @@ resource "google_project_iam_member" "app_firestore" {
   member  = google_service_account.app.member
 }
 
-resource "google_cloud_tasks_queue_iam_member" "app_enqueuer" {
-  name     = google_cloud_tasks_queue.app.name
-  location = google_cloud_tasks_queue.app.location
-  role     = "roles/cloudtasks.enqueuer"
-  member   = google_service_account.app.member
-}
-
+# Not used today: only the receiver adds tasks. Kept because the app will add the send tasks itself, to a
+# queue of its own (Phase 5).
 resource "google_service_account_iam_member" "app_acts_as_tasks" {
   service_account_id = google_service_account.tasks.name
   role               = "roles/iam.serviceAccountUser"
   member             = google_service_account.app.member
 }
 
-# Only the secrets that the service reads today. Each phase adds the ones it connects.
+# Only the secrets that the service reads today. Each phase adds the ones it connects. The signing secret is
+# the receiver's: with it, a stolen app could send forged requests to the receiver.
 resource "google_secret_manager_secret_iam_member" "app" {
   for_each = toset([
     "allowed-recipient-emails",
     "drive-invoice-folder-id",
     "gemini-api-key",
     "slack-bot-token",
-    "slack-signing-secret",
     "spreadsheet-id",
   ])
 
