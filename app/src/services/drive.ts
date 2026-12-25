@@ -2,7 +2,7 @@
  * @module services/drive
  * Google Drive API（`drive.readonly`）で請求書フォルダ直下の PDF 一覧を読み取り専用で取得する（書き込み系なし: TC-FR-06-01）。
  */
-import { auth, drive } from '@googleapis/drive';
+import { auth, drive, type drive_v3 } from '@googleapis/drive';
 import type { DrivePdfFile } from '../domain/drive-matcher.ts';
 import { SHA256_HEX_PATTERN } from '../domain/invoice-history.ts';
 
@@ -15,10 +15,10 @@ const DEFAULT_PAGE_TIMEOUT_MS = 15_000;
 const DEFAULT_DEADLINE_MS = 40_000;
 const DEFAULT_MAX_PAGES = 20;
 
-/** ページ上限または全体締切に達しても `nextPageToken` が残った（一覧が不完全な）ことを表すエラー。値は含めない。 */
+/** 上限または全体の締切に達しても、読むもの（一覧の続きのページ・PDF の中身）が残ったことを表すエラー。値は含めない。 */
 export class DriveLimitError extends Error {
   constructor() {
-    super('Drive listing exceeded the page limit or overall deadline');
+    super('Drive reading exceeded the page limit or overall deadline');
     this.name = 'DriveLimitError';
   }
 }
@@ -47,6 +47,38 @@ export type DriveListClient = Readonly<{
   }>;
 }>;
 
+/**
+ * 読み取り専用（{@link DRIVE_READONLY_SCOPE}）の Drive クライアントを生成する。
+ *
+ * @returns 実行環境のアカウントで認証するクライアント。通信は、最初の要求まで行わない。
+ */
+export const createReadonlyDriveClient = (): drive_v3.Drive =>
+  drive({ version: 'v3', auth: new auth.GoogleAuth({ scopes: [DRIVE_READONLY_SCOPE] }) });
+
+/**
+ * 時間の上限を付けて Drive への要求を行う。認証の待ちや、応答の中身の読み込みにも効く。
+ *
+ * @param timeoutMs - 上限（ミリ秒）。
+ * @param run - 要求。上限を過ぎると、渡した signal が中止になる。
+ * @returns `run` の結果。
+ * @throws {Error} 上限を過ぎた場合（値は含めない）、または `run` が失敗した場合。
+ */
+export async function runWithTimeout<T>(timeoutMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('Google Drive request timeout'));
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([run(controller.signal), timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** {@link createDriveFolderReader} の設定。`folderId` 以外は既定値（15s/ページ・全体 40s・20 ページ）とテスト用の差し替え。 */
 export type DriveFolderReaderOptions = Readonly<{
   folderId: string;
@@ -74,6 +106,7 @@ export type DriveFolderReader = Readonly<{
 /**
  * 一覧の 1 要素を {@link DrivePdfFile} にする。`sha256Checksum` は小文字 64 桁の 16 進のときだけ `sha256` に入れる。
  * ハッシュ値がない・形が違うことは一覧の失敗にしない（関係のないファイル 1 つで、すべての依頼を止めないため）。
+ * 普通の PDF でも、Drive が値を返さないことがある。依頼の対象なら、中身から計算する（`services/drive-content.ts`）。
  */
 function toPdfFile(entry: unknown): DrivePdfFile {
   if (typeof entry !== 'object' || entry === null) throw new DriveSchemaError();
@@ -102,40 +135,21 @@ export function createDriveFolderReader(options: DriveFolderReaderOptions): Driv
   const deadlineMs = options.deadlineMs ?? DEFAULT_DEADLINE_MS;
   const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES;
   const now = options.now ?? (() => performance.now());
-  const client: DriveListClient =
-    options.driveClient ??
-    drive({
-      version: 'v3',
-      auth: new auth.GoogleAuth({ scopes: [DRIVE_READONLY_SCOPE] })
-    });
+  const client: DriveListClient = options.driveClient ?? createReadonlyDriveClient();
   const query = `'${options.folderId}' in parents and mimeType = 'application/pdf' and trashed = false`;
 
-  async function fetchPage(pageToken: string | undefined, timeoutMs: number) {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error('Google Drive request timeout'));
-        controller.abort();
-      }, timeoutMs);
-    });
-    try {
-      return await Promise.race([
-        client.files.list(
-          {
-            q: query,
-            pageSize: PAGE_SIZE,
-            fields: 'nextPageToken, incompleteSearch, files(id, name, webViewLink, sha256Checksum)',
-            ...(pageToken !== undefined && { pageToken })
-          },
-          { timeout: timeoutMs, signal: controller.signal }
-        ),
-        timeoutPromise
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
+  const fetchPage = (pageToken: string | undefined, timeoutMs: number) =>
+    runWithTimeout(timeoutMs, signal =>
+      client.files.list(
+        {
+          q: query,
+          pageSize: PAGE_SIZE,
+          fields: 'nextPageToken, incompleteSearch, files(id, name, webViewLink, sha256Checksum)',
+          ...(pageToken !== undefined && { pageToken })
+        },
+        { timeout: timeoutMs, signal }
+      )
+    );
 
   async function listPdfFiles(): Promise<DrivePdfFile[]> {
     const startedAt = now();

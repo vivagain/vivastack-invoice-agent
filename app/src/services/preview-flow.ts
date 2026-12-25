@@ -18,6 +18,7 @@ import type { PrepareTaskPayload } from '../handlers/internal-prepare.ts';
 import { addDays, jstDate, jstDateTime } from '../utils/jst-date.ts';
 import type { Logger } from '../utils/logger.ts';
 import type { DriveFolderReader } from './drive.ts';
+import type { DriveContentHasher } from './drive-content.ts';
 import { type ApprovalRequestDraft, type ApprovalStore, type FileState, LeaseLostError } from './firestore.ts';
 import type { PrepareTaskResult } from './prepare-service.ts';
 
@@ -26,7 +27,7 @@ const SAVE_PREVIEW_ATTEMPTS = 2;
 /** 照合済みのファイルと、その送信履歴の判定（最後の送信は `file_states` の文書そのもの）。判定がないファイルは作れない。 */
 type FileWithHistory<F extends MatchedDriveFile> = Readonly<{ file: F; history: SendHistoryResult<FileState> }>;
 
-/** ハッシュ値（Drive の `sha256Checksum`）を取得できた、照合済みのファイル。 */
+/** ハッシュ値（Drive の `sha256Checksum`。なければ PDF の中身から計算したもの）がある、照合済みのファイル。 */
 type HashedDriveFile = MatchedDriveFile & Readonly<{ sha256: string }>;
 
 const hasSha256 = (file: MatchedDriveFile): file is HashedDriveFile => file.sha256 !== undefined;
@@ -76,6 +77,8 @@ export type PreviewPostingHelpers = Readonly<{
 /** {@link createPreviewFlow} の依存関係と設定。 */
 export type PreviewFlowOptions = Readonly<{
   driveFolderReader: DriveFolderReader;
+  /** Drive がハッシュ値を返さない PDF の、中身からの計算。 */
+  driveContentHasher: DriveContentHasher;
   approvalStore: ApprovalStore;
   invoiceFilePrefixes: readonly string[];
   appEnv: 'dev' | 'prod';
@@ -140,10 +143,28 @@ function buildDraft(
  * @returns {@link PreviewFlow} 実装オブジェクト。
  */
 export function createPreviewFlow(options: PreviewFlowOptions): PreviewFlow {
-  const { driveFolderReader, approvalStore, invoiceFilePrefixes, helpers, logger } = options;
+  const { driveFolderReader, driveContentHasher, approvalStore, invoiceFilePrefixes, helpers, logger } = options;
 
   const byMonth = (customer: MatchedCustomer, targetMonth: string) =>
     ({ kind: 'by_month', customerId: customer.customerId, targetMonth }) as const;
+
+  /**
+   * Drive がハッシュ値を返さなかったファイルだけ、中身から計算して足す。
+   *
+   * @returns 渡したものと同じ順のファイル。計算できないファイルは、ハッシュ値のないまま返す。
+   */
+  async function completeHashes(
+    files: readonly MatchedDriveFile[],
+    eventId: string
+  ): Promise<readonly MatchedDriveFile[]> {
+    const missing = files.filter(f => !hasSha256(f)).map(f => f.fileId);
+    if (missing.length === 0) return files;
+    const computed = await driveContentHasher.hashPdfContents(missing, eventId);
+    return files.map(file => {
+      const sha256 = file.sha256 ?? computed.get(file.fileId);
+      return sha256 === undefined ? file : { ...file, sha256 };
+    });
+  }
 
   /**
    * `file_states` をファイル ID とキーの両方で読み（並行）、ファイルごとに送信履歴を判定する。
@@ -304,11 +325,12 @@ export function createPreviewFlow(options: PreviewFlowOptions): PreviewFlow {
     }
 
     // ハッシュ値を取れないファイルは、プレビューと送信で同じ PDF だと確かめられないので、承認依頼を作らず知らせて終える（TC-FR-06-06）
-    const hashed = match.files.filter(hasSha256);
-    if (hashed.length !== match.files.length) {
+    const completed = await completeHashes(match.files, task.eventId);
+    const hashed = completed.filter(hasSha256);
+    if (hashed.length !== completed.length) {
       return clarify({
         kind: 'checksum_unavailable',
-        fileNames: match.files.filter(f => !hasSha256(f)).map(f => f.fileName)
+        fileNames: completed.filter(f => !hasSha256(f)).map(f => f.fileName)
       });
     }
 

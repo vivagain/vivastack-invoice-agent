@@ -6,7 +6,7 @@ import { type ParsedInvoiceFilename, parseInvoiceFilename } from './invoice-requ
 
 /**
  * Google Drive API から取得した PDF ファイルの最小表現。
- * `sha256` は Drive の `sha256Checksum`（小文字 64 桁の 16 進）。Drive が返さない・形が違うときは持たない。
+ * `sha256` は Drive の `sha256Checksum`（小文字 64 桁の 16 進）。Drive が返さない・形が違うときは持たない（普通の PDF でも起きる）。
  */
 export type DrivePdfFile = Readonly<{ id: string; name: string; webViewLink?: string; sha256?: string }>;
 

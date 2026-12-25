@@ -19,6 +19,7 @@ import {
 import type { PrepareTaskPayload } from '../handlers/internal-prepare.ts';
 import type { LogComponent, Logger, LogOutcome } from '../utils/logger.ts';
 import type { DriveFolderReader } from './drive.ts';
+import type { DriveContentHasher } from './drive-content.ts';
 import { type ApprovalStore, LeaseLostError, type PrepareStore } from './firestore.ts';
 import { type GeminiExtractor, GeminiOutputError } from './gemini.ts';
 import { createPreviewFlow, type PostOnceResult } from './preview-flow.ts';
@@ -61,6 +62,7 @@ export type PrepareServiceOptions = Readonly<{
   customerSheetReader: CustomerSheetReader;
   slackPoster: SlackPoster;
   driveFolderReader: DriveFolderReader;
+  driveContentHasher: DriveContentHasher;
   approvalStore: ApprovalStore;
   invoiceFilePrefixes: readonly string[];
   appEnv: 'dev' | 'prod';
@@ -227,6 +229,7 @@ export function createPrepareService(options: PrepareServiceOptions): PrepareSer
   // プレビュー経路も下で宣言する投稿の共通処理を通し、二重投稿の不変条件を共有する
   const previewFlow = createPreviewFlow({
     driveFolderReader: options.driveFolderReader,
+    driveContentHasher: options.driveContentHasher,
     approvalStore: options.approvalStore,
     invoiceFilePrefixes,
     appEnv: options.appEnv,

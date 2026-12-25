@@ -103,6 +103,7 @@ function createDeps(overrides?: {
   };
 
   const driveFolderReader = { listPdfFiles: vi.fn(async () => []) };
+  const driveContentHasher = { hashPdfContents: vi.fn(async () => new Map<string, string>()) };
   const approvalStore = {
     getFileStates: vi.fn(async () => new Map()),
     findFileStatesByInvoiceKeys: vi.fn(async () => []),
@@ -116,6 +117,7 @@ function createDeps(overrides?: {
     customerSheetReader,
     slackPoster,
     driveFolderReader,
+    driveContentHasher,
     approvalStore,
     appEnv: 'dev',
     shareTtlDays: 30,
