@@ -350,7 +350,7 @@ v1 では Must と Should をすべて作る。時期を理由に減らさない
 | 2 | アプリの土台と CI | 骨組み・設定の検証・ログ・日付処理・CI | complete | with 1 | - | `docs/PRPs/plans/completed/phase-2-app-foundation.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #5 |
 | 3 | インフラとデプロイ | Terraform、`dev` 環境、自動デプロイ | complete | with 4 | 1, 2 | `docs/PRPs/plans/completed/phase-3-infra-deploy.plan.md` | whisper | 2026-12-23 | 2026-12-23 | #9, #10, #13 |
 | 4 | 依頼からプレビューまで | 解釈・顧客の照合・PDF の検索・プレビュー | complete | with 3 | 1, 2 | `docs/PRPs/plans/completed/phase-4-request-preview.plan.md` | whisper | 2026-12-23 | 2026-12-24 | #15, #16, #17, #19, #20, #21, #25 |
-| 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | in-progress | with 8（最初のスライスまで） | 3, 4, 8 | `docs/PRPs/plans/phase-5-approval-send.plan.md` | whisper | 2026-12-25 | - | #40, #46, #47 |
+| 5 | 承認から送信まで | 承認・共有・送信・復元・記録 | in-progress | with 8（最初のスライスまで） | 3, 4, 8 | `docs/PRPs/plans/phase-5-approval-send.plan.md` | whisper | 2026-12-25 | - | #40, #46, #47, #48 |
 | 6 | 自動解除と失効 | 日次バッチ、再試行、警告 | pending | - | 5 | - | - | - | - | - |
 | 7 | 本番化と受入 | `prod` 環境、手順書、試験運用 | pending | - | 6 | - | - | - | - | - |
 | 8 | Slack の受け口の分離 | 停止した状態から 3 秒以内に応答する小さいサービス | complete | - | 3, 4 | `docs/PRPs/plans/completed/phase-8-slack-receiver.plan.md` | whisper | 2026-12-24 | 2026-12-25 | #35, #37, #38, #41, #44, #45 |
