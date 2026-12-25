@@ -42,7 +42,8 @@ export type InternalDecisionOptions = Readonly<{
 /**
  * `/internal/tasks/decision` の Express リクエストハンドラを生成する。
  * ペイロードを厳密検証し、不正なら無限再試行を防ぐため ERROR を記録して 200 を返す。承認コードはログに出さない。
- * 有効なら {@link DecisionService.handleDecision} に委譲する。例外は Express に渡り、500 になる（Cloud Tasks が再試行する）。
+ * 有効なら {@link DecisionService.handleDecision} に委譲する。結果が `retryable_error`（拒否の表示の更新・`notifiedAt` の保存の失敗）なら 503、
+ * それ以外は 200。例外は Express に渡り、500 になる（どちらも Cloud Tasks が再試行する）。
  *
  * @param options - 許可チャンネル ID・サービス・ロガー。
  * @returns Express 用のリクエストハンドラ。
@@ -58,7 +59,8 @@ export function createInternalDecisionHandler(options: InternalDecisionOptions):
       return;
     }
     const status = await options.decisionService.handleDecision(parsed.data);
-    // 操作の結果が何であっても、タスクとしては 200 で終える（再試行しても変わらない）
-    res.status(200).json({ status });
+    // 拒否は保存したが、表示の更新か `notifiedAt` の保存に失敗したときだけ 503（`prepare` と同じ。再試行で続きをやり直す）。
+    // それ以外は、操作の結果が何であっても 200 で終える（再試行しても変わらない）
+    res.status(status === 'retryable_error' ? 503 : 200).json({ status });
   };
 }

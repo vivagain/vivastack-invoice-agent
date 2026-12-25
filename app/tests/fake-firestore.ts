@@ -15,15 +15,68 @@ const IN_LIMIT = 30;
  * 初期文書から Fake の Firestore を生成する。
  *
  * @param initialDocs - `コレクション/ID` をキーとする初期文書。
- * @param options - `txDelayMs`: トランザクション開始前の遅延（ミリ秒）。
+ * @param options - `txDelayMs`: トランザクション開始前の遅延（ミリ秒）。`serialTransactions`: `true` のとき、トランザクションを 1 つずつ順に動かす
+ *   （実際の Firestore は、同じ文書を読み書きするトランザクションが重なると、後のものを最初からやり直す。その結果と同じにする）。
+ *   `replayTransactions`: `true` のとき、トランザクションの関数を 2 回呼び、1 回目の書き込みは捨てる（実際の Firestore が競合でやり直すときと同じ。既定は `false`）。
+ *   `betweenReplays`: `replayTransactions` のとき、1 回目と 2 回目の間に呼ぶ関数（別の操作が文書を変えた場合を再現する）。
  * @returns Firestore として渡せる `db` と、検査用の `docs`・呼び出しの記録（`getAllCalls`・`queryCalls`）。
  */
-export function createFakeFirestore(initialDocs: Record<string, StoredDoc> = {}, options: { txDelayMs?: number } = {}) {
+export function createFakeFirestore(
+  initialDocs: Record<string, StoredDoc> = {},
+  options: {
+    txDelayMs?: number;
+    serialTransactions?: boolean;
+    replayTransactions?: boolean;
+    betweenReplays?: (docs: Map<string, StoredDoc>) => void;
+  } = {}
+) {
   const docs = new Map<string, StoredDoc>(Object.entries(initialDocs).map(([k, v]) => [k, { ...v }]));
   const terminate = vi.fn(async () => {});
   const txOptionsHistory: unknown[] = [];
   const getAllCalls: string[][] = [];
   const queryCalls: { collection: string; field: string; op: string; values: unknown[] }[] = [];
+  let previousTransaction: Promise<unknown> = Promise.resolve();
+
+  /** トランザクションの関数を 1 回呼ぶ。書いたものは、関数が終わってから返す（反映は呼び出し側）。 */
+  const attempt = async <T>(fn: (tx: unknown) => Promise<T>) => {
+    const staged = new Map<string, StoredDoc>();
+    const tx = {
+      get: async (ref: { path: string }) => {
+        const data = docs.get(ref.path);
+        return {
+          exists: data !== undefined,
+          data: () => (data ? { ...data } : undefined)
+        };
+      },
+      set: (ref: { path: string }, data: StoredDoc) => {
+        staged.set(ref.path, { ...data });
+      },
+      update: (ref: { path: string }, patch: StoredDoc) => {
+        const current = staged.get(ref.path) ?? docs.get(ref.path);
+        if (!current) throw new Error(`NOT_FOUND: ${ref.path}`);
+        staged.set(ref.path, { ...current, ...patch });
+      }
+    };
+    const result = await fn(tx);
+    return { result, staged };
+  };
+
+  /** トランザクション 1 回分。`fn` が書いたものは、`fn` が終わってから反映する。`replayTransactions` のときは、1 回目の書き込みを捨てて、もう 1 回呼ぶ。 */
+  const runOne = async <T>(fn: (tx: unknown) => Promise<T>, txOptions?: unknown): Promise<T> => {
+    txOptionsHistory.push(txOptions);
+    if (options.txDelayMs !== undefined) {
+      await new Promise(resolve => setTimeout(resolve, options.txDelayMs));
+    }
+    if (options.replayTransactions === true) {
+      await attempt(fn);
+      options.betweenReplays?.(docs);
+    }
+    const { result, staged } = await attempt(fn);
+    for (const [key, value] of staged.entries()) {
+      docs.set(key, value);
+    }
+    return result;
+  };
 
   const makeDocRef = (path: string) => ({
     path,
@@ -57,33 +110,12 @@ export function createFakeFirestore(initialDocs: Record<string, StoredDoc> = {},
       })
     }),
     runTransaction: async <T>(fn: (tx: unknown) => Promise<T>, txOptions?: unknown): Promise<T> => {
-      txOptionsHistory.push(txOptions);
-      if (options.txDelayMs !== undefined) {
-        await new Promise(resolve => setTimeout(resolve, options.txDelayMs));
+      if (options.serialTransactions === true) {
+        const turn = previousTransaction.then(() => runOne(fn, txOptions));
+        previousTransaction = turn.catch(() => {});
+        return turn;
       }
-      const staged = new Map<string, StoredDoc>();
-      const tx = {
-        get: async (ref: { path: string }) => {
-          const data = docs.get(ref.path);
-          return {
-            exists: data !== undefined,
-            data: () => (data ? { ...data } : undefined)
-          };
-        },
-        set: (ref: { path: string }, data: StoredDoc) => {
-          staged.set(ref.path, { ...data });
-        },
-        update: (ref: { path: string }, patch: StoredDoc) => {
-          const current = staged.get(ref.path) ?? docs.get(ref.path);
-          if (!current) throw new Error(`NOT_FOUND: ${ref.path}`);
-          staged.set(ref.path, { ...current, ...patch });
-        }
-      };
-      const result = await fn(tx);
-      for (const [key, value] of staged.entries()) {
-        docs.set(key, value);
-      }
-      return result;
+      return runOne(fn, txOptions);
     },
     getAll: async (...refs: { path: string }[]) => {
       getAllCalls.push(refs.map(ref => ref.path));

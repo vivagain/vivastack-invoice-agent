@@ -5,6 +5,7 @@
 import {
   type ChatPostEphemeralArguments,
   type ChatPostMessageArguments,
+  type ChatUpdateArguments,
   LogLevel,
   WebClient,
   type Logger as WebLogger
@@ -27,6 +28,7 @@ export type SlackWebClientLike = Readonly<{
   chat: Readonly<{
     postMessage: (args: ChatPostMessageArguments) => Promise<{ ok?: boolean; ts?: string }>;
     postEphemeral: (args: ChatPostEphemeralArguments) => Promise<{ ok?: boolean }>;
+    update: (args: ChatUpdateArguments) => Promise<{ ok?: boolean }>;
   }>;
 }>;
 
@@ -76,6 +78,28 @@ export type SlackEphemeralPoster = Readonly<{
    * @throws {Error} 応答の `ok` が `true` 以外、または API 通信・タイムアウト失敗時。
    */
   postEphemeral: (params: PostEphemeralParams) => Promise<void>;
+}>;
+
+/** 投稿済みのメッセージの書き換えのパラメータ。 */
+export type UpdateMessageParams = Readonly<{
+  channelId: string;
+  /** 書き換えるメッセージの `ts`。 */
+  ts: string;
+  text: string;
+  blocks: readonly SlackBlock[];
+}>;
+
+/** 投稿済みのメッセージを書き換えるサービス。 */
+export type SlackMessageUpdater = Readonly<{
+  /**
+   * 投稿済みのメッセージの本文とブロックを置き換える（`chat.update`）。ボタンのないブロックを渡せば、ボタンは消える。
+   * 同じ内容で何度呼んでも結果は同じ（再試行してよい）。
+   *
+   * @param params - 書き換える先・本文・Block Kit ブロック。
+   * @throws {SlackPostRejectedError} Slack API が `ok: false` で拒否した場合（理由の文字列は保持しない）。
+   * @throws {Error} 応答の `ok` が `true` 以外、または API 通信・タイムアウト失敗時。
+   */
+  updateMessage: (params: UpdateMessageParams) => Promise<void>;
 }>;
 
 /** Slack スレッド投稿サービスインターフェース。 */
@@ -143,9 +167,11 @@ export function createSlackWebClient(
  * Slack スレッド投稿サービス {@link SlackPoster} を生成する。
  *
  * @param options - Bot トークン・ロガー・タイムアウト・クライアント差し替え設定。
- * @returns {@link SlackPoster} と {@link SlackEphemeralPoster} の実装オブジェクト。
+ * @returns {@link SlackPoster}・{@link SlackEphemeralPoster}・{@link SlackMessageUpdater} の実装オブジェクト。
  */
-export function createSlackPoster(options: SlackPosterOptions): SlackPoster & SlackEphemeralPoster {
+export function createSlackPoster(
+  options: SlackPosterOptions
+): SlackPoster & SlackEphemeralPoster & SlackMessageUpdater {
   const client: SlackWebClientLike =
     options.client ?? createSlackWebClient(options.botToken, options.logger, options.timeoutMs);
 
@@ -180,5 +206,20 @@ export function createSlackPoster(options: SlackPosterOptions): SlackPoster & Sl
     }
   }
 
-  return { postThreadMessage, postEphemeral };
+  async function updateMessage(params: UpdateMessageParams): Promise<void> {
+    const response = await client.chat.update({
+      channel: params.channelId,
+      ts: params.ts,
+      text: params.text,
+      blocks: [...params.blocks] as Extract<ChatUpdateArguments, { blocks?: unknown }>['blocks']
+    });
+    if (response.ok === false) {
+      throw new SlackPostRejectedError();
+    }
+    if (response.ok !== true) {
+      throw new Error('Slack chat.update returned non-true ok status');
+    }
+  }
+
+  return { postThreadMessage, postEphemeral, updateMessage };
 }

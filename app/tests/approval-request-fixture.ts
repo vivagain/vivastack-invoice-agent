@@ -19,6 +19,31 @@ export const CREATED_AT = new Date('2026-10-15T01:00:00.000Z');
 export const EXPIRES_AT = new Date('2026-10-18T01:00:00.000Z');
 
 /**
+ * 保存済みの承認依頼の `files[]` の 1 件（未送信。契約どおり）。
+ *
+ * @param fileName - ファイル名。
+ * @returns {@link ApprovalRequest} の `files` の要素。
+ */
+export const approvalFile = (fileName: string): ApprovalRequest['files'][number] => ({
+  fileId: `id-${fileName}`,
+  fileName,
+  webViewLink: null,
+  invoiceKey: '26-1031-1_cls',
+  sha256: 'a'.repeat(64),
+  sendHistory: 'unsent',
+  alreadySent: false,
+  lastSentAt: null,
+  lastSendStatus: null,
+  lastFileId: null,
+  lastRequestId: null,
+  lastShareStatus: null,
+  lastShareExpiresAt: null,
+  shareStatus: 'PRIVATE',
+  shareExpiresAt: null,
+  otherRevokeFailed: false
+});
+
+/**
  * 保存済みの `PENDING` の承認依頼（契約どおり）。
  *
  * @param patch - 上書きする項目。
@@ -32,6 +57,7 @@ export const approvalRequest = (patch: Partial<ApprovalRequest> = {}): ApprovalR
   previewMessageTs: PREVIEW_TS,
   requestedBy: 'U0000002',
   approvedBy: null,
+  notifiedAt: null,
   status: 'PENDING',
   customer: {
     customerId: 'CLS',

@@ -70,6 +70,27 @@ describe('createInternalDecisionHandler', () => {
     expect(handleDecision).toHaveBeenCalledExactlyOnceWith(VALID_PAYLOAD);
   });
 
+  test.each(['reject_confirmed', 'rejected', 'invalid', 'expired', 'not_available'] as const)(
+    'answers 200 for the outcome %s',
+    async outcome => {
+      const { post } = await serveDecision(async () => outcome);
+
+      const response = await post(VALID_PAYLOAD);
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ status: outcome });
+    }
+  );
+
+  test('answers 503 when the rejection is saved but the display or the notice is not, so that Cloud Tasks retries', async () => {
+    const { post } = await serveDecision(async () => 'retryable_error');
+
+    const response = await post({ ...VALID_PAYLOAD, action: 'reject' });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ status: 'retryable_error' });
+  });
+
   test('accepts the old button without a code', async () => {
     const { post, handleDecision } = await serveDecision();
 

@@ -293,6 +293,9 @@ function formatFileLine(file: FilePreviewState): string {
   return [`• ${name}`, ...warnings].join('\n');
 }
 
+/** Slack のユーザー ID ならメンション、そうでなければエスケープした文字にする（偽のメンションを作らせない）。 */
+const mentionOf = (userId: string): string => (SLACK_USER_ID_RE.test(userId) ? `<@${userId}>` : escapeMrkdwn(userId));
+
 /**
  * 承認・拒否ボタン付きの Slack プレビュー投稿ペイロードを生成する。
  * 宛先・ファイル・警告・本文のいずれかが 3,000 文字 / 50 ブロック上限で欠落する場合は承認ボタンを出さず分割依頼案内へ切り替える。
@@ -304,9 +307,7 @@ export function buildPreviewMessage(input: PreviewMessageInput): SlackMessagePay
   const ccLine = formatAddressLines('CC', input.customer.ccEmails.map(escapeMrkdwn));
   const contactName = toSingleLine(input.customer.contactName).trim();
   const contact = contactName ? `（${escapeMrkdwn(contactName)} 様）` : '';
-  const requester = SLACK_USER_ID_RE.test(input.requestedBy)
-    ? `<@${input.requestedBy}>`
-    : escapeMrkdwn(input.requestedBy);
+  const requester = mentionOf(input.requestedBy);
   const header = [
     '*請求書送信の承認プレビュー*',
     `申請者: ${requester}`,
@@ -359,6 +360,41 @@ export function buildPreviewMessage(input: PreviewMessageInput): SlackMessagePay
     ]
   });
   return { text: '請求書送信の承認プレビューです', blocks };
+}
+
+/** 拒否した後のプレビューの要約に出すファイル名の上限（これを超える分は「…他 N 件」とする）。 */
+const MAX_REJECTED_FILES = 30;
+
+/** {@link buildRejectedMessage} の入力。値はどれも `approval_requests` の文書から取る。 */
+export type RejectedMessageInput = Readonly<{
+  /** 拒否した人の Slack ユーザー ID。 */
+  rejectedBy: string;
+  companyName: string;
+  /** 対象月（`YYYY-MM`）。 */
+  targetMonth: string;
+  fileNames: readonly string[];
+}>;
+
+/**
+ * 拒否した後に、プレビューの投稿を書き換える内容（要約）を生成する。ボタン（actions ブロック）は含めない。
+ * メール本文・宛先・共有リンクは出さない。ファイル名は {@link MAX_REJECTED_FILES} 件までで、超えた分は件数だけ出す。
+ * @param input 拒否した人・会社名・対象月・ファイル名 @returns Slack の書き換えペイロード
+ */
+export function buildRejectedMessage(input: RejectedMessageInput): SlackMessagePayload {
+  const shown = input.fileNames.slice(0, MAX_REJECTED_FILES).map(name => `• ${inline(name)}`);
+  const omitted = input.fileNames.length - shown.length;
+  const text = [
+    '*請求書送信を拒否しました*',
+    `拒否した人: ${mentionOf(input.rejectedBy)}`,
+    `取引先: ${inline(input.companyName)}`,
+    `対象月: ${jpYm(input.targetMonth)}`,
+    `*対象ファイル（${input.fileNames.length} 件）*`,
+    ...shown,
+    ...(omitted > 0 ? [`…他 ${omitted} 件`] : [])
+  ].join('\n');
+  const blocks: SlackBlock[] = [];
+  pushSections(blocks, text, MAX_BLOCKS);
+  return { text: '請求書送信は拒否されました', blocks };
 }
 
 function renderClarificationText(input: ClarificationInput): string {

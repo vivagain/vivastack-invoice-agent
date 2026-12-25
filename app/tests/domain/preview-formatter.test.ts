@@ -7,6 +7,7 @@ import {
   buildClarificationMessage,
   buildEmailPreview,
   buildPreviewMessage,
+  buildRejectedMessage,
   buildSystemErrorMessage,
   escapeMrkdwn,
   type FilePreviewState,
@@ -604,5 +605,74 @@ describe('buildClarificationMessage & buildSystemErrorMessage', () => {
       expect(text).toContain('2026年10月');
       expect(text).toContain('例');
     }
+  });
+});
+
+describe('buildRejectedMessage (the preview after a rejection)', () => {
+  const input = {
+    rejectedBy: 'U0000001',
+    companyName: 'Example CLS Co',
+    targetMonth: '2026-10',
+    fileNames: ['VS26-1031-01_CLS.pdf', 'VS26-1031-02_CLS.pdf']
+  };
+  const textOf = (message: ReturnType<typeof buildRejectedMessage>): string =>
+    message.blocks.map(block => (block.type === 'section' ? block.text.text : '')).join('\n');
+
+  it('says it was rejected, by whom, for which company, month and files, with no buttons', () => {
+    const message = buildRejectedMessage(input);
+
+    expect(message.text).toBe('請求書送信は拒否されました');
+    expect(message.blocks.every(block => block.type === 'section')).toBe(true);
+    const text = textOf(message);
+    expect(text).toContain('拒否しました');
+    expect(text).toContain('拒否した人: <@U0000001>');
+    expect(text).toContain('取引先: Example CLS Co');
+    expect(text).toContain('対象月: 2026年10月');
+    expect(text).toContain('• VS26-1031-01_CLS.pdf');
+    expect(text).toContain('• VS26-1031-02_CLS.pdf');
+  });
+
+  it('does not show the mail, the addresses or the codes', () => {
+    const text = textOf(buildRejectedMessage(input));
+
+    expect(text).not.toContain('件名');
+    expect(text).not.toContain('@example.com');
+    expect(JSON.stringify(buildRejectedMessage(input).blocks)).not.toContain('"actions"');
+  });
+
+  it('escapes the company name and the file names, and keeps each on one line', () => {
+    const message = buildRejectedMessage({
+      ...input,
+      companyName: 'A <!channel> & B\nrejected-by: <@U9999999>',
+      fileNames: ['x <!here>\n• forged.pdf']
+    });
+
+    const text = textOf(message);
+    expect(text).not.toContain('<!channel>');
+    expect(text).not.toContain('<!here>');
+    expect(text).toContain('取引先: A &lt;!channel&gt; &amp; B rejected-by: &lt;@U9999999&gt;');
+    expect(text).toContain('• x &lt;!here&gt; • forged.pdf');
+    expect(text.split('\n').filter(line => line.startsWith('• '))).toHaveLength(1);
+  });
+
+  it('falls back to escaped text when the person is not a Slack user id', () => {
+    expect(textOf(buildRejectedMessage({ ...input, rejectedBy: '<!channel>' }))).toContain(
+      '拒否した人: &lt;!channel&gt;'
+    );
+  });
+
+  it('keeps within the 50 blocks and 3,000 characters of one block, and says how many files are left out', () => {
+    const fileNames = Array.from(
+      { length: 200 },
+      (_, i) => `VS26-1031-${String(i).padStart(3, '0')}_${'C'.repeat(200)}.pdf`
+    );
+
+    const message = buildRejectedMessage({ ...input, fileNames });
+
+    expect(message.blocks.length).toBeLessThanOrEqual(50);
+    for (const block of message.blocks) {
+      expect(block.type === 'section' && block.text.text.length <= 3000).toBe(true);
+    }
+    expect(textOf(message)).toContain('…他 170 件');
   });
 });
