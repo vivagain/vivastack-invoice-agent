@@ -1,7 +1,10 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { type AddressInfo, createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test } from 'vitest';
 import { validEnv as validEnvWithReceiverSecrets } from './helpers.ts';
@@ -143,21 +146,29 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
   });
 
   test('Phase 8: loads neither Bolt nor the Cloud Tasks library', async () => {
-    const hook = `import { registerHooks } from 'node:module';
-      const urls = [];
-      registerHooks({ load(url, context, next) { if (url.startsWith('file:')) urls.push(url); return next(url, context); } });
-      process.once('SIGTERM', () => console.log('LOADED ' + JSON.stringify(urls)));`;
-    const { child, exited, output } = start({ ...validEnv, PORT: '0' }, [
-      '--import',
-      `data:text/javascript,${encodeURIComponent(hook)}`
-    ]);
-    await expect.poll(output, { timeout: START_TIMEOUT_MS }).toContain('server.started');
-    child.kill('SIGTERM');
-    await exited;
-    const urls: string[] = JSON.parse(/LOADED (.*)/.exec(output())?.[1] ?? '[]');
-    // 読み込みの記録そのものが働いていることを、本体のコードで確かめる
-    expect(urls.some(url => url.endsWith('/src/handlers/internal-prepare.ts'))).toBe(true);
-    expect(urls.filter(url => /@slack[/+](bolt|oauth|socket-mode)|@google-cloud[/+]tasks/.test(url))).toEqual([]);
+    const dir = await mkdtemp(join(tmpdir(), 'loaded-files-'));
+    try {
+      const listFile = join(dir, 'urls.json');
+      // 一覧は約 15 万字ある。アプリのログと同じ出力に書くと、CI で途中が壊れたことがあるので、ファイルで受け渡す
+      const hook = `import { registerHooks } from 'node:module';
+        import { writeFileSync } from 'node:fs';
+        const urls = [];
+        registerHooks({ load(url, context, next) { if (url.startsWith('file:')) urls.push(url); return next(url, context); } });
+        process.once('SIGTERM', () => writeFileSync(process.env.LOADED_FILES_LIST, JSON.stringify(urls)));`;
+      const { child, exited, output } = start({ ...validEnv, PORT: '0', LOADED_FILES_LIST: listFile }, [
+        '--import',
+        `data:text/javascript,${encodeURIComponent(hook)}`
+      ]);
+      await expect.poll(output, { timeout: START_TIMEOUT_MS }).toContain('server.started');
+      child.kill('SIGTERM');
+      await exited;
+      const urls: string[] = JSON.parse(await readFile(listFile, 'utf8'));
+      // 読み込みの記録そのものが働いていることを、本体のコードで確かめる
+      expect(urls.some(url => url.endsWith('/src/handlers/internal-prepare.ts'))).toBe(true);
+      expect(urls.filter(url => /@slack[/+](bolt|oauth|socket-mode)|@google-cloud[/+]tasks/.test(url))).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test('exits with a failure and logs process.crashed when the port is already in use', async () => {
