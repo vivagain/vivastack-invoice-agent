@@ -91,14 +91,14 @@ resource "google_cloud_run_v2_service" "receiver" {
       }
 
       startup_probe {
-        # Check every second, so a started container gets traffic without waiting. Gives up after 60 s.
-        period_seconds    = 1
-        timeout_seconds   = 1
-        failure_threshold = 60
+        # The TCP check of Cloud Run's default. The fastest HTTP check is once per second, and it added
+        # 0.2 to 1.0 s after the receiver was ready (measured on dev), out of the 3 s that Slack waits.
+        # /health is still checked after each deploy (deploy.yml).
+        period_seconds    = 240
+        timeout_seconds   = 240
+        failure_threshold = 1
 
-        http_get {
-          path = "/health"
-        }
+        tcp_socket {}
       }
     }
   }
