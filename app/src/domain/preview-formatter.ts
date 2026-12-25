@@ -3,6 +3,8 @@
  * Slack プレビュー・各種聞き返し/案内・メール文面プレビューを生成する純粋フォーマッタモジュール。
  */
 import type { MatchedCustomer } from './customer-matcher.ts';
+import { buildInvoiceEmail, jpYm } from './invoice-email.ts';
+import type { SendHistory, ShareStatus } from './invoice-history.ts';
 
 const MAX_BLOCK_TEXT = 3000;
 const MAX_BLOCKS = 50;
@@ -42,21 +44,28 @@ function hasUnsafeUrlChar(url: string): boolean {
   return false;
 }
 
-/** 共有状態コード。 */
-export type ShareStatus = 'PRIVATE' | 'PUBLIC' | 'REVOKED' | 'REVOKE_FAILED';
-
 /** 過去の送信状態コード。 */
 export type SendStatus = 'SENT' | 'SEND_UNKNOWN' | null;
 
-/** プレビューに表示する 1 ファイル分の状態情報。 */
+/**
+ * プレビューに表示する 1 ファイル分の状態情報。
+ * 「最後の送信」（`lastSentAtJst`・`lastSendStatus`・`lastFileId`・`lastShareStatus`・`lastShareExpiresAt`）は、同じ請求書の最後に送ったファイルの値で、
+ * 対象のファイルとは別のファイルのことがある。`shareStatus`・`shareExpiresAt` は対象のファイル自身の共有の状態。
+ * `otherRevokeFailed` は、同じ請求書の対象以外のファイルに共有解除の失敗（`REVOKE_FAILED`）があるか（最後の送信より前のものも含む）。
+ */
 export type FilePreviewState = Readonly<{
   fileId: string;
   fileName: string;
   webViewLink?: string;
+  sendHistory: SendHistory;
   lastSentAtJst: string | null;
   lastSendStatus: SendStatus;
+  lastFileId: string | null;
+  lastShareStatus: ShareStatus | null;
+  lastShareExpiresAt: string | null;
   shareStatus: ShareStatus | null;
   shareExpiresAt: string | null;
+  otherRevokeFailed: boolean;
 }>;
 
 /** Slack Block Kit ブロックの最小互換型。 */
@@ -113,6 +122,7 @@ export type ClarificationInput =
   | { kind: 'files_not_found'; targetMonth: string }
   | { kind: 'missing_files'; missingFilenames: readonly string[] }
   | { kind: 'duplicate_conflict'; conflictingFilenames: readonly string[] }
+  | { kind: 'checksum_unavailable'; fileNames: readonly string[] }
   | { kind: 'prev_month_available'; prevTargetMonth: string; companyName: string }
   | { kind: 'prev_month_unknown_only'; prevTargetMonth: string; companyName: string };
 
@@ -150,14 +160,6 @@ export function sanitizeDriveUrl(url: string | undefined): string | null {
   }
 }
 
-const jpYm = (ym: string): string => {
-  const [y, m] = ym.split('-');
-  return `${Number(y)}年${Number(m)}月`;
-};
-const jpDate = (ymd: string): string => {
-  const [y, m, d] = ymd.split('-');
-  return `${Number(y)}年${Number(m)}月${Number(d)}日`;
-};
 const sanitizeList = (tokens: readonly string[]): string[] => {
   const items = tokens
     .slice(0, MAX_TOKENS)
@@ -206,7 +208,8 @@ function pushSections(blocks: SlackBlock[], text: string, maxBlocks: number): bo
 }
 
 /**
- * PRD「メールの文面」に準拠した件名・本文プレビューを生成する。
+ * PRD「メールの文面」に準拠した件名・本文プレビューを生成する。文面は送信と同じ {@link buildInvoiceEmail} で作り、URL は「承認・公開後に発行」とする。
+ * 1 件でも訂正版（`sendHistory` が `correction`）があれば、訂正版の文面にする。
  * @param input 環境・顧客・対象月・ファイル一覧・想定期限・任意署名 @returns 件名と本文
  */
 export function buildEmailPreview(
@@ -215,50 +218,73 @@ export function buildEmailPreview(
     'appEnv' | 'customer' | 'targetMonth' | 'files' | 'previewEstimatedExpiresAt' | 'mailSignature'
   >
 ): EmailPreview {
-  const subject = `${input.appEnv === 'dev' ? '[DEV] ' : ''}請求書送付・VivaStack（${input.targetMonth.replace('-', '')}）`;
-  const contact = input.customer.contactName.trim() ? `${input.customer.contactName.trim()} 様` : 'ご担当者様';
-  const files = input.files.map(f => `・${f.fileName}\n  （承認・公開後に発行）`).join('\n');
-  const sig = input.mailSignature?.trim() ? input.mailSignature.trim() : '（署名は送信時に環境設定から挿入）';
-  const body = `${input.customer.companyName}
-${contact}
-
-いつもお世話になっております。
-株式会社VivaStackでございます。
-
-${jpYm(input.targetMonth)}分の請求書をご案内いたします。
-下記URLよりダウンロードをお願いいたします。
-
-${files}
-
-※有効期限：${jpDate(input.previewEstimatedExpiresAt)}まで（期限を過ぎた場合は再送をご依頼ください）
-※お手数ですが、期限内にダウンロードのうえ、貴社にて保存をお願いいたします
-
-ご査収のほどよろしくお願いいたします。
-
-${sig}`;
-  return { subject, body };
+  return buildInvoiceEmail({
+    appEnv: input.appEnv,
+    customer: input.customer,
+    targetMonth: input.targetMonth,
+    files: input.files.map(f => ({ fileName: f.fileName, url: null, isCorrection: f.sendHistory === 'correction' })),
+    expiresAt: input.previewEstimatedExpiresAt,
+    signature: input.mailSignature?.trim() ? input.mailSignature.trim() : '（署名は送信時に環境設定から挿入）'
+  });
 }
 
 /** 1 行の見出しに入れる値の改行・タブ類（U+2028・U+2029 を含む）を空白にし、偽の行を作らせない。 */
 const toSingleLine = (value: string): string => value.replace(/[\r\n\t\v\f\u0085\u2028\u2029]/g, ' ');
 
+/** 1 行に出す値（日時・状態・ファイル名）を、改行を空白にしてから mrkdwn のエスケープをする。 */
+const inline = (value: string): string => escapeMrkdwn(toSingleLine(value));
+
+/** 最後に送ったファイルの共有の状態と期限（例: `共有状態: PUBLIC / 期限: 2026-10-31`）。 */
+const describeLastShare = (file: FilePreviewState, label: string): string =>
+  `${label}: ${inline(file.lastShareStatus ?? '不明')}${file.lastShareExpiresAt ? ` / 期限: ${inline(file.lastShareExpiresAt)}` : ''}`;
+
+/** 最後の送信（別のファイルのことがある）についての 1 行。未送信は `null`。訂正版は警告ではなく案内なので、警告の印を付けない。 */
+function describeLastSend(file: FilePreviewState): string | null {
+  const sentAt = inline(file.lastSentAtJst ?? '不明');
+  switch (file.sendHistory) {
+    case 'unsent':
+      return null;
+    case 'same_content':
+      return `  ⚠️ 同じ内容を送信済み（前回送信: ${sentAt} / ${describeLastShare(file, '共有状態')}）`;
+    case 'content_changed':
+      return `  ⚠️ 送信済み（前回送信: ${sentAt} / ${describeLastShare(file, '共有状態')}）`;
+    case 'correction':
+      return `  📝 訂正版として送ります（前回送信: ${sentAt} / ${describeLastShare(file, '前回のファイルの共有状態')}）`;
+    case 'unknown_result':
+      return `  ⚠️ 送信結果不明（送信済みの可能性があります。送信元 Gmail の「送信済み」を確認してから承認してください / ${describeLastShare(file, '共有状態')}）`;
+    default: {
+      const _exhaustive: never = file.sendHistory;
+      return _exhaustive;
+    }
+  }
+}
+
+/**
+ * 送信済みの PDF に上書きされているとき（訂正版で、最後に送ったファイルが対象のファイル自身）の警告の 1 行。それ以外は `null`。
+ * 共有中（`PUBLIC`・解除に失敗した `REVOKE_FAILED`）は、取引先の手元のリンクで、承認の前に訂正後の内容が見えることを書く。
+ */
+function describeOverwrite(file: FilePreviewState): string | null {
+  if (file.sendHistory !== 'correction' || file.lastFileId !== file.fileId) return null;
+  const base = '  ⚠️ 送信済みのファイルに上書きされています';
+  const visible = '取引先の手元のリンクで、承認の前に訂正後の内容が見えます';
+  if (file.lastShareStatus === 'PUBLIC') return `${base}（共有中のため、${visible}）`;
+  if (file.lastShareStatus === 'REVOKE_FAILED') return `${base}（共有の解除に失敗しているため、${visible}）`;
+  return base;
+}
+
 function formatFileLine(file: FilePreviewState): string {
   const url = sanitizeDriveUrl(file.webViewLink);
-  const name = url ? `<${url}|${escapeMrkdwn(file.fileName)}>` : escapeMrkdwn(file.fileName);
-  const warnings: string[] = [];
-  if (file.lastSendStatus === 'SENT') {
-    const exp = file.shareExpiresAt ? ` / 期限: ${escapeMrkdwn(file.shareExpiresAt)}` : '';
-    warnings.push(
-      `  ⚠️ 送信済み（前回送信: ${escapeMrkdwn(file.lastSentAtJst ?? '不明')} / 共有状態: ${file.shareStatus ?? '不明'}${exp}）`
-    );
-  } else if (file.lastSendStatus === 'SEND_UNKNOWN') {
-    const exp = file.shareExpiresAt ? ` / 期限: ${escapeMrkdwn(file.shareExpiresAt)}` : '';
-    warnings.push(
-      `  ⚠️ 送信結果不明（送信済みの可能性があります。送信元 Gmail の「送信済み」を確認してから承認してください / 共有状態: ${file.shareStatus ?? '不明'}${exp}）`
-    );
-  }
+  const label = inline(file.fileName);
+  const name = url ? `<${url}|${label}>` : label;
+  const lastSend = describeLastSend(file);
+  const overwrite = describeOverwrite(file);
+  const warnings: string[] = [lastSend, overwrite].filter((line): line is string => line !== null);
+  // 対象のファイル自身の共有の状態は、最後に送ったファイルが別でも、履歴に関わらず表示する
   if (file.shareStatus === 'REVOKE_FAILED') warnings.push('  🚨 前回の共有解除に失敗しています（REVOKE_FAILED）');
-  else if (file.shareStatus === 'PUBLIC' && file.lastSendStatus === null) warnings.push('  ⚠️ 共有状態: PUBLIC');
+  else if (file.shareStatus === 'PUBLIC' && file.lastFileId !== file.fileId) warnings.push('  ⚠️ 共有状態: PUBLIC');
+  // 対象のファイル以外（最後の送信より前のものも含む）の共有解除の失敗は、履歴の種類によらず表示する
+  if (file.otherRevokeFailed)
+    warnings.push('  🚨 この請求書の以前のファイルの共有解除に失敗しています（REVOKE_FAILED）');
   return [`• ${name}`, ...warnings].join('\n');
 }
 
@@ -281,6 +307,7 @@ export function buildPreviewMessage(input: PreviewMessageInput): SlackMessagePay
     `申請者: ${requester}`,
     `取引先: ${escapeMrkdwn(toSingleLine(input.customer.companyName))}（\`${escapeInlineCode(input.customer.customerId)}\`）${contact}`,
     `対象月: ${jpYm(input.targetMonth)}`,
+    ...(input.files.some(f => f.sendHistory === 'correction') ? ['種別: 訂正版'] : []),
     toLine,
     ccLine,
     `共有解除予定日: ${escapeMrkdwn(input.previewEstimatedExpiresAt)}（*本日承認した場合の目安*。翌日以降に承認すると「承認日 + ${input.shareTtlDays}日」で再計算されます）`
@@ -365,6 +392,11 @@ function renderClarificationText(input: ClarificationInput): string {
       return [
         '同じ日付・採番・請求先コードの PDF が複数見つかりました。同じ請求書ごとに 1 件だけを残し、ほかは請求書フォルダの中の「旧版」フォルダへ移してから、もう一度ご依頼ください:',
         ...sanitizeList(input.conflictingFilenames)
+      ].join('\n');
+    case 'checksum_unavailable':
+      return [
+        '次のファイルは、Drive から内容の識別値（SHA-256 ハッシュ値）を取得できないため、送信できません（承認のボタンは出していません）。Drive でファイルを確かめ、PDF を置き直してから、もう一度ご依頼ください:',
+        ...sanitizeList(input.fileNames)
       ].join('\n');
     case 'prev_month_available':
       return `当月分の請求書は見つかりませんでしたが、${escapeMrkdwn(input.companyName)} の前月（${jpYm(input.prevTargetMonth)}）に未送信の請求書があります。送る場合は「${jpYm(input.prevTargetMonth)}の請求書を${escapeMrkdwn(input.companyName)}に送って」のように月を指定してご依頼ください。`;

@@ -23,6 +23,19 @@ const jstPlainDate = (instant: Date): Temporal.PlainDate =>
 export const jstDate = (instant: Date): IsoDate => jstPlainDate(instant).toString();
 
 /**
+ * 指定された時刻を日本標準時（Asia/Tokyo）の `YYYY-MM-DD HH:mm JST` 形式へ変換する（秒以下は切り捨て）。
+ *
+ * @param instant - 変換対象の Date インスタンス。
+ * @returns 日本時間での日時の文字列。
+ * @throws {RangeError} `instant` が無効な日付（NaN）の場合。
+ */
+export function jstDateTime(instant: Date): string {
+  const zoned = Temporal.Instant.fromEpochMilliseconds(instant.getTime()).toZonedDateTimeISO(TIME_ZONE);
+  const hhmm = [zoned.hour, zoned.minute].map(n => String(n).padStart(2, '0')).join(':');
+  return `${zoned.toPlainDate().toString()} ${hhmm} JST`;
+}
+
+/**
  * 指定された時刻の日本標準時（Asia/Tokyo）における年月を返す。
  *
  * @param instant - 変換対象の Date インスタンス。

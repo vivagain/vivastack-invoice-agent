@@ -1,2 +1,6 @@
 # .env.local is gitignored — its contents are never committed
 fa99570ef7760dc0d529d334a833e7df38ca82a9
+# False positives: made-up invoice keys (invoiceKey) in tests, not credentials
+99b2c6f80b92c5404f235103de19e12da7b9fd88:app/tests/domain/invoice-history.test.ts:generic-api-key:59
+99b2c6f80b92c5404f235103de19e12da7b9fd88:app/tests/domain/invoice-history.test.ts:generic-api-key:66
+99b2c6f80b92c5404f235103de19e12da7b9fd88:app/tests/services/firestore.test.ts:generic-api-key:543

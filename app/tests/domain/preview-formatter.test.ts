@@ -9,9 +9,26 @@ import {
   buildPreviewMessage,
   buildSystemErrorMessage,
   escapeMrkdwn,
+  type FilePreviewState,
   type PreviewMessageInput,
   sanitizeDriveUrl
 } from '../../src/domain/preview-formatter.ts';
+
+/** 未送信の 1 ファイル。`patch` で、最後の送信・共有の状態を上書きする。 */
+const fileOf = (patch: Partial<FilePreviewState> = {}): FilePreviewState => ({
+  fileId: 'file-1',
+  fileName: 'VS26-0731-01_CLS.pdf',
+  sendHistory: 'unsent',
+  lastSentAtJst: null,
+  lastSendStatus: null,
+  lastFileId: null,
+  lastShareStatus: null,
+  lastShareExpiresAt: null,
+  shareStatus: null,
+  shareExpiresAt: null,
+  otherRevokeFailed: false,
+  ...patch
+});
 
 const basePreviewInput: PreviewMessageInput = {
   requestId: 'Ev123',
@@ -25,17 +42,7 @@ const basePreviewInput: PreviewMessageInput = {
     ccEmails: []
   },
   targetMonth: '2026-07',
-  files: [
-    {
-      fileId: 'file-1',
-      fileName: 'VS26-0731-01_CLS.pdf',
-      webViewLink: 'https://drive.google.com/file/d/file-1/view',
-      lastSentAtJst: null,
-      lastSendStatus: null,
-      shareStatus: null,
-      shareExpiresAt: null
-    }
-  ],
+  files: [fileOf({ webViewLink: 'https://drive.google.com/file/d/file-1/view' })],
   previewEstimatedExpiresAt: '2026-11-14',
   shareTtlDays: 30,
   mailSignature: undefined
@@ -110,24 +117,28 @@ describe('buildPreviewMessage', () => {
     const msg = buildPreviewMessage({
       ...basePreviewInput,
       files: [
-        {
+        fileOf({
           fileId: 'f1',
-          fileName: 'VS26-0731-01_CLS.pdf',
           webViewLink: 'https://evil.example.com/bad',
+          sendHistory: 'content_changed',
           lastSentAtJst: '2026-10-01 12:00 JST',
           lastSendStatus: 'SENT',
+          lastFileId: 'f1',
+          lastShareStatus: 'REVOKE_FAILED',
+          lastShareExpiresAt: '2026-10-31',
           shareStatus: 'REVOKE_FAILED',
           shareExpiresAt: '2026-10-31'
-        },
-        {
+        }),
+        fileOf({
           fileId: 'f2',
           fileName: 'VS26-0731-02_CLS.pdf',
           webViewLink: 'https://drive.google.com/file/d/f2/view',
-          lastSentAtJst: null,
+          sendHistory: 'unknown_result',
           lastSendStatus: 'SEND_UNKNOWN',
-          shareStatus: 'REVOKE_FAILED',
-          shareExpiresAt: null
-        }
+          lastFileId: 'f2',
+          lastShareStatus: 'REVOKE_FAILED',
+          shareStatus: 'REVOKE_FAILED'
+        })
       ]
     });
     const serialized = JSON.stringify(msg.blocks);
@@ -167,14 +178,16 @@ describe('buildPreviewMessage', () => {
       const msg = buildPreviewMessage({
         ...basePreviewInput,
         files: [
-          {
+          fileOf({
             fileId: 'f1',
-            fileName: 'VS26-0731-01_CLS.pdf',
-            lastSentAtJst: null,
+            sendHistory: 'unknown_result',
             lastSendStatus: 'SEND_UNKNOWN',
+            lastFileId: 'f1',
+            lastShareStatus: shareStatus,
+            lastShareExpiresAt: expires,
             shareStatus,
             shareExpiresAt: expires
-          }
+          })
         ]
       });
 
@@ -186,15 +199,13 @@ describe('buildPreviewMessage', () => {
   );
 
   it('escapes mrkdwn in customer fields, signature, and keeps blocks <= 50 and section text <= 3000', () => {
-    const manyFiles = Array.from({ length: 80 }, (_, idx) => ({
-      fileId: `f-${idx}`,
-      fileName: `VS26-0731-${String(idx + 1).padStart(2, '0')}_CLS.pdf`,
-      webViewLink: `https://drive.google.com/file/d/f-${idx}/view`,
-      lastSentAtJst: null,
-      lastSendStatus: null,
-      shareStatus: null,
-      shareExpiresAt: null
-    }));
+    const manyFiles = Array.from({ length: 80 }, (_, idx) =>
+      fileOf({
+        fileId: `f-${idx}`,
+        fileName: `VS26-0731-${String(idx + 1).padStart(2, '0')}_CLS.pdf`,
+        webViewLink: `https://drive.google.com/file/d/f-${idx}/view`
+      })
+    );
     const msg = buildPreviewMessage({
       ...basePreviewInput,
       customer: {
@@ -227,15 +238,16 @@ describe('buildPreviewMessage', () => {
       },
       previewEstimatedExpiresAt: '2026-11-14\u202E<bad>',
       files: [
-        {
-          fileId: 'file-1',
-          fileName: 'VS26-0731-01_CLS.pdf',
+        fileOf({
           webViewLink: 'https://drive.google.com/file/d/file-1/view',
+          sendHistory: 'content_changed',
           lastSentAtJst: '2026-10-01\u0000<bad>',
           lastSendStatus: 'SENT',
-          shareStatus: 'PRIVATE',
-          shareExpiresAt: '2026-10-31&<exp>'
-        }
+          lastFileId: 'file-1',
+          lastShareStatus: 'PRIVATE',
+          lastShareExpiresAt: '2026-10-31&<exp>',
+          shareStatus: 'PRIVATE'
+        })
       ],
       mailSignature: '```\n*injected*\n```'
     });
@@ -264,15 +276,21 @@ describe('buildPreviewMessage', () => {
     expect(wrappedText).toContain('approve_invoice');
     expect(wrappedText).toContain('billing-119@example.com');
 
-    const tooManyFiles = Array.from({ length: 2000 }, (_, idx) => ({
-      fileId: `f-${idx}`,
-      fileName: `VS26-0731-${String(idx + 1).padStart(4, '0')}_LONG_CUSTOMER_NAME_CODE.pdf`,
-      webViewLink: `https://drive.google.com/file/d/f-${idx}/view`,
-      lastSentAtJst: '2026-10-01 12:00 JST',
-      lastSendStatus: 'SENT' as const,
-      shareStatus: 'REVOKE_FAILED' as const,
-      shareExpiresAt: '2026-10-31'
-    }));
+    const tooManyFiles = Array.from({ length: 2000 }, (_, idx) =>
+      fileOf({
+        fileId: `f-${idx}`,
+        fileName: `VS26-0731-${String(idx + 1).padStart(4, '0')}_LONG_CUSTOMER_NAME_CODE.pdf`,
+        webViewLink: `https://drive.google.com/file/d/f-${idx}/view`,
+        sendHistory: 'content_changed',
+        lastSentAtJst: '2026-10-01 12:00 JST',
+        lastSendStatus: 'SENT',
+        lastFileId: `f-${idx}`,
+        lastShareStatus: 'REVOKE_FAILED',
+        lastShareExpiresAt: '2026-10-31',
+        shareStatus: 'REVOKE_FAILED',
+        shareExpiresAt: '2026-10-31'
+      })
+    );
     const overflowByBlocks = buildPreviewMessage({
       ...basePreviewInput,
       files: tooManyFiles
@@ -289,6 +307,203 @@ describe('buildPreviewMessage', () => {
     const overflowLineJson = JSON.stringify(overflowByLine.blocks);
     expect(overflowLineJson).not.toContain('approve_invoice');
     expect(overflowLineJson).toContain('分割');
+  });
+});
+
+describe('send history display (FR-06・FR-15)', () => {
+  const sent = {
+    lastSentAtJst: '2026-10-01 12:00 JST',
+    lastSendStatus: 'SENT',
+    lastFileId: 'old',
+    lastShareStatus: 'PUBLIC',
+    lastShareExpiresAt: '2026-10-31'
+  } as const;
+  const preview = (...files: FilePreviewState[]) => buildPreviewMessage({ ...basePreviewInput, files });
+  const text = (msg: ReturnType<typeof buildPreviewMessage>): string => JSON.stringify(msg.blocks);
+  /** 見出し・ファイル・メールのブロックを、行ごとの文字列にする。 */
+  const lines = (msg: ReturnType<typeof buildPreviewMessage>): string[] =>
+    msg.blocks.flatMap(block => (block.type === 'section' ? block.text.text.split('\n') : []));
+
+  it('TC-FR-06-05: same_content says "同じ内容を送信済み" with the last send time and share state, keeps the buttons and the regular email', () => {
+    const msg = preview(fileOf({ sendHistory: 'same_content', ...sent }));
+
+    expect(lines(msg)).toContain(
+      '  ⚠️ 同じ内容を送信済み（前回送信: 2026-10-01 12:00 JST / 共有状態: PUBLIC / 期限: 2026-10-31）'
+    );
+    expect(text(msg)).toContain('approve_invoice');
+    expect(text(msg)).not.toContain('訂正版');
+    expect(text(msg)).toContain('請求書送付・VivaStack（202607）');
+  });
+
+  it('TC-FR-15-01: a correction says "訂正版として送ります" without a warning mark, shows the previous file share state, and switches the email and the header', () => {
+    const msg = preview(fileOf({ sendHistory: 'correction', ...sent }));
+
+    const line = lines(msg).find(l => l.includes('訂正版として送ります'));
+    expect(line).toBe(
+      '  📝 訂正版として送ります（前回送信: 2026-10-01 12:00 JST / 前回のファイルの共有状態: PUBLIC / 期限: 2026-10-31）'
+    );
+    expect(line).not.toContain('⚠️');
+    expect(lines(msg)).toContain('種別: 訂正版');
+    expect(text(msg)).toContain('[DEV] 【訂正版】請求書送付・VivaStack（202607）');
+    expect(text(msg)).toContain('・VS26-0731-01_CLS.pdf（訂正版）');
+    expect(text(msg)).toContain('訂正版をお送りいたします');
+    expect(text(msg)).toContain('approve_invoice');
+  });
+
+  it('TC-FR-15-02: with one correction and one unsent file, the email is the correction wording and （訂正版） is on one file only', () => {
+    const msg = preview(
+      fileOf({ sendHistory: 'correction', ...sent }),
+      fileOf({ fileId: 'file-2', fileName: 'VS26-0731-02_CLS.pdf' })
+    );
+
+    const mail = text(msg);
+    expect(mail).toContain('【訂正版】請求書送付');
+    expect(mail.match(/・VS26-0731-0\d_CLS\.pdf（訂正版）/g)).toHaveLength(1);
+    expect(mail).toContain('・VS26-0731-02_CLS.pdf\\n');
+  });
+
+  it('has no 種別 line and no correction wording when no file is a correction', () => {
+    const msg = preview(
+      fileOf({ sendHistory: 'same_content', ...sent }),
+      fileOf({ fileId: 'f2', sendHistory: 'content_changed', ...sent })
+    );
+
+    expect(lines(msg)).not.toContain('種別: 訂正版');
+    expect(text(msg)).not.toContain('【訂正版】');
+  });
+
+  it("content_changed keeps today's 送信済み wording", () => {
+    const msg = preview(fileOf({ fileId: 'same-id', sendHistory: 'content_changed', ...sent, lastFileId: 'same-id' }));
+
+    expect(lines(msg)).toContain(
+      '  ⚠️ 送信済み（前回送信: 2026-10-01 12:00 JST / 共有状態: PUBLIC / 期限: 2026-10-31）'
+    );
+  });
+
+  it('TC-FR-15-07: unknown_result warns about a possibly sent invoice and uses the regular wording', () => {
+    const msg = preview(fileOf({ sendHistory: 'unknown_result', ...sent, lastSendStatus: 'SEND_UNKNOWN' }));
+
+    expect(text(msg)).toContain('送信結果不明（送信済みの可能性があります');
+    expect(text(msg)).not.toContain('訂正版');
+  });
+
+  it('A-12: shows both the own REVOKE_FAILED and the last-send file state when the last send was another file', () => {
+    const msg = preview(fileOf({ sendHistory: 'correction', ...sent, shareStatus: 'REVOKE_FAILED' }));
+
+    expect(lines(msg)).toContain('  🚨 前回の共有解除に失敗しています（REVOKE_FAILED）');
+    expect(text(msg)).toContain('前回のファイルの共有状態: PUBLIC');
+  });
+
+  it.each([
+    ['an unsent file', { sendHistory: 'unsent' }, true],
+    ['a file whose last send was another file', { sendHistory: 'correction', ...sent }, true],
+    [
+      'a file that is itself the last send (the send line already shows it)',
+      { sendHistory: 'same_content', ...sent, lastFileId: 'file-1' },
+      false
+    ]
+  ] as const)('warns 共有状態: PUBLIC for the own PUBLIC state of %s: %s', (_name, patch, expected) => {
+    const msg = preview(fileOf({ ...patch, shareStatus: 'PUBLIC' }));
+
+    expect(lines(msg).includes('  ⚠️ 共有状態: PUBLIC')).toBe(expected);
+  });
+
+  it.each(['unsent', 'same_content', 'correction', 'content_changed', 'unknown_result'] as const)(
+    'R1-1・R1-2: warns about a failed revoke of an earlier file of the invoice for a %s file',
+    sendHistory => {
+      const msg = preview(fileOf({ sendHistory, ...(sendHistory === 'unsent' ? {} : sent), otherRevokeFailed: true }));
+
+      expect(lines(msg)).toContain('  🚨 この請求書の以前のファイルの共有解除に失敗しています（REVOKE_FAILED）');
+    }
+  );
+
+  it('R1-1: says the earlier file apart from the own REVOKE_FAILED line, and does not warn without the flag', () => {
+    const both = preview(
+      fileOf({ sendHistory: 'correction', ...sent, shareStatus: 'REVOKE_FAILED', otherRevokeFailed: true })
+    );
+    expect(lines(both)).toContain('  🚨 前回の共有解除に失敗しています（REVOKE_FAILED）');
+    expect(lines(both)).toContain('  🚨 この請求書の以前のファイルの共有解除に失敗しています（REVOKE_FAILED）');
+    expect(lines(preview(fileOf())).some(l => l.includes('以前のファイル'))).toBe(false);
+  });
+
+  describe('R1-3: overwriting a sent PDF (the last send is the target itself and the hash differs)', () => {
+    const overwritten = (patch: Partial<FilePreviewState> = {}) =>
+      fileOf({ sendHistory: 'correction', ...sent, lastFileId: 'file-1', ...patch });
+
+    it('warns that the sent file was overwritten and that the customer can see the new content while shared', () => {
+      const msg = preview(overwritten());
+
+      expect(lines(msg)).toContain(
+        '  ⚠️ 送信済みのファイルに上書きされています（共有中のため、取引先の手元のリンクで、承認の前に訂正後の内容が見えます）'
+      );
+      expect(lines(msg).some(l => l.includes('訂正版として送ります'))).toBe(true);
+      expect(text(msg)).toContain('approve_invoice');
+    });
+
+    it('says the link may still work when the revoke failed', () => {
+      const msg = preview(overwritten({ lastShareStatus: 'REVOKE_FAILED', shareStatus: 'REVOKE_FAILED' }));
+
+      expect(lines(msg)).toContain(
+        '  ⚠️ 送信済みのファイルに上書きされています（共有の解除に失敗しているため、取引先の手元のリンクで、承認の前に訂正後の内容が見えます）'
+      );
+    });
+
+    it.each(['PRIVATE', 'REVOKED', null] as const)(
+      'does not say the content is visible when the share status is %s',
+      lastShareStatus => {
+        const warning = lines(preview(overwritten({ lastShareStatus }))).find(l => l.includes('上書きされています'));
+
+        expect(warning).toBe('  ⚠️ 送信済みのファイルに上書きされています');
+      }
+    );
+
+    it('does not warn for a normal correction (the last send was another file) or for same_content', () => {
+      expect(lines(preview(fileOf({ sendHistory: 'correction', ...sent }))).some(l => l.includes('上書き'))).toBe(
+        false
+      );
+      expect(
+        lines(preview(fileOf({ sendHistory: 'same_content', ...sent, lastFileId: 'file-1' }))).some(l =>
+          l.includes('上書き')
+        )
+      ).toBe(false);
+    });
+  });
+
+  it('F10: new values pass through toSingleLine and escapeMrkdwn, so <!channel> and a newline cannot forge a line or mention', () => {
+    const hostile = '2026-10-01\n<!channel>';
+    const msg = preview(
+      fileOf({
+        fileName: 'VS26-0731-01_CLS.pdf\n<!here>',
+        sendHistory: 'correction',
+        ...sent,
+        lastSentAtJst: hostile,
+        lastShareExpiresAt: hostile,
+        shareStatus: 'PUBLIC'
+      }),
+      fileOf({
+        fileId: 'f2',
+        sendHistory: 'same_content',
+        ...sent,
+        lastSentAtJst: hostile,
+        lastShareExpiresAt: hostile
+      })
+    );
+
+    const all = text(msg);
+    expect(all).not.toContain('<!channel>');
+    expect(all).not.toContain('<!here>');
+    expect(all).toContain('前回送信: 2026-10-01 &lt;!channel&gt;');
+    expect(all).toContain('期限: 2026-10-01 &lt;!channel&gt;');
+    expect(lines(msg).filter(l => l.startsWith('<'))).toEqual([]);
+    expect(lines(msg).filter(l => l.includes('訂正版として送ります'))).toHaveLength(1);
+    expect(lines(msg).filter(l => l.includes('同じ内容を送信済み'))).toHaveLength(1);
+  });
+
+  it('shows the correction wording in buildEmailPreview too', () => {
+    const email = buildEmailPreview({ ...basePreviewInput, files: [fileOf({ sendHistory: 'correction', ...sent })] });
+
+    expect(email.subject).toBe('[DEV] 【訂正版】請求書送付・VivaStack（202607）');
+    expect(email.body).toContain('・VS26-0731-01_CLS.pdf（訂正版）\n  （承認・公開後に発行）');
   });
 });
 
@@ -343,13 +558,28 @@ describe('buildClarificationMessage & buildSystemErrorMessage', () => {
       { kind: 'customer_invalid_emails', companyName: '株式会社CLS' },
       { kind: 'files_not_found', targetMonth: '2026-10' },
       { kind: 'missing_files', missingFilenames: ['VS26-0731-01_CLS.pdf'] },
-      { kind: 'duplicate_conflict', conflictingFilenames: ['VS26-0731-01_CLS.pdf', 'VG26-0731-01_CLS.pdf'] }
+      { kind: 'duplicate_conflict', conflictingFilenames: ['VS26-0731-01_CLS.pdf', 'VG26-0731-01_CLS.pdf'] },
+      { kind: 'checksum_unavailable', fileNames: ['VS26-0731-01_CLS.pdf'] }
     ] as const;
     for (const c of cases) {
       const msg = buildClarificationMessage(c);
       expect(msg.text).toBe('請求書送信依頼の確認事項があります');
       expect(msg.blocks.length).toBeGreaterThan(0);
     }
+  });
+
+  it('TC-FR-06-06: checksum_unavailable names the files, says they cannot be sent, escapes the names and has no buttons', () => {
+    const msg = buildClarificationMessage({
+      kind: 'checksum_unavailable',
+      fileNames: ['VS26-0731-01_CLS.pdf', 'VS26-0731-02_<!channel>.pdf']
+    });
+
+    const serialized = JSON.stringify(msg.blocks);
+    expect(serialized).toContain('VS26-0731-01_CLS.pdf');
+    expect(serialized).toContain('&lt;!channel&gt;');
+    expect(serialized).not.toContain('<!channel>');
+    expect(serialized).toContain('送信できません');
+    expect(serialized).not.toContain('approve_invoice');
   });
 
   it('asks for an explicit year and month with an example, for relative year/month words', () => {

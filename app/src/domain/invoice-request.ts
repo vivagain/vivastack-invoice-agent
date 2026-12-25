@@ -4,6 +4,7 @@
  */
 import { z } from 'zod';
 import { jstYearMonth } from '../utils/jst-date.ts';
+import { MAX_SEQUENCE_DIGITS } from './invoice-history.ts';
 
 /** 依頼文の最大許容文字数。 */
 export const MAX_REQUEST_TEXT_LENGTH = 1000;
@@ -89,7 +90,11 @@ const CANDIDATE_RE =
 const RELATIVE_YEAR_WORD_RE = /去年|昨年|前年|一昨年|おととし|今年|本年|来年|翌年|きょねん|さくねん|ことし|らいねん/;
 /** 未来の月を表す言葉。年の補完で 1 年前の月になるのを防ぐために使う（「再来月」は「来月」を含む）。 */
 const FUTURE_MONTH_WORD_RE = /来月|翌月|翌々月|次月|らいげつ/;
-const STRICT_FILENAME_RE = /^([A-Za-z]+)(\d{2})-(\d{2})(\d{2})-(\d+)_([A-Za-z0-9_-]+)\.pdf$/i;
+/** 採番は {@link MAX_SEQUENCE_DIGITS} 桁まで。16 桁以上は数値で正確に表せず、別の採番が同じ請求書のキーになりうる。 */
+const STRICT_FILENAME_RE = new RegExp(
+  `^([A-Za-z]+)(\\d{2})-(\\d{2})(\\d{2})-(\\d{1,${MAX_SEQUENCE_DIGITS}})_([A-Za-z0-9_-]+)\\.pdf$`,
+  'i'
+);
 const formatYm = (year: number, month: number): string => `${year}-${String(month).padStart(2, '0')}`;
 
 /** 許可プレフィックス群から命名規則案内文字列を生成する。1 つだけなら `VS{YY}…`、複数なら `{VS|VG}{YY}…`。@param prefixes 許可プレフィックス配列 @returns 形式案内 */

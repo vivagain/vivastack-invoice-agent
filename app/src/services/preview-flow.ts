@@ -5,6 +5,7 @@
  */
 import type { MatchedCustomer } from '../domain/customer-matcher.ts';
 import { type DrivePdfFile, type MatchedDriveFile, matchDriveFiles } from '../domain/drive-matcher.ts';
+import { resolveSendHistory, type SendHistoryResult } from '../domain/invoice-history.ts';
 import { previousYearMonth, type RequestTargetResult } from '../domain/invoice-request.ts';
 import {
   buildClarificationMessage,
@@ -14,13 +15,21 @@ import {
   type SlackMessagePayload
 } from '../domain/preview-formatter.ts';
 import type { PrepareTaskPayload } from '../handlers/internal-prepare.ts';
-import { addDays, jstDate } from '../utils/jst-date.ts';
+import { addDays, jstDate, jstDateTime } from '../utils/jst-date.ts';
 import type { Logger } from '../utils/logger.ts';
 import type { DriveFolderReader } from './drive.ts';
-import { type ApprovalRequestDraft, type ApprovalStore, LeaseLostError } from './firestore.ts';
+import { type ApprovalRequestDraft, type ApprovalStore, type FileState, LeaseLostError } from './firestore.ts';
 import type { PrepareTaskResult } from './prepare-service.ts';
 
 const SAVE_PREVIEW_ATTEMPTS = 2;
+
+/** 照合済みのファイルと、その送信履歴の判定（最後の送信は `file_states` の文書そのもの）。判定がないファイルは作れない。 */
+type FileWithHistory<F extends MatchedDriveFile> = Readonly<{ file: F; history: SendHistoryResult<FileState> }>;
+
+/** ハッシュ値（Drive の `sha256Checksum`）を取得できた、照合済みのファイル。 */
+type HashedDriveFile = MatchedDriveFile & Readonly<{ sha256: string }>;
+
+const hasSha256 = (file: MatchedDriveFile): file is HashedDriveFile => file.sha256 !== undefined;
 
 /** 承認依頼の `files` の 1 件を、プレビュー表示用の状態にする。 */
 function toPreviewFile(file: ApprovalRequestDraft['files'][number]): FilePreviewState {
@@ -28,10 +37,15 @@ function toPreviewFile(file: ApprovalRequestDraft['files'][number]): FilePreview
     fileId: file.fileId,
     fileName: file.fileName,
     ...(file.webViewLink !== null && { webViewLink: file.webViewLink }),
-    lastSentAtJst: file.lastSentAt ? jstDate(file.lastSentAt.toDate()) : null,
+    sendHistory: file.sendHistory,
+    lastSentAtJst: file.lastSentAt ? jstDateTime(file.lastSentAt.toDate()) : null,
     lastSendStatus: file.lastSendStatus,
+    lastFileId: file.lastFileId,
+    lastShareStatus: file.lastShareStatus,
+    lastShareExpiresAt: file.lastShareExpiresAt,
     shareStatus: file.shareStatus,
-    shareExpiresAt: file.shareExpiresAt
+    shareExpiresAt: file.shareExpiresAt,
+    otherRevokeFailed: file.otherRevokeFailed
   };
 }
 
@@ -131,6 +145,23 @@ export function createPreviewFlow(options: PreviewFlowOptions): PreviewFlow {
   const byMonth = (customer: MatchedCustomer, targetMonth: string) =>
     ({ kind: 'by_month', customerId: customer.customerId, targetMonth }) as const;
 
+  /**
+   * `file_states` をファイル ID とキーの両方で読み（並行）、ファイルごとに送信履歴を判定する。
+   * 前月の案内（ハッシュ値を使わない判定）と、プレビューの `files` の組み立てで同じ関数を使う。
+   *
+   * @returns 対象と同じ順の、ファイルと判定の組（判定のないファイルは作れない）と、対象のファイル自身の `file_states`（ID で引いたもの）。
+   */
+  async function resolveHistories<F extends MatchedDriveFile>(
+    matched: readonly F[]
+  ): Promise<{ entries: readonly FileWithHistory<F>[]; own: ReadonlyMap<string, FileState> }> {
+    const [own, byKey] = await Promise.all([
+      approvalStore.getFileStates(matched.map(f => f.fileId)),
+      approvalStore.findFileStatesByInvoiceKeys(matched.map(f => f.invoiceKey))
+    ]);
+    const records = [...new Map([...byKey.map(r => [r.fileId, r] as const), ...own]).values()];
+    return { entries: matched.map(file => ({ file, history: resolveSendHistory(file, records) })), own };
+  }
+
   /** 月の指定がなく当月に PDF がないとき、前月の未送信・結果不明の PDF があれば案内を返す。 */
   async function prevMonthGuidance(
     driveFiles: readonly DrivePdfFile[],
@@ -141,29 +172,60 @@ export function createPreviewFlow(options: PreviewFlowOptions): PreviewFlow {
     const prevTargetMonth = previousYearMonth(target.targetMonth);
     const previous = matchDriveFiles(driveFiles, byMonth(customer, prevTargetMonth), invoiceFilePrefixes);
     if (previous.kind !== 'matched') return undefined;
-    const states = await approvalStore.getFileStates(previous.files.map(f => f.fileId));
-    const sendStatuses = previous.files.map(f => states.get(f.fileId)?.lastSendStatus ?? null);
+    // 前月の案内は、キーで送信済みの請求書を未送信としない（D14）。ハッシュ値の違いは見ない
+    const { entries } = await resolveHistories(previous.files);
+    const results = entries.map(({ history }) => history.sendHistory);
     const { companyName } = customer;
-    if (sendStatuses.includes(null)) return { kind: 'prev_month_available', prevTargetMonth, companyName };
-    if (sendStatuses.includes('SEND_UNKNOWN')) return { kind: 'prev_month_unknown_only', prevTargetMonth, companyName };
+    if (results.includes('unsent')) return { kind: 'prev_month_available', prevTargetMonth, companyName };
+    if (results.includes('unknown_result')) return { kind: 'prev_month_unknown_only', prevTargetMonth, companyName };
     return undefined;
   }
 
-  /** 照合済みの PDF に `file_states` の送信履歴・共有状態を付けて、承認依頼の `files` にする。 */
-  async function buildFiles(matched: readonly MatchedDriveFile[]): Promise<ApprovalRequestDraft['files']> {
-    const states = await approvalStore.getFileStates(matched.map(f => f.fileId));
-    return matched.map(file => {
-      const state = states.get(file.fileId);
+  /**
+   * 照合済みの PDF に送信履歴の判定と共有状態を付けて、承認依頼の `files` にする。
+   * 共有の状態は、対象のファイル自身（`shareStatus`）と、最後に送ったファイル（`lastShareStatus`。別のファイルのことがある）を分けて持つ。
+   */
+  async function buildFiles(matched: readonly HashedDriveFile[]): Promise<ApprovalRequestDraft['files']> {
+    const { entries, own } = await resolveHistories(matched);
+    return entries.map(({ file, history: { sendHistory, last, otherRevokeFailed } }) => {
+      const self = own.get(file.fileId);
       return {
         fileId: file.fileId,
         fileName: file.fileName,
         webViewLink: file.webViewLink ?? null,
-        alreadySent: (state?.lastSendStatus ?? null) !== null,
-        lastSentAt: state?.lastSentAt ?? null,
-        lastSendStatus: state?.lastSendStatus ?? null,
-        shareStatus: state?.shareStatus ?? 'PRIVATE',
-        shareExpiresAt: state?.shareExpiresAt ?? null
+        invoiceKey: file.invoiceKey,
+        sha256: file.sha256,
+        sendHistory,
+        alreadySent: (last?.lastSendStatus ?? null) !== null,
+        lastSentAt: last?.lastSentAt ?? null,
+        lastSendStatus: last?.lastSendStatus ?? null,
+        lastFileId: last?.fileId ?? null,
+        lastRequestId: last?.lastRequestId ?? null,
+        lastShareStatus: last?.shareStatus ?? null,
+        lastShareExpiresAt: last?.shareExpiresAt ?? null,
+        shareStatus: self?.shareStatus ?? 'PRIVATE',
+        shareExpiresAt: self?.shareExpiresAt ?? null,
+        otherRevokeFailed
       };
+    });
+  }
+
+  /** 承認依頼の `files` から、ボタン付きのプレビュー（件名・本文は訂正版の判定を含む）を組み立てる。 */
+  function buildPreview(
+    input: PreviewFlowInput,
+    files: ApprovalRequestDraft['files'],
+    previewEstimatedExpiresAt: string
+  ): SlackMessagePayload {
+    return buildPreviewMessage({
+      requestId: input.task.eventId,
+      requestedBy: input.task.requestedBy,
+      appEnv: options.appEnv,
+      customer: input.customer,
+      targetMonth: input.target.targetMonth,
+      files: files.map(toPreviewFile),
+      previewEstimatedExpiresAt,
+      shareTtlDays: options.shareTtlDays,
+      mailSignature: options.mailSignature
     });
   }
 
@@ -241,19 +303,18 @@ export function createPreviewFlow(options: PreviewFlowOptions): PreviewFlow {
       return clarify(guidance ?? { kind: 'files_not_found', targetMonth: target.targetMonth });
     }
 
-    const files = await buildFiles(match.files);
+    // ハッシュ値を取れないファイルは、プレビューと送信で同じ PDF だと確かめられないので、承認依頼を作らず知らせて終える（TC-FR-06-06）
+    const hashed = match.files.filter(hasSha256);
+    if (hashed.length !== match.files.length) {
+      return clarify({
+        kind: 'checksum_unavailable',
+        fileNames: match.files.filter(f => !hasSha256(f)).map(f => f.fileName)
+      });
+    }
+
+    const files = await buildFiles(hashed);
     const previewEstimatedExpiresAt = addDays(jstDate(now), options.shareTtlDays);
-    const message = buildPreviewMessage({
-      requestId: task.eventId,
-      requestedBy: task.requestedBy,
-      appEnv: options.appEnv,
-      customer,
-      targetMonth: target.targetMonth,
-      files: files.map(toPreviewFile),
-      previewEstimatedExpiresAt,
-      shareTtlDays: options.shareTtlDays,
-      mailSignature: options.mailSignature
-    });
+    const message = buildPreview(input, files, previewEstimatedExpiresAt);
     // 承認ボタンのない案内（表示上限超過）は承認依頼を作らず、聞き返しとして投稿する
     if (!message.blocks.some(block => block.type === 'actions')) return post(message);
 

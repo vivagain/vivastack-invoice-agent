@@ -36,12 +36,16 @@ const ROWS: RawCustomerRow[] = [
     isActive: 'TRUE'
   }
 ];
+const SHA_F1 = '1'.repeat(64);
+const SHA_F2 = '2'.repeat(64);
+const SHA_OTHER = 'e'.repeat(64);
 const F1: DrivePdfFile = {
   id: 'f1',
   name: 'VS26-1031-01_CLS.pdf',
-  webViewLink: 'https://drive.google.com/file/d/f1/view'
+  webViewLink: 'https://drive.google.com/file/d/f1/view',
+  sha256: SHA_F1
 };
-const F2: DrivePdfFile = { id: 'f2', name: 'VS26-1031-02_CLS.pdf' };
+const F2: DrivePdfFile = { id: 'f2', name: 'VS26-1031-02_CLS.pdf', sha256: SHA_F2 };
 const PREV: DrivePdfFile = { id: 'p1', name: 'VS26-0930-01_CLS.pdf' };
 const BY_MONTH: ExtractedRequest = {
   intent: 'send_invoice',
@@ -52,17 +56,34 @@ const BY_MONTH: ExtractedRequest = {
 };
 const INFERRED_MONTH: ExtractedRequest = { ...BY_MONTH, targetMonth: null };
 
-const fileState = (fileId: string, patch: Partial<FileState> = {}): FileState => ({
-  fileId,
-  fileName: 'x.pdf',
-  lastSentAt: null,
-  lastSendStatus: null,
-  shareStatus: 'PRIVATE',
-  shareExpiresAt: null,
-  revokedAt: null,
-  lastRequestId: null,
-  ...patch
-});
+const STATE_KEYS: Record<string, string> = {
+  f1: '26-1031-1_cls',
+  f2: '26-1031-2_cls',
+  p1: '26-0930-1_cls',
+  p2: '26-0930-2_cls'
+};
+const SENT_AT = Timestamp.fromDate(new Date('2026-10-01T03:00:00.000Z'));
+
+/**
+ * `file_states` の文書。送信を試みた文書（`lastSendStatus` が `null` でない）には、契約どおり
+ * `lastSentAt`・`lastSentSha256`・`lastRequestId` を補う。
+ */
+const fileState = (fileId: string, patch: Partial<FileState> = {}): FileState => {
+  const attempted = (patch.lastSendStatus ?? null) !== null;
+  return {
+    fileId,
+    fileName: 'x.pdf',
+    invoiceKey: STATE_KEYS[fileId] ?? '26-0101-9_x',
+    lastSentAt: attempted ? SENT_AT : null,
+    lastSendStatus: null,
+    lastSentSha256: attempted ? SHA_F1 : null,
+    shareStatus: 'PRIVATE',
+    shareExpiresAt: null,
+    revokedAt: null,
+    lastRequestId: attempted ? 'PrevReq1' : null,
+    ...patch
+  };
+};
 
 type Setup = {
   files?: DrivePdfFile[];
@@ -93,6 +114,10 @@ function setup(options: Setup = {}) {
     getFileStates: vi.fn(async (ids: readonly string[]) => {
       calls.push('getFileStates');
       return new Map((options.states ?? []).filter(s => ids.includes(s.fileId)).map(s => [s.fileId, s]));
+    }),
+    findFileStatesByInvoiceKeys: vi.fn(async (keys: readonly string[]) => {
+      calls.push('findFileStatesByInvoiceKeys');
+      return (options.states ?? []).filter(s => keys.includes(s.invoiceKey));
     }),
     beginApprovalPosting: vi.fn(async (_params: Parameters<ApprovalStore['beginApprovalPosting']>[0]) => {
       calls.push('begin');
@@ -140,7 +165,7 @@ describe('preview path (happy path)', () => {
     const result = await s.run();
 
     expect(result).toEqual({ httpStatus: 200, status: 'preview_sent' });
-    expect(s.calls).toEqual(['listPdfFiles', 'getFileStates', 'begin', 'post', 'save']);
+    expect(s.calls).toEqual(['listPdfFiles', 'getFileStates', 'findFileStatesByInvoiceKeys', 'begin', 'post', 'save']);
     expect(s.prepareStore.markPostAttempted).not.toHaveBeenCalled();
     expect(s.prepareStore.markPrepareDone).not.toHaveBeenCalled();
     const begin = vi.mocked(s.approvalStore.beginApprovalPosting).mock.calls[0]?.[0];
@@ -195,7 +220,7 @@ describe('preview path (happy path)', () => {
     await s.run();
 
     const text = s.postedText();
-    expect(text).toContain('送信済み（前回送信: 2026-10-01');
+    expect(text).toContain('同じ内容を送信済み（前回送信: 2026-10-01 12:00 JST');
     expect(text).toContain('REVOKE_FAILED');
     expect(text).toContain('送信結果不明');
     const files = vi.mocked(s.approvalStore.beginApprovalPosting).mock.calls[0]?.[0].request.files;
@@ -212,7 +237,15 @@ describe('preview path (happy path)', () => {
     await s.run();
 
     const blob = s.lines.join('');
-    for (const secret of ['cls@example.com', 'VS26-1031', 'Example CLS', 'secret-reason', 'drive.google.com']) {
+    for (const secret of [
+      'cls@example.com',
+      'VS26-1031',
+      'Example CLS',
+      'secret-reason',
+      'drive.google.com',
+      SHA_F1,
+      '26-1031-1_cls'
+    ]) {
       expect(blob).not.toContain(secret);
     }
     expect(s.logged().find(l => l.message === 'prepare.preview_posted')).toMatchObject({
@@ -228,8 +261,266 @@ describe('preview path (happy path)', () => {
     const result = await s.run();
 
     expect(result).toEqual({ httpStatus: 200, status: 'clarification_sent' });
-    expect(s.calls).toEqual(['listPdfFiles', 'getFileStates', 'markPostAttempted', 'post', 'markPrepareDone']);
+    expect(s.calls).toEqual([
+      'listPdfFiles',
+      'getFileStates',
+      'findFileStatesByInvoiceKeys',
+      'markPostAttempted',
+      'post',
+      'markPrepareDone'
+    ]);
     expect(s.postedText()).not.toContain('approve_invoice');
+  });
+});
+
+describe('send history on the preview path (FR-06・FR-15)', () => {
+  const REPLACED: DrivePdfFile = { id: 'f1new', name: 'VS26-1031-01_CLS.pdf', sha256: SHA_F1 };
+  const OLD_SENT = (patch: Partial<FileState> = {}) =>
+    fileState('f1old', {
+      invoiceKey: '26-1031-1_cls',
+      lastSendStatus: 'SENT',
+      lastSentSha256: SHA_F1,
+      lastRequestId: 'PrevReq1',
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-10-31',
+      ...patch
+    });
+  const draftFiles = (s: ReturnType<typeof setup>) =>
+    vi.mocked(s.approvalStore.beginApprovalPosting).mock.calls[0]?.[0].request.files;
+
+  test('reads file_states by id and by invoice key together, each once', async () => {
+    const s = setup({ files: [F1, F2] });
+
+    await s.run();
+
+    expect(s.approvalStore.getFileStates).toHaveBeenCalledTimes(1);
+    expect(s.approvalStore.getFileStates).toHaveBeenCalledWith(['f1', 'f2']);
+    expect(s.approvalStore.findFileStatesByInvoiceKeys).toHaveBeenCalledTimes(1);
+    expect(s.approvalStore.findFileStatesByInvoiceKeys).toHaveBeenCalledWith(['26-1031-1_cls', '26-1031-2_cls']);
+    expect(draftFiles(s)?.map(f => [f.invoiceKey, f.sha256])).toEqual([
+      ['26-1031-1_cls', SHA_F1],
+      ['26-1031-2_cls', SHA_F2]
+    ]);
+  });
+
+  test('TC-FR-06-05: a re-placed file (new id, same key, same hash) is "同じ内容を送信済み", approvable, with the regular email', async () => {
+    const s = setup({ files: [REPLACED], states: [OLD_SENT()] });
+
+    const result = await s.run();
+
+    expect(result.status).toBe('preview_sent');
+    expect(s.postedText()).toContain(
+      '同じ内容を送信済み（前回送信: 2026-10-01 12:00 JST / 共有状態: PUBLIC / 期限: 2026-10-31）'
+    );
+    expect(s.postedText()).toContain('approve_invoice');
+    expect(s.postedText()).not.toContain('訂正版');
+    expect(draftFiles(s)?.[0]).toMatchObject({
+      fileId: 'f1new',
+      sendHistory: 'same_content',
+      alreadySent: true,
+      lastSendStatus: 'SENT',
+      lastSentAt: SENT_AT,
+      lastFileId: 'f1old',
+      lastRequestId: 'PrevReq1',
+      lastShareStatus: 'PUBLIC',
+      lastShareExpiresAt: '2026-10-31',
+      shareStatus: 'PRIVATE',
+      shareExpiresAt: null
+    });
+  });
+
+  test('TC-FR-15-01: the same key with a different hash is sent as a correction, with the correction email', async () => {
+    const s = setup({ files: [{ ...REPLACED, sha256: SHA_OTHER }], states: [OLD_SENT()] });
+
+    const result = await s.run();
+
+    expect(result.status).toBe('preview_sent');
+    expect(s.postedText()).toContain(
+      '訂正版として送ります（前回送信: 2026-10-01 12:00 JST / 前回のファイルの共有状態: PUBLIC'
+    );
+    expect(s.postedText()).toContain('種別: 訂正版');
+    expect(s.postedText()).toContain('【訂正版】請求書送付・VivaStack（202610）');
+    expect(draftFiles(s)?.[0]).toMatchObject({ sendHistory: 'correction', lastFileId: 'f1old', sha256: SHA_OTHER });
+  });
+
+  test('TC-FR-15-02: one correction and one unsent file give the correction email with （訂正版） on one file', async () => {
+    const s = setup({ files: [{ ...REPLACED, sha256: SHA_OTHER }, F2], states: [OLD_SENT()] });
+
+    await s.run();
+
+    expect(s.postedText()).toContain('【訂正版】');
+    expect(s.postedText().match(/VS26-1031-0\d_CLS\.pdf（訂正版）/g)).toHaveLength(1);
+    expect(draftFiles(s)?.map(f => f.sendHistory)).toEqual(['correction', 'unsent']);
+  });
+
+  test('TC-FR-15-06: after a correction was sent, the same corrected PDF is compared with the newest send', async () => {
+    const older = OLD_SENT();
+    const newer = fileState('f1v2', {
+      invoiceKey: '26-1031-1_cls',
+      lastSendStatus: 'SENT',
+      lastSentAt: Timestamp.fromDate(new Date('2026-10-05T03:00:00.000Z')),
+      lastSentSha256: SHA_OTHER,
+      lastRequestId: 'PrevReq2',
+      shareStatus: 'PUBLIC'
+    });
+    const s = setup({ files: [{ ...REPLACED, id: 'f1v3', sha256: SHA_OTHER }], states: [older, newer] });
+
+    await s.run();
+
+    expect(s.postedText()).toContain('同じ内容を送信済み（前回送信: 2026-10-05 12:00 JST');
+    expect(s.postedText()).not.toContain('【訂正版】');
+    expect(draftFiles(s)?.[0]).toMatchObject({
+      sendHistory: 'same_content',
+      lastFileId: 'f1v2',
+      lastRequestId: 'PrevReq2'
+    });
+  });
+
+  test('TC-FR-15-07: a last SEND_UNKNOWN is not a correction even when the hash differs', async () => {
+    const s = setup({
+      files: [{ ...REPLACED, sha256: SHA_OTHER }],
+      states: [OLD_SENT({ lastSendStatus: 'SEND_UNKNOWN' })]
+    });
+
+    await s.run();
+
+    expect(s.postedText()).toContain('送信結果不明');
+    expect(s.postedText()).not.toContain('訂正版');
+    expect(draftFiles(s)?.[0]).toMatchObject({
+      sendHistory: 'unknown_result',
+      alreadySent: true,
+      lastSendStatus: 'SEND_UNKNOWN'
+    });
+  });
+
+  test('A-12: the own REVOKE_FAILED state of the file is kept apart from the last-send file state, and both are shown', async () => {
+    const s = setup({
+      files: [{ ...F1, sha256: SHA_OTHER }],
+      states: [fileState('f1', { shareStatus: 'REVOKE_FAILED', shareExpiresAt: '2026-09-30' }), OLD_SENT()]
+    });
+
+    await s.run();
+
+    expect(s.postedText()).toContain('前回のファイルの共有状態: PUBLIC');
+    expect(s.postedText()).toContain('前回の共有解除に失敗しています（REVOKE_FAILED）');
+    expect(draftFiles(s)?.[0]).toMatchObject({
+      sendHistory: 'correction',
+      shareStatus: 'REVOKE_FAILED',
+      shareExpiresAt: '2026-09-30',
+      lastShareStatus: 'PUBLIC',
+      lastShareExpiresAt: '2026-10-31'
+    });
+  });
+
+  test('TC-FR-06-06: a file without a hash stops the preview with a notice, with no buttons and no approval request', async () => {
+    const noHash: DrivePdfFile = { id: 'f2', name: 'VS26-1031-02_CLS.pdf' };
+    const s = setup({ files: [F1, noHash] });
+
+    const result = await s.run();
+
+    expect(result).toEqual({ httpStatus: 200, status: 'clarification_sent' });
+    expect(s.calls).toEqual(['listPdfFiles', 'markPostAttempted', 'post', 'markPrepareDone']);
+    expect(s.postedText()).toContain('VS26-1031-02_CLS.pdf');
+    expect(s.postedText()).toContain('送信できません');
+    expect(s.postedText()).not.toContain('VS26-1031-01_CLS.pdf');
+    expect(s.postedText()).not.toContain('approve_invoice');
+    expect(s.approvalStore.beginApprovalPosting).not.toHaveBeenCalled();
+  });
+
+  test('D14: a previous-month file whose invoice key was already sent (another file id, different content) is not called unsent', async () => {
+    const s = setup({
+      files: [PREV],
+      states: [
+        fileState('p0', {
+          invoiceKey: '26-0930-1_cls',
+          lastSendStatus: 'SENT',
+          lastSentSha256: SHA_OTHER,
+          shareStatus: 'PUBLIC'
+        })
+      ],
+      extracted: INFERRED_MONTH,
+      text: '請求書をCLSに送ってください'
+    });
+
+    await s.run();
+
+    expect(s.postedText()).toContain('見つかりませんでした');
+    expect(s.postedText()).not.toContain('前月');
+  });
+
+  test('D14: a previous-month file whose invoice key has a SEND_UNKNOWN record gets the unknown guidance', async () => {
+    const s = setup({
+      files: [PREV],
+      states: [fileState('p0', { invoiceKey: '26-0930-1_cls', lastSendStatus: 'SEND_UNKNOWN' })],
+      extracted: INFERRED_MONTH,
+      text: '請求書をCLSに送ってください'
+    });
+
+    await s.run();
+
+    expect(s.postedText()).toContain('SEND_UNKNOWN');
+    expect(s.postedText()).not.toContain('未送信の請求書があります');
+  });
+
+  test('a hostile stored share expiry cannot mention a channel or forge a line, and a stored file name is never shown', async () => {
+    const s = setup({
+      files: [REPLACED],
+      states: [OLD_SENT({ fileName: 'evil<!channel>.pdf', shareExpiresAt: '2026-10-31\n<!channel>' })]
+    });
+
+    await s.run();
+
+    expect(s.postedText()).not.toContain('<!channel>');
+    expect(s.postedText()).not.toContain('evil');
+    expect(s.postedText()).toContain('期限: 2026-10-31 &lt;!channel&gt;');
+  });
+
+  test('R1-1: a REVOKE_FAILED of an earlier file is shown even when it is not the last send, and recorded in the request', async () => {
+    const sentAt = (iso: string) => Timestamp.fromDate(new Date(iso));
+    const version = (id: string, iso: string, patch: Partial<FileState> = {}) =>
+      OLD_SENT({ fileId: id, lastSentAt: sentAt(iso), shareStatus: 'REVOKED', ...patch });
+    const s = setup({
+      files: [{ ...REPLACED, sha256: SHA_OTHER }],
+      states: [
+        version('f1v1', '2026-10-01T03:00:00.000Z', { shareStatus: 'REVOKE_FAILED' }),
+        version('f1v2', '2026-10-05T03:00:00.000Z'),
+        version('f1v3', '2026-10-09T03:00:00.000Z')
+      ]
+    });
+
+    await s.run();
+
+    expect(s.postedText()).toContain('この請求書の以前のファイルの共有解除に失敗しています（REVOKE_FAILED）');
+    expect(draftFiles(s)?.[0]).toMatchObject({
+      sendHistory: 'correction',
+      lastFileId: 'f1v3',
+      otherRevokeFailed: true
+    });
+  });
+
+  test('R1-1: otherRevokeFailed is false when no other file failed to revoke, and the own failure is not counted', async () => {
+    const s = setup({
+      files: [F1, F2],
+      states: [fileState('f1', { shareStatus: 'REVOKE_FAILED', shareExpiresAt: '2026-09-30' }), OLD_SENT()]
+    });
+
+    await s.run();
+
+    expect(draftFiles(s)?.map(f => f.otherRevokeFailed)).toEqual([false, false]);
+    expect(s.postedText()).not.toContain('以前のファイル');
+  });
+
+  test('R1-3: overwriting a sent PDF (same id, different hash) warns that the customer can see the new content', async () => {
+    const s = setup({
+      files: [{ ...F1, sha256: SHA_OTHER }],
+      states: [fileState('f1', { lastSendStatus: 'SENT', lastSentSha256: SHA_F1, shareStatus: 'PUBLIC' })]
+    });
+
+    await s.run();
+
+    expect(s.postedText()).toContain('送信済みのファイルに上書きされています（共有中のため');
+    expect(s.postedText()).toContain('approve_invoice');
+    expect(draftFiles(s)?.[0]).toMatchObject({ sendHistory: 'correction', lastFileId: 'f1' });
   });
 });
 
@@ -349,6 +640,7 @@ describe('double-post invariants on the preview path', () => {
     expect(s.calls).toEqual([
       'listPdfFiles',
       'getFileStates',
+      'findFileStatesByInvoiceKeys',
       'begin',
       'clearPostAttempted',
       'markPostAttempted',
@@ -379,7 +671,7 @@ describe('double-post invariants on the preview path', () => {
     const result = await s.run();
 
     expect(result).toEqual({ httpStatus: 200, status: 'post_unknown' });
-    expect(s.calls.slice(2)).toEqual(['begin', 'markPostUnknown']);
+    expect(s.calls.slice(3)).toEqual(['begin', 'markPostUnknown']);
     expect(s.slackPoster.postThreadMessage).toHaveBeenCalledTimes(1);
     expect(s.prepareStore.clearPostAttempted).not.toHaveBeenCalled();
     expect(s.approvalStore.saveApprovalPreview).not.toHaveBeenCalled();
@@ -539,6 +831,50 @@ describe('preview path with the real approval store (fake Firestore)', () => {
       postAttempted: true,
       replyMessageTs: '1700000001.000100'
     });
+  });
+
+  test('FR-06・FR-15: a re-placed file finds the old send through the real invoiceKey query and is stored as same_content', async () => {
+    const fake = createFakeFirestore({
+      [`slack_events/${EVENT_ID}`]: runningEvent,
+      'file_states/f1old': {
+        fileId: 'f1old',
+        fileName: 'VS26-1031-01_CLS.pdf',
+        invoiceKey: '26-1031-1_cls',
+        lastSentAt: SENT_AT,
+        lastSendStatus: 'SENT',
+        lastSentSha256: SHA_F1,
+        shareStatus: 'PUBLIC',
+        shareExpiresAt: '2026-10-31',
+        revokedAt: null,
+        lastRequestId: 'PrevReq1'
+      }
+    });
+    const s = setup({
+      files: [{ id: 'f1new', name: 'VS26-1031-01_CLS.pdf', sha256: SHA_F1 }],
+      approvalStoreOverride: createApprovalStore(fake.db, () => NOW)
+    });
+
+    const result = await s.run();
+
+    expect(result).toEqual({ httpStatus: 200, status: 'preview_sent' });
+    expect(fake.queryCalls).toEqual([
+      { collection: 'file_states', field: 'invoiceKey', op: 'in', values: ['26-1031-1_cls'] }
+    ]);
+    const stored = fake.docs.get(`approval_requests/${EVENT_ID}`);
+    expect(ApprovalRequestSchema.safeParse(stored).success).toBe(true);
+    expect(stored).toMatchObject({
+      status: 'PENDING',
+      files: [
+        {
+          fileId: 'f1new',
+          sendHistory: 'same_content',
+          lastFileId: 'f1old',
+          shareStatus: 'PRIVATE',
+          lastShareStatus: 'PUBLIC'
+        }
+      ]
+    });
+    expect(s.postedText()).toContain('同じ内容を送信済み');
   });
 
   test('R1-2: a first save that times out after committing is recognised on the retry and reported as preview_sent', async () => {

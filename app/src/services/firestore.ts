@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { type DocumentSnapshot, Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
 import { z } from 'zod';
 import { assertValidEventId } from '../domain/event-id.ts';
+import { INVOICE_KEY_PATTERN, SEND_HISTORIES, SHA256_HEX_PATTERN, SHARE_STATUSES } from '../domain/invoice-history.ts';
 
 const SLACK_EVENTS_COLLECTION = 'slack_events';
 const ENQUEUE_LEASE_TTL_MS = 30_000;
@@ -395,25 +396,44 @@ export class FileStateSchemaError extends Error {
 const jstDateString = z.iso.date();
 /** 月が 01〜12 の `YYYY-MM`。 */
 const yearMonthString = z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])$/);
-const shareStatusSchema = z.enum(['PRIVATE', 'PUBLIC', 'REVOKED', 'REVOKE_FAILED']);
+const shareStatusSchema = z.enum(SHARE_STATUSES);
 const sendStatusSchema = z.enum(['SENT', 'SEND_UNKNOWN']);
 const timestampSchema = z.instanceof(Timestamp);
+/** 請求書のキー（`invoiceKeyOf`）の形（定義は `domain/invoice-history.ts`）。`file_states` に保存するので、この形は後から変えない。 */
+const invoiceKeySchema = z.string().regex(INVOICE_KEY_PATTERN);
+/** Drive の `sha256Checksum`（小文字 64 桁の 16 進）。 */
+const sha256Schema = z.string().regex(SHA256_HEX_PATTERN);
+/** Firestore の `in` で 1 回に渡せる値の最大数。 */
+const FIRESTORE_IN_LIMIT = 30;
 
 /**
  * `file_states/{driveFileId}` の正本契約（Phase 5・6 が更新、Phase 4 は読み取りのみ）。
  * 瞬時は Firestore `Timestamp`、期限日は JST `YYYY-MM-DD` 文字列。
  * Phase 5 不変条件: 送信前に失敗した再送では `lastSentAt`・`lastSendStatus`・`shareStatus`・`shareExpiresAt` を上書きしない。
+ *
+ * - `invoiceKey`: 請求書のキー。ファイルを置き直すとファイル ID が変わるので、キーでも履歴を探す（D5。1 項目の `in` で自動の索引に乗る）。
+ * - `lastSentSha256`: 最後に送信を試みたときの PDF のハッシュ値（Drive の `sha256Checksum`）。
+ * - `lastSentAt`（D6）: 「最後に送信を試みた日時」。`SEND_UNKNOWN` でも必ず入れる。「最後の送信が結果不明か」を日時の比較で決めるため。
+ * - `lastSendStatus` が `null` でないときは、`lastSentAt`・`lastSentSha256`・`lastRequestId` も `null` でないこと。
  */
-export const FileStateSchema = z.object({
-  fileId: z.string(),
-  fileName: z.string(),
-  lastSentAt: timestampSchema.nullable(),
-  lastSendStatus: sendStatusSchema.nullable(),
-  shareStatus: shareStatusSchema,
-  shareExpiresAt: jstDateString.nullable(),
-  revokedAt: timestampSchema.nullable(),
-  lastRequestId: z.string().nullable()
-});
+export const FileStateSchema = z
+  .object({
+    fileId: z.string(),
+    fileName: z.string(),
+    invoiceKey: invoiceKeySchema,
+    lastSentAt: timestampSchema.nullable(),
+    lastSendStatus: sendStatusSchema.nullable(),
+    lastSentSha256: sha256Schema.nullable(),
+    shareStatus: shareStatusSchema,
+    shareExpiresAt: jstDateString.nullable(),
+    revokedAt: timestampSchema.nullable(),
+    lastRequestId: z.string().nullable()
+  })
+  .refine(
+    state =>
+      state.lastSendStatus === null ||
+      (state.lastSentAt !== null && state.lastSentSha256 !== null && state.lastRequestId !== null)
+  );
 
 /** 検証済みの `file_states` 文書。 */
 export type FileState = z.infer<typeof FileStateSchema>;
@@ -421,7 +441,14 @@ export type FileState = z.infer<typeof FileStateSchema>;
 /**
  * `approval_requests/{requestId}`（`requestId === eventId`）の正本契約。
  * Phase 5・6 が承認・失効の対象にするのは `PENDING` のみ。`POSTING` は Slack 投稿の前に作り、投稿の確定後に `PENDING` へ進める。
- * `files[].alreadySent` は `lastSendStatus` が `null` でない（`SENT` または結果不明の `SEND_UNKNOWN`）ときに `true`。
+ *
+ * `files[]` は、対象のファイル自身の値と、その請求書の最後の送信の値を分けて持つ（最後の送信は別のファイルのことがある）：
+ * - 対象のファイル自身: `fileId`・`fileName`・`webViewLink`・`invoiceKey`・`sha256`（プレビューのときの PDF のハッシュ値）・
+ *   `shareStatus`・`shareExpiresAt`（このファイル自身の共有の状態。記録がなければ `PRIVATE`・`null`）。
+ * - `otherRevokeFailed`: 同じ請求書の対象以外のファイル（ID かキーが合う記録。最後の送信より前のものも含む）に、共有解除の失敗（`REVOKE_FAILED`）があるか。
+ * - `sendHistory`: 判定（`resolveSendHistory`）。
+ * - 最後の送信: `alreadySent`（`lastSendStatus` が `null` でない、つまり `SENT` または結果不明の `SEND_UNKNOWN` のとき `true`）・
+ *   `lastSentAt`・`lastSendStatus`・`lastFileId`・`lastRequestId`・`lastShareStatus`・`lastShareExpiresAt`（なければ `null`）。
  */
 export const ApprovalRequestSchema = z.object({
   requestId: z.string(),
@@ -445,11 +472,19 @@ export const ApprovalRequestSchema = z.object({
       fileId: z.string(),
       fileName: z.string(),
       webViewLink: z.string().nullable(),
+      invoiceKey: invoiceKeySchema,
+      sha256: sha256Schema,
+      sendHistory: z.enum(SEND_HISTORIES),
       alreadySent: z.boolean(),
       lastSentAt: timestampSchema.nullable(),
       lastSendStatus: sendStatusSchema.nullable(),
+      lastFileId: z.string().nullable(),
+      lastRequestId: z.string().nullable(),
+      lastShareStatus: shareStatusSchema.nullable(),
+      lastShareExpiresAt: jstDateString.nullable(),
       shareStatus: shareStatusSchema,
-      shareExpiresAt: jstDateString.nullable()
+      shareExpiresAt: jstDateString.nullable(),
+      otherRevokeFailed: z.boolean()
     })
   ),
   previewEstimatedExpiresAt: jstDateString,
@@ -478,6 +513,16 @@ export type ApprovalStore = Readonly<{
    * @throws {Error} タイムアウトまたは Firestore 通信失敗時。
    */
   getFileStates: (fileIds: readonly string[]) => Promise<ReadonlyMap<string, FileState>>;
+  /**
+   * 請求書のキーが合う `file_states` を探す（ファイルを置き直してファイル ID が変わった履歴を見つけるため）。
+   * 重複を除き、1 回に 30 件ずつ `where('invoiceKey', 'in', …)` で読む。検査は {@link ApprovalStore.getFileStates} と同じ。空なら通信しない。
+   *
+   * @param invoiceKeys - 請求書のキー（`invoiceKeyOf` の形）。
+   * @returns 検証済みの文書（0 件以上）。
+   * @throws {FileStateSchemaError} キーの形が不正、または見つかった文書が契約に合わない・文書の ID と `fileId` が違う場合（フェイルクローズ）。
+   * @throws {Error} タイムアウトまたは Firestore 通信失敗時。
+   */
+  findFileStatesByInvoiceKeys: (invoiceKeys: readonly string[]) => Promise<readonly FileState[]>;
   /**
    * Slack 投稿の直前に、`POSTING` の承認依頼を作り同時に `postAttempted: true` を設定する（トランザクション）。
    * 前回の確定拒否で残った `POSTING` 文書は上書きする。
@@ -545,6 +590,27 @@ export function createApprovalStore(db: Firestore, clockOrOptions?: (() => Date)
       states.set(snap.id, parsed.data);
     }
     return states;
+  }
+
+  async function findFileStatesByInvoiceKeys(invoiceKeys: readonly string[]): Promise<readonly FileState[]> {
+    const keys = [...new Set(invoiceKeys)];
+    if (keys.length === 0) return [];
+    if (!keys.every(key => INVOICE_KEY_PATTERN.test(key))) throw new FileStateSchemaError();
+    const chunks = Array.from({ length: Math.ceil(keys.length / FIRESTORE_IN_LIMIT) }, (_, i) =>
+      keys.slice(i * FIRESTORE_IN_LIMIT, (i + 1) * FIRESTORE_IN_LIMIT)
+    );
+    const snapshots = await Promise.all(
+      chunks.map(chunk =>
+        withTimeout(transactionTimeoutMs, db.collection(FILE_STATES_COLLECTION).where('invoiceKey', 'in', chunk).get())
+      )
+    );
+    return snapshots
+      .flatMap(snapshot => snapshot.docs)
+      .map(snap => {
+        const parsed = FileStateSchema.safeParse(snap.data());
+        if (!parsed.success || parsed.data.fileId !== snap.id) throw new FileStateSchemaError();
+        return parsed.data;
+      });
   }
 
   async function beginApprovalPosting(params: {
@@ -615,5 +681,5 @@ export function createApprovalStore(db: Firestore, clockOrOptions?: (() => Date)
     });
   }
 
-  return { getFileStates, beginApprovalPosting, saveApprovalPreview };
+  return { getFileStates, findFileStatesByInvoiceKeys, beginApprovalPosting, saveApprovalPreview };
 }

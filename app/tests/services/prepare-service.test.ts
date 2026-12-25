@@ -105,6 +105,7 @@ function createDeps(overrides?: {
   const driveFolderReader = { listPdfFiles: vi.fn(async () => []) };
   const approvalStore = {
     getFileStates: vi.fn(async () => new Map()),
+    findFileStatesByInvoiceKeys: vi.fn(async () => []),
     beginApprovalPosting: vi.fn(async () => {}),
     saveApprovalPreview: vi.fn(async () => {})
   };
