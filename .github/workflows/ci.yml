@@ -54,6 +54,7 @@ jobs:
       - name: Answer the health check
         env:
           TASKS_INVOKER_SA_EMAIL: vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com
+          TASKS_INTAKE_SA_EMAIL: vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com
         run: |
           docker run --detach --name app --publish 8080:8080 \
             --env APP_ENV=dev --env APPROVER_USER_IDS=U0000001 \
@@ -61,7 +62,7 @@ jobs:
             --env GCP_PROJECT_ID=vivastack-invoice-dev-000001 --env GCP_REGION=asia-northeast1 \
             --env FIRESTORE_DATABASE_ID=vivastack-invoice-dev-db \
             --env CLOUD_TASKS_QUEUE=vivastack-invoice-dev-app \
-            --env TASKS_INVOKER_SA_EMAIL \
+            --env TASKS_INVOKER_SA_EMAIL --env TASKS_INTAKE_SA_EMAIL \
             --env SERVICE_URL=https://invoice-dev.example.com --env ALLOWED_CHANNEL_ID=C0000001 \
             --env SLACK_BOT_TOKEN=xoxb-dummy --env SLACK_SIGNING_SECRET=test-secret-0000 \
             --env GEMINI_API_KEY=dummy-gemini-key-0001 --env DRIVE_INVOICE_FOLDER_ID=dummy-folder-id \

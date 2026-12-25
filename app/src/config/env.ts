@@ -34,6 +34,7 @@ export type Config = Readonly<{
   firestoreDatabaseId: string;
   cloudTasksQueue: string;
   tasksInvokerSaEmail: string;
+  tasksIntakeSaEmail: string;
   serviceUrl: string;
   allowedChannelId: string;
   slackBotToken: string;
@@ -126,6 +127,8 @@ export const sharedFields = {
 
 const common = {
   ...sharedFields,
+  // Slack の受け口のアカウント。`/internal/tasks/prepare` だけを呼べる（`utils/oidc-auth.ts`）。受け口の設定には入らない
+  TASKS_INTAKE_SA_EMAIL: z.email().toLowerCase(),
   APPROVER_USER_IDS: approvers,
   INVOICE_FILE_PREFIXES: list(z.string().regex(/^[A-Z]+$/)),
   FIRESTORE_DATABASE_ID: z.string().regex(/^[a-z0-9()-]+$/),
@@ -153,27 +156,37 @@ const common = {
     })
 };
 
-type TasksAccountData = { APP_ENV: string; GCP_PROJECT_ID: string; TASKS_INVOKER_SA_EMAIL: string };
+type AccountField = 'TASKS_INVOKER_SA_EMAIL' | 'TASKS_INTAKE_SA_EMAIL';
+type AccountData<Field extends AccountField> = { APP_ENV: string; GCP_PROJECT_ID: string } & Record<Field, string>;
 
 /**
- * Cloud Tasks の呼び出し元のアカウントが、`APP_ENV` と `GCP_PROJECT_ID` のものであることを確かめる検査（Zod の `superRefine` 用）を作る。
+ * サービスアカウントの環境変数が、`APP_ENV` と `GCP_PROJECT_ID` の、指定した役割のアカウントであることを確かめる検査を作る。
  *
- * @param role - アカウント名の末尾。本体は `tasks`、受け口は `intake`（依頼の受付だけを呼べる）。
- * @returns 合わないときに `TASKS_INVOKER_SA_EMAIL` の問題を足す検査。
+ * @param field - 検査する環境変数の名前。
+ * @param role - アカウント名の末尾（`tasks` か `intake`）。
+ * @returns 合わないときに `field` の問題を足す検査（Zod の `superRefine` 用）。
  */
-export const checkTasksAccount =
-  (role: 'tasks' | 'intake') =>
-  (data: TasksAccountData, ctx: z.RefinementCtx): void => {
+const checkAccount =
+  <Field extends AccountField>(field: Field, role: 'tasks' | 'intake') =>
+  (data: AccountData<Field>, ctx: z.RefinementCtx): void => {
     if (!data.GCP_PROJECT_ID.startsWith(`vivastack-invoice-${data.APP_ENV}-`)) return;
     const expectedSa = `vivastack-invoice-${data.APP_ENV}-${role}@${data.GCP_PROJECT_ID}.iam.gserviceaccount.com`;
-    if (data.TASKS_INVOKER_SA_EMAIL !== expectedSa) {
+    if (data[field] !== expectedSa) {
       ctx.addIssue({
         code: 'custom',
-        path: ['TASKS_INVOKER_SA_EMAIL'],
+        path: [field],
         message: `must match the ${role} service account for GCP_PROJECT_ID`
       });
     }
   };
+
+/**
+ * Cloud Tasks の呼び出し元のアカウント（`TASKS_INVOKER_SA_EMAIL`）が、`APP_ENV` と `GCP_PROJECT_ID` のものであることを確かめる検査を作る。
+ *
+ * @param role - アカウント名の末尾。本体は `tasks`、受け口は `intake`（依頼の受付だけを呼べる）。
+ * @returns 合わないときに `TASKS_INVOKER_SA_EMAIL` の問題を足す検査。
+ */
+export const checkTasksAccount = (role: 'tasks' | 'intake') => checkAccount('TASKS_INVOKER_SA_EMAIL', role);
 
 const envSchema = z
   .discriminatedUnion('APP_ENV', [
@@ -193,7 +206,8 @@ const envSchema = z
       ...common
     })
   ])
-  .superRefine(checkTasksAccount('tasks'));
+  .superRefine(checkTasksAccount('tasks'))
+  .superRefine(checkAccount('TASKS_INTAKE_SA_EMAIL', 'intake'));
 
 const REQUIREMENTS: Readonly<Record<string, string>> = {
   APP_ENV: 'must be "dev" or "prod"',
@@ -207,6 +221,7 @@ const REQUIREMENTS: Readonly<Record<string, string>> = {
   FIRESTORE_DATABASE_ID: 'must be a valid Firestore database ID',
   CLOUD_TASKS_QUEUE: 'must be a valid Cloud Tasks queue name',
   TASKS_INVOKER_SA_EMAIL: 'must be the Cloud Tasks caller account of this service for GCP_PROJECT_ID',
+  TASKS_INTAKE_SA_EMAIL: 'must be the Slack receiver account (intake) of this environment for GCP_PROJECT_ID',
   SERVICE_URL: 'must be an HTTPS origin URL without trailing slash, path, query, or fragment',
   ALLOWED_CHANNEL_ID: 'must be a Slack channel ID starting with C or G',
   SLACK_BOT_TOKEN: 'must be a Slack bot token starting with xoxb-',
@@ -252,6 +267,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     firestoreDatabaseId: data.FIRESTORE_DATABASE_ID,
     cloudTasksQueue: data.CLOUD_TASKS_QUEUE,
     tasksInvokerSaEmail: data.TASKS_INVOKER_SA_EMAIL,
+    tasksIntakeSaEmail: data.TASKS_INTAKE_SA_EMAIL,
     serviceUrl: data.SERVICE_URL,
     allowedChannelId: data.ALLOWED_CHANNEL_ID,
     slackBotToken: data.SLACK_BOT_TOKEN,

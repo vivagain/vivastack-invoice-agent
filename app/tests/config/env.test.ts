@@ -6,7 +6,8 @@ const validProdEnv = {
   ...validEnv,
   APP_ENV: 'prod',
   GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
-  TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
+  TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
+  TASKS_INTAKE_SA_EMAIL: 'vivastack-invoice-prod-intake@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
 } as const;
 
 const without = (name: string): Record<string, string> => {
@@ -40,6 +41,7 @@ describe('loadConfig', () => {
       firestoreDatabaseId: 'vivastack-invoice-dev-db',
       cloudTasksQueue: 'vivastack-invoice-dev-app',
       tasksInvokerSaEmail: 'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
+      tasksIntakeSaEmail: 'vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
       serviceUrl: 'https://invoice-dev.example.com',
       allowedChannelId: 'C0000001',
       slackBotToken: 'xoxb-dummy',
@@ -148,6 +150,7 @@ describe('loadConfig', () => {
         APP_ENV: 'prod',
         GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
         TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
+        TASKS_INTAKE_SA_EMAIL: 'vivastack-invoice-prod-intake@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
         ALLOWED_RECIPIENT_EMAILS: 'Ops@Example.com'
       });
       expect(config.recipients).toEqual({ kind: 'allowlist', emails: ['ops@example.com'] });
@@ -158,7 +161,8 @@ describe('loadConfig', () => {
         ...without('ALLOWED_RECIPIENT_EMAILS'),
         APP_ENV: 'prod',
         GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
-        TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
+        TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
+        TASKS_INTAKE_SA_EMAIL: 'vivastack-invoice-prod-intake@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
       });
       expect(config.appEnv).toBe('prod');
       expect(config.recipients).toEqual({ kind: 'unrestricted' });
@@ -240,6 +244,7 @@ describe('loadConfig', () => {
     'FIRESTORE_DATABASE_ID',
     'CLOUD_TASKS_QUEUE',
     'TASKS_INVOKER_SA_EMAIL',
+    'TASKS_INTAKE_SA_EMAIL',
     'SERVICE_URL',
     'ALLOWED_CHANNEL_ID',
     'SLACK_BOT_TOKEN',
@@ -286,6 +291,40 @@ describe('loadConfig', () => {
       expect(config.tasksInvokerSaEmail).toBe(
         'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com'
       );
+    });
+  });
+
+  describe('TASKS_INTAKE_SA_EMAIL', () => {
+    test.each([
+      'not-an-email',
+      // 本体の呼び出し元と同じアカウント。受け口のアカウントとして認めると、受け口の側の区別がなくなる
+      'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
+      'vivastack-invoice-dev-app@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
+      'vivastack-invoice-dev-intake@vivastack-invoice-dev-999999.iam.gserviceaccount.com',
+      'vivastack-invoice-prod-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
+      'vivastack-invoice-dev-intake@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
+      'someone@example.com'
+    ])('rejects %j when it is not the intake account for GCP_PROJECT_ID', email => {
+      const problems = problemsOf({ ...validEnv, TASKS_INTAKE_SA_EMAIL: email });
+      expect(problems).toEqual([expect.stringContaining('TASKS_INTAKE_SA_EMAIL')]);
+      expect(problems.join()).not.toContain(email);
+    });
+
+    test('rejects the prod intake account when APP_ENV is dev, and the dev one when it is prod', () => {
+      expect(
+        problemsOf({
+          ...validEnv,
+          TASKS_INTAKE_SA_EMAIL: 'vivastack-invoice-prod-intake@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
+        })
+      ).toEqual([expect.stringContaining('TASKS_INTAKE_SA_EMAIL')]);
+      expect(problemsOf({ ...validProdEnv, TASKS_INTAKE_SA_EMAIL: validEnv.TASKS_INTAKE_SA_EMAIL })).toEqual(
+        expect.arrayContaining([expect.stringContaining('TASKS_INTAKE_SA_EMAIL')])
+      );
+    });
+
+    test('normalizes upper case to lower case when matching', () => {
+      const config = loadConfig({ ...validEnv, TASKS_INTAKE_SA_EMAIL: validEnv.TASKS_INTAKE_SA_EMAIL.toUpperCase() });
+      expect(config.tasksIntakeSaEmail).toBe(validEnv.TASKS_INTAKE_SA_EMAIL);
     });
   });
 

@@ -4,6 +4,7 @@
  */
 import type { RequestHandler } from 'express';
 import { type LoginTicket, OAuth2Client } from 'google-auth-library';
+import type { Config } from '../config/env.ts';
 import type { Logger } from './logger.ts';
 
 const MAX_ID_TOKEN_LENGTH = 4096;
@@ -24,8 +25,8 @@ export type IdTokenVerifier = {
 export type OidcAuthOptions = Readonly<{
   /** 期待する OIDC `aud` クレーム値（通常はサービスの HTTPS オリジン URL）。 */
   audience: string;
-  /** 呼び出しを許可する Google サービスアカウントのメールアドレス。 */
-  allowedServiceAccount: string;
+  /** 呼び出しを許可する Google サービスアカウントのメールアドレス（1 つ以上。空だと生成時に例外）。 */
+  allowedServiceAccounts: readonly string[];
   /** 認証拒否時の警告記録に使用するロガー。 */
   logger: Logger;
   /** 差し替え用の ID トークン検証器。省略時は Google OAuth2Client を生成する。 */
@@ -70,20 +71,32 @@ async function verifyWithTimeout(
 }
 
 /**
+ * Google の ID トークンの検証器を作る。証明書の取得結果は検証器の中に保たれるので、複数のミドルウェアで共有する。
+ *
+ * @returns Google が発行した ID トークンだけを受け付ける検証器。
+ */
+export function createGoogleIdTokenVerifier(): IdTokenVerifier {
+  return new OAuth2Client({
+    issuers: GOOGLE_ISSUERS,
+    transporterOptions: { timeout: CERT_FETCH_TIMEOUT_MS }
+  });
+}
+
+/**
  * Cloud Tasks 等からの内部 HTTP リクエストに対し、Google 署名 OIDC トークンを検証するミドルウェアを生成する（NFR-01、既定拒否）。
  * トークン不正・欠落は 401、検証済みでも許可サービスアカウント不一致または email 未検証は 403 を返す。
+ * メールアドレスは大文字小文字を区別せずに比べる。
  *
  * @param options - audience・許可サービスアカウント・ロガー等の認証オプション。
  * @returns Express 用の OIDC 認証ミドルウェア。
+ * @throws {Error} 許可サービスアカウントが空のとき（誰も通さない設定は起動の誤りなので、起動時に失敗させる）。
  */
 export function createOidcAuthMiddleware(options: OidcAuthOptions): RequestHandler {
-  const verifier =
-    options.verifier ??
-    new OAuth2Client({
-      issuers: GOOGLE_ISSUERS,
-      transporterOptions: { timeout: CERT_FETCH_TIMEOUT_MS }
-    });
-  const expectedEmail = options.allowedServiceAccount.toLowerCase();
+  if (options.allowedServiceAccounts.length === 0) {
+    throw new Error('allowedServiceAccounts must list at least one service account');
+  }
+  const verifier = options.verifier ?? createGoogleIdTokenVerifier();
+  const allowedEmails = new Set(options.allowedServiceAccounts.map(email => email.toLowerCase()));
   const verifyTimeoutMs = options.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS;
 
   return async (req, res, next) => {
@@ -110,13 +123,42 @@ export function createOidcAuthMiddleware(options: OidcAuthOptions): RequestHandl
     if (
       payload.email_verified !== true ||
       typeof payload.email !== 'string' ||
-      payload.email.toLowerCase() !== expectedEmail
+      !allowedEmails.has(payload.email.toLowerCase())
     ) {
       rejectOidc(res, options.logger, 403);
       return;
     }
 
     next();
+  };
+}
+
+/** {@link createInternalOidcAuth} が設定から読む項目。 */
+export type InternalOidcAuthConfig = Pick<Config, 'serviceUrl' | 'tasksInvokerSaEmail' | 'tasksIntakeSaEmail'>;
+
+/**
+ * `/internal` の認証を、ルートごとの許可アカウントに分けて作る。
+ * 既定（`oidcAuth`）は `…-tasks`（`tasksInvokerSaEmail`）だけで、`prepareOidcAuth` は `…-tasks` と `…-intake`（`tasksIntakeSaEmail`）を通す。
+ * `prepareOidcAuth` は `createApp` が `/internal/tasks/prepare` の 1 ルートだけに付ける。
+ * 設定の項目との対応はここだけに置く（呼び出し側は設定をそのまま渡す）。
+ *
+ * @param config - 本体の URL（`aud`）と 2 つのアカウントを持つ設定。
+ * @param logger - 認証拒否時の警告記録に使用するロガー。
+ * @param verifier - 差し替え用の検証器。省略時は Google の検証器を 1 つ作り、2 つのミドルウェアで共有する。
+ * @returns `createApp` の `internal` に渡す 2 つの認証ミドルウェア。
+ */
+export function createInternalOidcAuth(
+  config: InternalOidcAuthConfig,
+  logger: Logger,
+  verifier: IdTokenVerifier = createGoogleIdTokenVerifier()
+): Readonly<{ oidcAuth: RequestHandler; prepareOidcAuth: RequestHandler }> {
+  const shared = { audience: config.serviceUrl, logger, verifier };
+  return {
+    oidcAuth: createOidcAuthMiddleware({ ...shared, allowedServiceAccounts: [config.tasksInvokerSaEmail] }),
+    prepareOidcAuth: createOidcAuthMiddleware({
+      ...shared,
+      allowedServiceAccounts: [config.tasksInvokerSaEmail, config.tasksIntakeSaEmail]
+    })
   };
 }
 

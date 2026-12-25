@@ -47,6 +47,12 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
     ['TC-NFR-02-03', 'APP_ENV', ''],
     ['NFR-06', 'ALLOWED_RECIPIENT_EMAILS', 'allowed@example.com,wrong-person'],
     ['Phase 4', 'SERVICE_URL', 'http://invoice-dev.example.com'],
+    ['Phase 8', 'TASKS_INTAKE_SA_EMAIL', ''],
+    [
+      'Phase 8',
+      'TASKS_INTAKE_SA_EMAIL',
+      'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com'
+    ],
     ['Phase 4', 'GEMINI_API_KEY', 'short']
   ])('%s: exits with a failure when %s is %j', async (_id, name, value) => {
     const { exited, output } = start({ ...validEnv, [name]: value });
@@ -63,6 +69,7 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
       APP_ENV: 'prod',
       GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
       TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
+      TASKS_INTAKE_SA_EMAIL: 'vivastack-invoice-prod-intake@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
       ALLOWED_RECIPIENT_EMAILS: ' , '
     });
     const [code] = await exited;
@@ -76,7 +83,8 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
   const validProdWithoutRecipients = {
     ...withoutRecipients,
     GCP_PROJECT_ID: 'vivastack-invoice-prod-000001',
-    TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
+    TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-prod-tasks@vivastack-invoice-prod-000001.iam.gserviceaccount.com',
+    TASKS_INTAKE_SA_EMAIL: 'vivastack-invoice-prod-intake@vivastack-invoice-prod-000001.iam.gserviceaccount.com'
   };
   test.each([
     ['dev', validEnv, { recipient_policy: 'allowlist', allowed_recipient_count: 1 }],

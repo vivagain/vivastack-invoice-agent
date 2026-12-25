@@ -26,7 +26,8 @@ afterEach(async () => {
 
 async function serveProtected(
   verifyIdToken: (opts: { idToken: string; audience: string }) => Promise<LoginTicket>,
-  verifyTimeoutMs?: number
+  verifyTimeoutMs?: number,
+  allowedServiceAccounts: readonly string[] = [ALLOWED_SA]
 ) {
   const { logger, lines } = createCapturingLogger();
   const app = express();
@@ -34,7 +35,7 @@ async function serveProtected(
     '/internal',
     createOidcAuthMiddleware({
       audience: AUDIENCE,
-      allowedServiceAccount: ALLOWED_SA,
+      allowedServiceAccounts,
       logger,
       verifier: { verifyIdToken },
       ...(verifyTimeoutMs !== undefined && { verifyTimeoutMs })
@@ -202,6 +203,40 @@ describe('createOidcAuthMiddleware', () => {
     expect(await response.json()).toEqual({ ok: true });
     expect(verifyIdToken).toHaveBeenCalledWith({ idToken: VALID_JWT, audience: AUDIENCE });
     expect(logged()).toEqual([]);
+  });
+});
+
+describe('createOidcAuthMiddleware with several allowed accounts', () => {
+  const SECOND_SA = 'vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com';
+  const OTHER_SA = 'vivastack-invoice-dev-other@vivastack-invoice-dev-000001.iam.gserviceaccount.com';
+
+  test.each([
+    ['the first account', ALLOWED_SA],
+    ['the second account, in upper case', SECOND_SA.toUpperCase()]
+  ])('allows %s', async (_name, email) => {
+    const verifyIdToken = vi.fn().mockResolvedValue(fakeTicket({ email, email_verified: true }));
+    const { post } = await serveProtected(verifyIdToken, undefined, [ALLOWED_SA, SECOND_SA]);
+
+    expect((await post(`Bearer ${VALID_JWT}`)).status).toBe(200);
+  });
+
+  test('rejects an account that is not in the list with 403, and an unverified one even when listed', async () => {
+    const other = vi.fn().mockResolvedValue(fakeTicket({ email: OTHER_SA, email_verified: true }));
+    const unverified = vi.fn().mockResolvedValue(fakeTicket({ email: SECOND_SA, email_verified: false }));
+
+    const first = await serveProtected(other, undefined, [ALLOWED_SA, SECOND_SA]);
+    const second = await serveProtected(unverified, undefined, [ALLOWED_SA, SECOND_SA]);
+
+    expect((await first.post(`Bearer ${VALID_JWT}`)).status).toBe(403);
+    expect((await second.post(`Bearer ${VALID_JWT}`)).status).toBe(403);
+  });
+
+  test('refuses to be created with no account, so that it cannot allow everyone or be left open', () => {
+    const { logger } = createCapturingLogger();
+
+    expect(() => createOidcAuthMiddleware({ audience: AUDIENCE, allowedServiceAccounts: [], logger })).toThrow(
+      /allowedServiceAccounts/
+    );
   });
 });
 

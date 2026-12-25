@@ -150,3 +150,94 @@ Slack の受け口の Cloud Run サービス（`vivastack-invoice-<env>-slack`�
 - 本体はまだ `TASKS_INTAKE_SA_EMAIL` を読まず、`…-intake` を断る（403）。スライス 3 で直すまで、受け口に依頼を流さない。
 - 受け口のサービスは、見本のイメージで作られる。`deploy.yml` が `--args=node,src/receiver.ts` を付けて更新するのは、スライス 3 のタスク 8。
 - スライス 3 で直す README の 10（デプロイ）には触れていない。
+
+### `dev` への適用（2026-12-24、PR #37 のマージの後）
+
+- `infra/README.md` の 8-(c) の手順で、main から適用した（受け口を初めて作るので `services=app`）。追加 11・変更 2・削除 0。
+- 適用の後、手元の `plan` は差分なし（終了コード 0）、main の `terraform-plan.yml` は成功。`plan` 用のロールは、警告の読み取りに `monitoring.alertPolicies.get` だけで足りた。
+- 本体のイメージは適用の前と同じで、`/health` の版も変わらない。受け口の `/health` は、見本のイメージの HTML で 200。
+- 警告の確認の 1 回目（12:34:46 UTC）：User-Agent を `Google-Cloud-Tasks` にした認証なしの POST は 401 になり、フィルタに一致したが、警告は発火しなかった。警告の作成（12:34:14）の 32 秒後だったため、まだ働いていなかったと見ている。
+- やり直し（12:40:26 UTC）：同じ呼び出しで、12:40:50 に発火し、通知先にメールが届いた（ユーザーが確認）。
+- 2 回目（13:17:05 UTC）：受け口の名前で、テスト用の ERROR ログを 1 件書いた。1 回目の警告は開いたまま。2 通目が届くかは、ユーザーの確認待ち。
+
+## スライス 3（2026-12-24、ブランチ `feat/phase-8-s3`）
+
+### 概要
+
+本体の `/internal` の認証を、ルートごとの許可アカウントにした（`/internal/tasks/prepare` だけ `…-tasks` と `…-intake`、ほかは今までどおり `…-tasks` だけ）。`deploy.yml` を、本体の更新・確認の後に、受け口の更新・確認をする形にした。
+
+### タスク一覧
+
+| タスク | 内容 | チェックポイント（tree） |
+|---|---|---|
+| 7 | 本体の認証をルートごとの許可にする。`TASKS_INTAKE_SA_EMAIL` を本体の必須の設定にする | `97e793e71f8423862bf85f10760ba8bf783d61e6` |
+| 8 | `deploy.yml`（本体 → 本体の確認 → 受け口 → 受け口の確認）と `infra/README.md` の 10・8 | `cd929b8ec7d6b5a180fbd1dc6b74c3d79e75cc16` |
+
+### TDD の記録
+
+- RED（タスク 7）：テストを先に書き、`pnpm exec vitest run tests/app.test.ts tests/utils/oidc-auth.test.ts tests/config tests/receiver/task-auth.test.ts` を実行。4 ファイルが失敗（60 件失敗・204 件成功）。理由は、`allowedServiceAccounts` を受け取らず `toLowerCase` で落ちること、`createInternalOidcAuth`・`TASKS_INTAKE_SA_EMAIL` がないこと。
+- GREEN：実装の後、同じファイルに `tests/receiver`・`tests/startup.test.ts`・`tests/index.test.ts` を足して 10 ファイル・326 件が成功。受け口が読み込むファイルの数の上限（`tests/receiver/startup.test.ts`）も成功。本体の変更は、受け口が読むファイル（`config/env.ts` だけ。ファイルの数は変わらない）と `utils/oidc-auth.ts`（受け口は読まない）に収まる。
+- 変異の確認：ルーターの `strict`・`caseSensitive` を外すと、末尾の `/`・大文字小文字のテスト 4 件が失敗する。prepare のルートの前に `app.use('/internal', prepareOidcAuth)` を置く形にしても、2 件が失敗する。
+
+### 変えたもの
+
+| ファイル | 変更 |
+|---|---|
+| `app/src/utils/oidc-auth.ts` | `allowedServiceAccount`（1 つ）を `allowedServiceAccounts`（複数。空は生成時に例外）に変更。`createGoogleIdTokenVerifier`・`createInternalOidcAuth(config, logger, verifier?)`（設定の `serviceUrl`・`tasksInvokerSaEmail`・`tasksIntakeSaEmail` を直接受け取る。既定は `…-tasks` だけ、`prepareOidcAuth` は `…-tasks` と `…-intake`。検証器を共有）を追加。メールの比較は同じ条件（小文字・`email_verified`） |
+| `app/src/app.ts` | `InternalAppRoutes` に `prepareOidcAuth` を追加。`/internal/tasks/prepare`（POST）だけを `strict`・`caseSensitive` のルーターで先に受け、認証 → 本文の解析（64kb）→ ハンドラの順にする。POST 以外はルーターを抜けて既定の認証へ進む。それ以外は従来どおり `app.use('/internal', oidcAuth)`（既定拒否）。`/internal` の `express.json` は消した |
+| `app/src/config/env.ts` | `TASKS_INTAKE_SA_EMAIL`（必須）を本体の設定に追加し、`…-intake`（`APP_ENV`・`GCP_PROJECT_ID` と一致）を検査する。検査を `checkAccount(field, role)` にまとめ、`checkTasksAccount` はその呼び出しにした。`receiver-env.ts` は変えていない |
+| `app/src/index.ts` | `createInternalOidcAuth(config, defaultLogger)` で 2 つの認証を作る（項目の対応は書かない） |
+| `app/.env.example`、`.github/workflows/ci.yml` | `TASKS_INTAKE_SA_EMAIL` を足す。ほかに環境変数の一覧を持つ文書・設定はなかった（grep で確認。`infra/` のモジュールは適用済み） |
+| `.github/workflows/deploy.yml` | 「本体の更新 → 本体の確認 → 受け口の更新（`--args=node,src/receiver.ts`）→ 受け口の確認」。確認は、step が一時的なスクリプト（`$RUNNER_TEMP/wait-for-version.sh`）に書いて 2 回呼ぶ。URL の形・版の形の検査・12 回（5 秒おき）の待ちは同じ |
+| `infra/README.md` | 10 の流れ・失敗の表（本体だけが新しい 2 行を追加）・戻す順番・ジョブだけの再実行、8 の見本のイメージの記述 |
+| テスト | `tests/app.test.ts`（アカウントごとの許可、パスの変形、メソッド）、`tests/utils/oidc-auth.test.ts`、`tests/config/env.test.ts`、`tests/startup.test.ts`、`tests/helpers.ts`、新規 `tests/receiver/task-auth.test.ts` |
+
+### 本体の認証についての確認
+
+- 受け口が作るタスク（`tests/receiver/task-auth.test.ts`）：署名つきのメンションを受け口に送り、作られたタスクの `oidcToken`（アカウントと audience）と本文を、本体の `createApp` と `createInternalOidcAuth` に、本体の設定（`loadConfig`）から作った値で渡す。受け口の `TASKS_INVOKER_SA_EMAIL` は本体の `TASKS_INTAKE_SA_EMAIL` と同じ値にする。`/internal/tasks/prepare` は 200、同じトークンで `/internal/tasks/other` は 403、audience が違えば 401。検証器は Google の代わりの偽物（audience の一致とメールの取り出しだけを本物と同じにした）。署名の検証そのものは確かめていない。
+- `…-intake` が届かないこと（13 通りと OPTIONS。1 つの表で、行ごとに …-intake と …-tasks の状態を `toBe` で確かめる）：未知のパス、`/prepare/send`、末尾の `/`、`PREPARE`、`/INTERNAL`、`//internal`、`/internal//tasks`、`%70repare`、`%69nternal`、`addRoutes` のルート、GET・PUT・DELETE。`/internal` の下は …-intake に 403、`/internal` の外（`//internal`・`%69nternal`）は 404。ハンドラは呼ばれない。`…-tasks` は、未知のパスで 404（今と同じ）。
+- 認証は本文の解析より前（`{invalid-json` を別のアカウントで送ると 403）。
+
+### レビューの指摘の修正（R1-1〜R1-8・R1-11。記録は `docs/PRPs/reviews/phase-8-slack-receiver-s3-review.md`）
+
+- R1-1：`createInternalOidcAuth` が設定（`Pick<Config, 'serviceUrl' | 'tasksInvokerSaEmail' | 'tasksIntakeSaEmail'>`）を受け取る形にし、`index.ts` から項目の対応を消した。`task-auth.test.ts` と `app.test.ts` の `serveWithInternal` が同じ関数を使う。2 つのアカウントを一時的に入れ替えると、`app.test.ts` 8 件・`task-auth.test.ts` 2 件が落ちることを確かめて戻した。
+- R1-2：今の受け口のペイロードを固定した値（`PAYLOAD_OF_RECEIVER_V1`）にして、本体の検査が受け付けること・受け口が同じものを作ることをテストにした。変更の規則（本体が新旧を受ける PR を先に出す・値は書き換えずに足す）をコメントに書いた。本番コードは変えていない。
+- R1-3：`app.use('/internal', express.json(...))` を消した。R1-4：パスの表記ゆれの 2 つの表を 1 つにまとめた。R1-5：Cloud Tasks への呼び出しが見つかったことを先に確かめる。
+- R1-6：テスト（OPTIONS がトークンなしで 401・…-intake で 403）を先に書いて 200 で失敗することを確かめ、`createPrepareRouter` で POST 以外を `next('router')` にして直した。R1-11：`createPrepareRouter` の JSDoc に `@param`・`@returns` を足した。
+- R1-7：`infra/README.md` の 10 に、このスライスのマージより前の実行は再実行しない、と足した。
+- R1-8：`as LoginTicket`、`task-auth.test.ts` を 3 つの確認に分けた（受け付け・prepare 以外・audience 違い）、サーバーの終了を待つ。
+
+### 検証
+
+- `cd app && pnpm check`：lint・型 PASS、30 ファイル・800 件成功、カバレッジ 行 93.73%・分岐 91.77%・関数 93.94%（`oidc-auth.ts` は行 98.18%）。
+- `yamllint .`：終了コード 0（`.yamllint` の警告は既存）。`markdownlint-cli2`：0 件。
+- `actionlint`：`ci.yml` は問題なし。`deploy.yml` は、既存の `concurrency.queue`（手元の actionlint が未対応）だけを指摘する。その行を除いた写しでは、shellcheck も含めて問題なし。
+- Docker（手元）：ci.yml の「Answer the health check」と同じ起動で、`/health` が 200 と本アプリの版を返す。認証なしの `POST /internal/tasks/prepare` は 401。作ったコンテナとイメージは消した。
+
+### `deploy.yml` の手元の確認
+
+`deploy.yml` は実行して確かめられない。「Define the version check」以降の step を、YAML から取り出してそのまま bash（`-eo pipefail`）で順に動かし、`curl`・`gcloud`・`sleep` を一時ディレクトリの偽物に替えた（repo には残していない）。1 つが失敗したら後の step を動かさない、という GitHub Actions と同じ扱いにした。
+
+| 場面 | 結果 |
+|---|---|
+| 成功 | 5 つの step がすべて成功。`gcloud` は本体 → 受け口の順に 1 回ずつ。受け口には `--args=node,src/receiver.ts`。それぞれ版を確認して、サマリに書く |
+| 本体の確認の失敗（古い版が返り続ける） | 本体の確認が 12 回で失敗（`::error::…-app: expected version …, but it answered with '1111…'`）。受け口の更新・確認は動かず、`gcloud` は本体の 1 回だけ |
+| 受け口の確認の失敗（見本の HTML が 200 で返り続ける） | 12 回待って失敗。jq の解析の失敗は待ちを止めず、最後に `::error::…-slack: expected version …, but it answered with 'unknown'.` で終わる（終了コード 1） |
+
+- 時間：`deploy-dev.yml` の直近 6 回は、チェックを含めて約 2.5〜3.5 分。デプロイのジョブの 15 分は、本体と受け口の 2 回の更新（それぞれ 1 分前後の見込み）と確認（最長 3 分）を足しても足りると判断し、変えていない。実機では未確認。
+- 見本のイメージから替わる最初の更新：新しいリビジョンの準備ができるまでは、見本の HTML が返る。それは待ちの中で解消するはずだが、実機では未確認。
+
+### 計画からの逸脱と判断
+
+- 本体に `strict`・`caseSensitive` のルーターを使ったので、`…-tasks` が `/internal/tasks/prepare/`（末尾の `/`）や `PREPARE` を呼ぶと、今までのハンドラでなく 404 になる。Cloud Tasks は受け口・本体とも完全一致の URL で呼ぶので影響しない。許可を広げない側に倒した。
+- 計画の「主なファイル」にない `app/tests/receiver/task-auth.test.ts` を足した（受入の「受け口が作るタスクを、本体の検査がそのまま受け付ける」を、アカウントと audience まで固定するため）。
+- `infra/modules/gcp-app/service.tf` の `TASKS_INTAKE_SA_EMAIL` の上のコメントは、「今の本体は読まない」のまま古くなった。このスライスでは `.tf` を変えないので直していない（次の infra の変更で直す）。
+
+### 確かめられなかったこと
+
+- `deploy-dev.yml` の実行（マージの後）：受け口が見本から替わるときの版の確認、`--args` が `ignore_changes` と合うこと、受け口の起動。
+- 本物の Google の ID トークンでの検証（偽の検証器を使った）。
+- `dev` で、受け口のアカウントが `/internal/tasks/prepare` だけを通ること（スライス 4 の前に、メインのセッションが確かめる）。
+- スライス 6（infra）で直すコメント：`service.tf`・`identities.tf` の「今の本体は読まない」「スライス 3」と、`alert.tf`（Cloud Tasks を通さずに送られた 403 は対象外であること）（レビューの R1-9）。
+- スライス 4 で書くこと：Slack の向き先を替えた後に、本体の `…-intake` の許可を戻す（revert する）ときは、先に Slack の向き先を本体に戻す（R2-5）。
+- `alert.tf` のコメントと違い、Cloud Tasks を通さずに直接送られた 403 は、警告に出ない（WARNING の `oidc.rejected` だけが残る）。
