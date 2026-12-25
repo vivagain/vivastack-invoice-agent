@@ -124,7 +124,7 @@ export const sharedFields = {
 
 const common = {
   ...sharedFields,
-  // Slack の受け口のアカウント。`/internal/tasks/prepare` だけを呼べる（`utils/oidc-auth.ts`）。受け口の設定には入らない
+  // Slack の受け口のアカウント。`/internal/tasks/prepare` と `/internal/tasks/decision` だけを呼べる（`utils/oidc-auth.ts`）。受け口の設定には入らない
   TASKS_INTAKE_SA_EMAIL: z.email().toLowerCase(),
   APPROVER_USER_IDS: approvers,
   INVOICE_FILE_PREFIXES: list(z.string().regex(/^[A-Z]+$/)),

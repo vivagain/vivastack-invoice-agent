@@ -325,6 +325,8 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       ccEmails: []
     },
     targetMonth: '2026-10',
+    approveCodeHash: 'a'.repeat(64),
+    rejectCodeHash: 'b'.repeat(64),
     files: [
       {
         fileId: 'f1',
@@ -468,6 +470,15 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
     });
 
     test.each([
+      ['a missing approveCodeHash (a request made before the codes)', { approveCodeHash: undefined }],
+      ['a missing rejectCodeHash', { rejectCodeHash: undefined }],
+      ['an approveCodeHash that is not a SHA-256', { approveCodeHash: 'A'.repeat(43) }],
+      ['a rejectCodeHash that is not a SHA-256', { rejectCodeHash: 'xyz' }]
+    ])('rejects %s', (_name, patch) => {
+      expect(ApprovalRequestSchema.safeParse({ ...stored({}), ...patch }).success).toBe(false);
+    });
+
+    test.each([
       ['an unknown sendHistory', { sendHistory: 'resent' }],
       ['a missing sha256', { sha256: undefined }],
       ['a short sha256', { sha256: 'abc' }],
@@ -574,6 +585,8 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       previewMessageTs: null,
       approvedBy: null,
       targetMonth: '2026-10',
+      approveCodeHash: 'a'.repeat(64),
+      rejectCodeHash: 'b'.repeat(64),
       previewEstimatedExpiresAt: '2027-01-23'
     });
     expect((request?.createdAt as Timestamp | undefined)?.toDate()).toEqual(NOW);

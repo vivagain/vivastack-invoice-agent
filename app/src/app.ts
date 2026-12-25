@@ -17,7 +17,15 @@ export type InternalAppRoutes = Readonly<{
   prepareOidcAuth: RequestHandler;
   /** `/internal/tasks/prepare` を処理するリクエストハンドラ。 */
   prepareHandler: RequestHandler;
+  /** `/internal/tasks/decision` の 1 ルートだけに付ける OIDC 認証ミドルウェア。許可するのは受け口のアカウント（`…-intake`）だけで、`…-tasks` も通さない。 */
+  decisionOidcAuth: RequestHandler;
+  /** `/internal/tasks/decision`（承認・拒否のボタンの操作）を処理するリクエストハンドラ。 */
+  decisionHandler: RequestHandler;
 }>;
+
+/** 本文の上限。`prepare` は依頼文（4,000 文字）が入る。`decision` は項目が決まった短い JSON。 */
+const PREPARE_BODY_LIMIT = '64kb';
+const DECISION_BODY_LIMIT = '8kb';
 
 const rejectInternalByDefault =
   (logger: Logger): RequestHandler =>
@@ -27,22 +35,28 @@ const rejectInternalByDefault =
   };
 
 /**
- * `/internal/tasks/prepare`（POST）の 1 ルートだけを、広い許可の認証で受けるルーターを作る。
+ * 受け口のアカウントを通す 2 つのルート（`/internal/tasks/prepare`・`/internal/tasks/decision`。どちらも POST）だけを、ルートごとの認証で受けるルーターを作る。
  * 許可はパスの文字列の比較ではなくルートに付けた認証で決める。完全一致にするため、末尾の `/` と大文字小文字を区別する。
  * 一致しないリクエストはここでは何もせず、既定の認証（`…-tasks` だけ）に進む。認証は本文の解析より前に行う。
  * POST 以外は、ルーターを抜ける。抜けないと、Express が OPTIONS に認証の前に 200 を返す。
  *
- * @param internal - `prepareOidcAuth`（広い許可の認証）と `prepareHandler` を持つ設定。
- * @returns `app.use` に渡す、`/internal/tasks/prepare` の POST だけを処理するルーター。
+ * @param internal - ルートごとの認証（`prepareOidcAuth`・`decisionOidcAuth`）とハンドラを持つ設定。
+ * @returns `app.use` に渡す、2 つのルートの POST だけを処理するルーター。
  */
-function createPrepareRouter(internal: InternalAppRoutes): Router {
+function createReceiverRouter(internal: InternalAppRoutes): Router {
   const router = express.Router({ strict: true, caseSensitive: true });
   router.use((req, _res, next) => (req.method === 'POST' ? next() : next('router')));
   router.post(
     '/internal/tasks/prepare',
     internal.prepareOidcAuth,
-    express.json({ limit: '64kb' }),
+    express.json({ limit: PREPARE_BODY_LIMIT }),
     internal.prepareHandler
+  );
+  router.post(
+    '/internal/tasks/decision',
+    internal.decisionOidcAuth,
+    express.json({ limit: DECISION_BODY_LIMIT }),
+    internal.decisionHandler
   );
   return router;
 }
@@ -79,7 +93,7 @@ const handleError =
  * @param version - `/health` レスポンスに含めるアプリバージョン。
  * @param addRoutes - 追加のルート（Phase 5 の承認など）を登録するコールバック。省略時は何もしない。Slack のイベントは受け口が受けるので、本体には入口がない。
  * @param internal - `/internal` 配下の OIDC 認証およびハンドラ設定。省略時は `/internal` を既定拒否（401）する。
- *   `/internal/tasks/prepare` 以外は `internal.oidcAuth`（`…-tasks` だけ）で守る。
+ *   `/internal/tasks/prepare`・`/internal/tasks/decision` 以外は `internal.oidcAuth`（`…-tasks` だけ）で守る。
  *   `/internal` に共通の本文の解析はない。ルートを足すときは、認証の後に `express.json` を自分で付ける。
  * @returns 設定済みの Express アプリケーションインスタンス。
  */
@@ -95,8 +109,8 @@ export function createApp(
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok', version });
   });
-  // 先に、prepare の 1 ルートだけが受け口のアカウントを通す。それ以外の `/internal` は、下の既定の認証（既定拒否）に進む
-  if (internal) app.use(createPrepareRouter(internal));
+  // 先に、prepare と decision の 2 ルートだけが、ルートごとの認証で受け口のアカウントを通す。それ以外の `/internal` は、下の既定の認証（既定拒否）に進む
+  if (internal) app.use(createReceiverRouter(internal));
   app.use('/internal', internal?.oidcAuth ?? rejectInternalByDefault(logger));
   addRoutes(app);
   // Express の既定の 404 は HTML で、パスの中身を写す。ログは足さない（Cloud Run のリクエストのログに残る）

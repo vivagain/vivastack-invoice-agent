@@ -7,7 +7,10 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.ts';
 import { ConfigError, loadConfig } from './config/env.ts';
+import { createInternalDecisionHandler } from './handlers/internal-decision.ts';
 import { createInternalPrepareHandler } from './handlers/internal-prepare.ts';
+import { createDecisionService } from './services/decision-service.ts';
+import { createDecisionStore } from './services/decision-store.ts';
 import { createDriveFolderReader, createReadonlyDriveClient } from './services/drive.ts';
 import { createDriveContentHasher } from './services/drive-content.ts';
 import { createApprovalStore, createFirestoreDb, createPrepareStore } from './services/firestore.ts';
@@ -76,7 +79,18 @@ async function start(): Promise<void> {
     mailSignature: config.mailSignature,
     logger: defaultLogger
   });
-  const { oidcAuth, prepareOidcAuth } = createInternalOidcAuth(config, defaultLogger);
+  const decisionService = createDecisionService({
+    decisionStore: createDecisionStore(db),
+    slackPoster,
+    approvers: config.approvers,
+    logger: defaultLogger
+  });
+  const decisionHandler = createInternalDecisionHandler({
+    allowedChannelId: config.allowedChannelId,
+    decisionService,
+    logger: defaultLogger
+  });
+  const { oidcAuth, prepareOidcAuth, decisionOidcAuth } = createInternalOidcAuth(config, defaultLogger);
   const prepareHandler = createInternalPrepareHandler({
     allowedChannelId: config.allowedChannelId,
     prepareService,
@@ -86,7 +100,9 @@ async function start(): Promise<void> {
   const server = createApp(defaultLogger, config.version, undefined, {
     oidcAuth,
     prepareOidcAuth,
-    prepareHandler
+    prepareHandler,
+    decisionOidcAuth,
+    decisionHandler
   }).listen(config.port, error => {
     if (error) return exitOnCrash(error);
     defaultLogger.info('server.started', {

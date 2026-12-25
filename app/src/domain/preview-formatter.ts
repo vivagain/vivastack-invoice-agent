@@ -5,6 +5,7 @@
 import type { MatchedCustomer } from './customer-matcher.ts';
 import { buildInvoiceEmail, jpYm } from './invoice-email.ts';
 import type { SendHistory, ShareStatus } from './invoice-history.ts';
+import { formatButtonValue } from './slack-interaction.ts';
 
 const MAX_BLOCK_TEXT = 3000;
 const MAX_BLOCKS = 50;
@@ -90,6 +91,10 @@ export type SlackMessagePayload = Readonly<{ text: string; blocks: readonly Slac
 /** プレビュー生成に必要な入力パラメータ。 */
 export type PreviewMessageInput = Readonly<{
   requestId: string;
+  /** 承認ボタンの値に入れる承認コード（平文）。承認依頼にはハッシュ値だけを保存する。 */
+  approveCode: string;
+  /** 拒否ボタンの値に入れる承認コード（平文。承認用とは別の値）。 */
+  rejectCode: string;
   requestedBy: string;
   appEnv: 'dev' | 'prod';
   customer: MatchedCustomer;
@@ -338,11 +343,20 @@ export function buildPreviewMessage(input: PreviewMessageInput): SlackMessagePay
       ]
     };
   }
-  const btn = (action_id: string, text: string, style: 'primary' | 'danger') =>
-    ({ type: 'button', action_id, text: { type: 'plain_text', text }, style, value: input.requestId }) as const;
+  const btn = (action_id: string, text: string, style: 'primary' | 'danger', code: string) =>
+    ({
+      type: 'button',
+      action_id,
+      text: { type: 'plain_text', text },
+      style,
+      value: formatButtonValue(input.requestId, code)
+    }) as const;
   blocks.push({
     type: 'actions',
-    elements: [btn('approve_invoice', '承認して送信', 'primary'), btn('reject_invoice', '拒否', 'danger')]
+    elements: [
+      btn('approve_invoice', '承認して送信', 'primary', input.approveCode),
+      btn('reject_invoice', '拒否', 'danger', input.rejectCode)
+    ]
   });
   return { text: '請求書送信の承認プレビューです', blocks };
 }

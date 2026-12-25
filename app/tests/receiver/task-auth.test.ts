@@ -6,6 +6,10 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { createApp } from '../../src/app.ts';
 import { loadConfig } from '../../src/config/env.ts';
 import { loadReceiverConfig } from '../../src/config/receiver-env.ts';
+import {
+  createDecisionTaskPayloadSchema,
+  createInternalDecisionHandler
+} from '../../src/handlers/internal-decision.ts';
 import { createInternalPrepareHandler, createPrepareTaskPayloadSchema } from '../../src/handlers/internal-prepare.ts';
 import { composeReceiver } from '../../src/receiver/compose.ts';
 import { createInternalOidcAuth, type IdTokenVerifier } from '../../src/utils/oidc-auth.ts';
@@ -34,8 +38,39 @@ type CreatedTask = Readonly<{
   };
 }>;
 
-/** 受け口に署名つきのメンションを送り、Cloud Tasks に渡されたタスクを返す */
-async function taskMadeByReceiver(): Promise<CreatedTask> {
+const SIGNED_MENTION = {
+  path: '/slack/events',
+  body: JSON.stringify({
+    type: 'event_callback',
+    event_id: 'Ev0001',
+    event: {
+      type: 'app_mention',
+      user: 'U0000001',
+      text: '12月の請求書',
+      ts: '1700000000.000100',
+      channel: 'C0000001'
+    }
+  })
+};
+
+const APPROVE_CODE = 'k'.repeat(43);
+/** ボタンの操作。Slack は、`payload` に JSON を入れた form で送る */
+const SIGNED_PRESS = {
+  path: '/slack/interactions',
+  body: new URLSearchParams({
+    payload: JSON.stringify({
+      type: 'block_actions',
+      user: { id: 'U0000001' },
+      channel: { id: 'C0000001' },
+      container: { message_ts: '1700000001.000100' },
+      message: { ts: '1700000001.000100', blocks: [] },
+      actions: [{ type: 'button', action_id: 'approve_invoice', value: `Ev0001.${APPROVE_CODE}` }]
+    })
+  }).toString()
+};
+
+/** 受け口に署名つきのリクエストを送り、Cloud Tasks に渡されたタスクを返す */
+async function taskMadeByReceiver(request: { path: string; body: string } = SIGNED_MENTION): Promise<CreatedTask> {
   const fetchImpl = vi.fn(async (url: string | URL | Request, _init?: RequestInit) =>
     String(url).startsWith('http://metadata.google.internal/')
       ? Response.json({ access_token: 'tok', expires_in: 3600 })
@@ -45,22 +80,12 @@ async function taskMadeByReceiver(): Promise<CreatedTask> {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    const body = JSON.stringify({
-      type: 'event_callback',
-      event_id: 'Ev0001',
-      event: {
-        type: 'app_mention',
-        user: 'U0000001',
-        text: '12月の請求書',
-        ts: '1700000000.000100',
-        channel: 'C0000001'
-      }
-    });
+    const { body } = request;
     const timestamp = String(Math.floor(Date.now() / 1000));
     const digest = createHmac('sha256', receiverConfig.slackSigningSecret)
       .update(`v0:${timestamp}:${body}`)
       .digest('hex');
-    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/slack/events`, {
+    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${request.path}`, {
       method: 'POST',
       headers: { 'x-slack-request-timestamp': timestamp, 'x-slack-signature': `v0=${digest}`, connection: 'close' },
       body
@@ -106,11 +131,17 @@ afterEach(async () => {
 async function serveApp() {
   const { logger } = createCapturingLogger();
   const handlePrepareTask = vi.fn(async () => ({ httpStatus: 200, status: 'accepted' }) as const);
+  const handleDecision = vi.fn(async () => 'not_available' as const);
   const app = createApp(logger, appConfig.version, undefined, {
     ...createInternalOidcAuth(appConfig, logger, verifier),
     prepareHandler: createInternalPrepareHandler({
       allowedChannelId: appConfig.allowedChannelId,
       prepareService: { handlePrepareTask },
+      logger
+    }),
+    decisionHandler: createInternalDecisionHandler({
+      allowedChannelId: appConfig.allowedChannelId,
+      decisionService: { handleDecision },
       logger
     })
   });
@@ -124,7 +155,7 @@ async function serveApp() {
       headers: { ...task.httpRequest.headers, authorization: `Bearer ${token}`, connection: 'close' },
       body: Buffer.from(task.httpRequest.body, 'base64')
     });
-  return { send, handlePrepareTask };
+  return { send, handlePrepareTask, handleDecision };
 }
 
 test('a task made by the receiver passes the app checks of the caller, of the audience and of the body', async () => {
@@ -198,4 +229,57 @@ test('the receiver makes the same payload as the fixed value', async () => {
     JSON.parse(Buffer.from(task.httpRequest.body, 'base64').toString('utf8')),
     'the payload changed: release an app that accepts both the old and the new payload first'
   ).toEqual(PAYLOAD_OF_RECEIVER_V1);
+});
+
+// 受け口が作る decision のタスクは、本体の decision だけに届く。…-tasks は届かない
+test('a decision task made by the receiver passes the app checks of the caller, of the audience and of the body', async () => {
+  const task = await taskMadeByReceiver(SIGNED_PRESS);
+  const { send, handleDecision, handlePrepareTask } = await serveApp();
+  const url = new URL(task.httpRequest.url);
+
+  expect(url.origin).toBe(appConfig.serviceUrl);
+  expect(url.pathname).toBe('/internal/tasks/decision');
+  expect((await send(url.pathname, tokenFor(task.httpRequest.oidcToken), task)).status).toBe(200);
+  expect(handleDecision).toHaveBeenCalledExactlyOnceWith({
+    requestId: 'Ev0001',
+    code: APPROVE_CODE,
+    action: 'approve',
+    userId: 'U0000001',
+    channelId: 'C0000001',
+    messageTs: '1700000001.000100'
+  });
+  expect(handlePrepareTask).not.toHaveBeenCalled();
+});
+
+test('the tasks account of the config does not reach decision, and the intake account does not reach send', async () => {
+  const task = await taskMadeByReceiver(SIGNED_PRESS);
+  const { send, handleDecision } = await serveApp();
+  const tokenOf = (serviceAccountEmail: string) => tokenFor({ serviceAccountEmail, audience: appConfig.serviceUrl });
+
+  expect((await send('/internal/tasks/decision', tokenOf(appConfig.tasksInvokerSaEmail), task)).status).toBe(403);
+  expect((await send('/internal/tasks/decision', tokenOf(appConfig.tasksIntakeSaEmail), task)).status).toBe(200);
+  expect((await send('/internal/tasks/send', tokenOf(appConfig.tasksIntakeSaEmail), task)).status).toBe(403);
+  expect(handleDecision).toHaveBeenCalledOnce();
+});
+
+/** 今の受け口が作る decision のペイロード（固定した値）。形を変えるときは、`PAYLOAD_OF_RECEIVER_V1` と同じ規則に従う。 */
+const DECISION_PAYLOAD_OF_RECEIVER_V1 = {
+  requestId: 'Ev0001',
+  code: APPROVE_CODE,
+  action: 'approve',
+  userId: 'U0000001',
+  channelId: 'C0000001',
+  messageTs: '1700000001.000100'
+};
+
+test('the body accepts the decision payload that the receiver makes now, and the receiver makes the same one', async () => {
+  const task = await taskMadeByReceiver(SIGNED_PRESS);
+
+  expect(
+    createDecisionTaskPayloadSchema(appConfig.allowedChannelId).safeParse(DECISION_PAYLOAD_OF_RECEIVER_V1).success
+  ).toBe(true);
+  expect(JSON.parse(Buffer.from(task.httpRequest.body, 'base64').toString('utf8'))).toEqual(
+    DECISION_PAYLOAD_OF_RECEIVER_V1
+  );
+  expect(task.httpRequest.headers).toEqual({ 'Content-Type': 'application/json' });
 });

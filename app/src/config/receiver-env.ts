@@ -13,7 +13,7 @@ export type ReceiverConfig = Readonly<{
   gcpProjectId: string;
   gcpRegion: string;
   cloudTasksQueue: string;
-  /** 本体の `/internal/tasks/prepare` だけを呼べる、受け口専用のアカウント（`…-intake`）。 */
+  /** 本体の `/internal/tasks/prepare` と `/internal/tasks/decision` だけを呼べる、受け口専用のアカウント（`…-intake`）。 */
   tasksInvokerSaEmail: string;
   /** タスクを処理する本体の URL（受け口の URL ではない）。 */
   serviceUrl: string;

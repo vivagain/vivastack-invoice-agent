@@ -90,7 +90,15 @@ function isLeaseActive(leaseUntil: unknown, now: Date): boolean {
   return untilMs !== undefined && now.getTime() < untilMs;
 }
 
-async function withTimeout<T>(timeoutMs: number, operation: Promise<T>): Promise<T> {
+/**
+ * Firestore の操作に制限時間を付ける。超えたら例外を投げる（操作そのものは止められない）。
+ *
+ * @param timeoutMs - 制限時間（ミリ秒）。
+ * @param operation - 待つ操作。
+ * @returns 操作の結果。
+ * @throws {Error} 制限時間を超えたとき。
+ */
+export async function withTimeout<T>(timeoutMs: number, operation: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
@@ -112,7 +120,13 @@ function runTransactionWithTimeout<T>(
   return withTimeout(timeoutMs, db.runTransaction(fn, { maxAttempts: TRANSACTION_MAX_ATTEMPTS }));
 }
 
-function resolveStoreConfig(clockOrOptions?: (() => Date) | FirestoreStoreOptions): {
+/**
+ * ストアの設定（時計・トランザクションの制限時間）に、既定値を補う。
+ *
+ * @param clockOrOptions - 現在時刻関数または {@link FirestoreStoreOptions}。
+ * @returns 既定値を補った設定。
+ */
+export function resolveStoreConfig(clockOrOptions?: (() => Date) | FirestoreStoreOptions): {
   clock: () => Date;
   transactionTimeoutMs: number;
 } {
@@ -321,6 +335,9 @@ export type FileState = z.infer<typeof FileStateSchema>;
  * `approval_requests/{requestId}`（`requestId === eventId`）の正本契約。
  * Phase 5・6 が承認・失効の対象にするのは `PENDING` のみ。`POSTING` は Slack 投稿の前に作り、投稿の確定後に `PENDING` へ進める。
  *
+ * `approveCodeHash`・`rejectCodeHash`: 承認ボタンと拒否ボタンの承認コード（別々の乱数）の SHA-256。平文は保存しない（Q1 の案 A）。
+ *   この項目ができる前に作られた `PENDING` の文書にはないので、契約に合わない文書として扱い、押された操作は「無効」と返す。
+ *
  * `files[]` は、対象のファイル自身の値と、その請求書の最後の送信の値を分けて持つ（最後の送信は別のファイルのことがある）：
  * - 対象のファイル自身: `fileId`・`fileName`・`webViewLink`・`invoiceKey`・`sha256`（プレビューのときの PDF のハッシュ値）・
  *   `shareStatus`・`shareExpiresAt`（このファイル自身の共有の状態。記録がなければ `PRIVATE`・`null`）。
@@ -346,6 +363,8 @@ export const ApprovalRequestSchema = z.object({
     ccEmails: z.array(z.string())
   }),
   targetMonth: yearMonthString,
+  approveCodeHash: sha256Schema,
+  rejectCodeHash: sha256Schema,
   files: z.array(
     z.object({
       fileId: z.string(),

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import type { LogFields } from '../../src/utils/logger.ts';
+import { MAX_MASKED_TEXT_LENGTH } from '../../src/utils/sanitize.ts';
 import { createCapturingLogger } from '../helpers.ts';
 
 const parse = (lines: string[]): Record<string, unknown>[] => lines.map(line => JSON.parse(line));
@@ -101,6 +102,18 @@ describe('createLogger', () => {
     logger.warn('config.invalid', { problems: 'taro@example.com' } as unknown as LogFields);
 
     expect(parse(lines)[0]).toMatchObject({ problems: '[invalid]' });
+  });
+
+  test('NFR-06: keeps field paths such as files.0.sha256 as they are, and replaces a name over the length limit', () => {
+    const { logger, lines } = createCapturingLogger();
+
+    logger.warn('decision.invalid_request', {
+      problems: ['invalid', 'approveCodeHash', 'files.12.sha256', 'a'.repeat(MAX_MASKED_TEXT_LENGTH + 1)]
+    });
+
+    expect(parse(lines)[0]).toMatchObject({
+      problems: ['invalid', 'approveCodeHash', 'files.12.sha256', '[invalid]']
+    });
   });
 
   test('NFR-06: masks addresses, links and tokens inside text fields', () => {

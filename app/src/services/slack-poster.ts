@@ -2,7 +2,13 @@
  * @module services/slack-poster
  * Slack Web API（`@slack/web-api`）を用いてスレッドへメッセージ投稿を行うサービスを提供する。
  */
-import { type ChatPostMessageArguments, LogLevel, WebClient, type Logger as WebLogger } from '@slack/web-api';
+import {
+  type ChatPostEphemeralArguments,
+  type ChatPostMessageArguments,
+  LogLevel,
+  WebClient,
+  type Logger as WebLogger
+} from '@slack/web-api';
 import type { SlackBlock } from '../domain/preview-formatter.ts';
 import type { Logger } from '../utils/logger.ts';
 
@@ -20,6 +26,7 @@ export class SlackPostRejectedError extends Error {
 export type SlackWebClientLike = Readonly<{
   chat: Readonly<{
     postMessage: (args: ChatPostMessageArguments) => Promise<{ ok?: boolean; ts?: string }>;
+    postEphemeral: (args: ChatPostEphemeralArguments) => Promise<{ ok?: boolean }>;
   }>;
 }>;
 
@@ -47,6 +54,28 @@ export type PostThreadMessageParams = Readonly<{
 export type PostThreadMessageResult = Readonly<{
   ok: true;
   ts: string | undefined;
+}>;
+
+/** 本人だけに見える投稿のパラメータ。 */
+export type PostEphemeralParams = Readonly<{
+  channelId: string;
+  /** 見える人の Slack ユーザー ID。 */
+  userId: string;
+  /** 省略すると、スレッドではなくチャンネルに出る。 */
+  threadTs?: string | undefined;
+  text: string;
+}>;
+
+/** 本人だけに見える投稿サービス。配信は保証されないので、呼び出し側は失敗しても処理を続ける。 */
+export type SlackEphemeralPoster = Readonly<{
+  /**
+   * 指定した人にだけ見えるメッセージを投稿する（`chat.postEphemeral`。`chat:write` で足りる）。
+   *
+   * @param params - 投稿先・見える人・本文。
+   * @throws {SlackPostRejectedError} Slack API が `ok: false` で拒否した場合（理由の文字列は保持しない）。
+   * @throws {Error} 応答の `ok` が `true` 以外、または API 通信・タイムアウト失敗時。
+   */
+  postEphemeral: (params: PostEphemeralParams) => Promise<void>;
 }>;
 
 /** Slack スレッド投稿サービスインターフェース。 */
@@ -114,9 +143,9 @@ export function createSlackWebClient(
  * Slack スレッド投稿サービス {@link SlackPoster} を生成する。
  *
  * @param options - Bot トークン・ロガー・タイムアウト・クライアント差し替え設定。
- * @returns {@link SlackPoster} 実装オブジェクト。
+ * @returns {@link SlackPoster} と {@link SlackEphemeralPoster} の実装オブジェクト。
  */
-export function createSlackPoster(options: SlackPosterOptions): SlackPoster {
+export function createSlackPoster(options: SlackPosterOptions): SlackPoster & SlackEphemeralPoster {
   const client: SlackWebClientLike =
     options.client ?? createSlackWebClient(options.botToken, options.logger, options.timeoutMs);
 
@@ -136,5 +165,20 @@ export function createSlackPoster(options: SlackPosterOptions): SlackPoster {
     return { ok: true, ts: response.ts };
   }
 
-  return { postThreadMessage };
+  async function postEphemeral(params: PostEphemeralParams): Promise<void> {
+    const response = await client.chat.postEphemeral({
+      channel: params.channelId,
+      user: params.userId,
+      ...(params.threadTs !== undefined && { thread_ts: params.threadTs }),
+      text: params.text
+    });
+    if (response.ok === false) {
+      throw new SlackPostRejectedError();
+    }
+    if (response.ok !== true) {
+      throw new Error('Slack chat.postEphemeral returned non-true ok status');
+    }
+  }
+
+  return { postThreadMessage, postEphemeral };
 }

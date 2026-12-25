@@ -138,27 +138,29 @@ export type InternalOidcAuthConfig = Pick<Config, 'serviceUrl' | 'tasksInvokerSa
 
 /**
  * `/internal` の認証を、ルートごとの許可アカウントに分けて作る。
- * 既定（`oidcAuth`）は `…-tasks`（`tasksInvokerSaEmail`）だけで、`prepareOidcAuth` は `…-tasks` と `…-intake`（`tasksIntakeSaEmail`）を通す。
- * `prepareOidcAuth` は `createApp` が `/internal/tasks/prepare` の 1 ルートだけに付ける。
+ * 既定（`oidcAuth`）は `…-tasks`（`tasksInvokerSaEmail`）だけ。`prepareOidcAuth` は `…-tasks` と `…-intake`（`tasksIntakeSaEmail`）を通す。
+ * `decisionOidcAuth` は `…-intake` だけを通す（承認・拒否の操作は受け口だけが投入するので、`…-tasks` は 403）。
+ * `prepareOidcAuth`・`decisionOidcAuth` は、`createApp` がそれぞれ `/internal/tasks/prepare`・`/internal/tasks/decision` の 1 ルートだけに付ける。
  * 設定の項目との対応はここだけに置く（呼び出し側は設定をそのまま渡す）。
  *
  * @param config - 本体の URL（`aud`）と 2 つのアカウントを持つ設定。
  * @param logger - 認証拒否時の警告記録に使用するロガー。
  * @param verifier - 差し替え用の検証器。省略時は Google の検証器を 1 つ作り、2 つのミドルウェアで共有する。
- * @returns `createApp` の `internal` に渡す 2 つの認証ミドルウェア。
+ * @returns `createApp` の `internal` に渡す 3 つの認証ミドルウェア。
  */
 export function createInternalOidcAuth(
   config: InternalOidcAuthConfig,
   logger: Logger,
   verifier: IdTokenVerifier = createGoogleIdTokenVerifier()
-): Readonly<{ oidcAuth: RequestHandler; prepareOidcAuth: RequestHandler }> {
+): Readonly<{ oidcAuth: RequestHandler; prepareOidcAuth: RequestHandler; decisionOidcAuth: RequestHandler }> {
   const shared = { audience: config.serviceUrl, logger, verifier };
   return {
     oidcAuth: createOidcAuthMiddleware({ ...shared, allowedServiceAccounts: [config.tasksInvokerSaEmail] }),
     prepareOidcAuth: createOidcAuthMiddleware({
       ...shared,
       allowedServiceAccounts: [config.tasksInvokerSaEmail, config.tasksIntakeSaEmail]
-    })
+    }),
+    decisionOidcAuth: createOidcAuthMiddleware({ ...shared, allowedServiceAccounts: [config.tasksIntakeSaEmail] })
   };
 }
 

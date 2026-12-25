@@ -1,8 +1,9 @@
 /**
  * @module services/tasks-rest
- * Cloud Tasks の REST API で `prepare` タスクを作る。Slack の受け口を速く起動させるため、Google のライブラリを使わない。
+ * Cloud Tasks の REST API で `prepare`・`decision` タスクを作る。Slack の受け口を速く起動させるため、Google のライブラリを使わない。
  */
 import { assertValidEventId } from '../domain/event-id.ts';
+import type { DecisionTaskPayload } from '../domain/slack-interaction.ts';
 import type { PrepareTaskPayload } from '../handlers/internal-prepare.ts';
 
 const TASKS_API = 'https://cloudtasks.googleapis.com/v2';
@@ -18,6 +19,9 @@ export type EnqueueResult = 'created' | 'duplicate';
 
 /** `prepare` タスクを投入する関数。失敗したら例外を投げる。 */
 export type EnqueuePrepareTask = (payload: PrepareTaskPayload) => Promise<EnqueueResult>;
+
+/** `decision` タスク（承認・拒否のボタンの操作）を投入する関数。失敗したら例外を投げる。 */
+export type EnqueueDecisionTask = (payload: DecisionTaskPayload) => Promise<void>;
 
 /** {@link TaskRequestError} の、失敗した段階。 */
 export type TaskRequestErrorCode = 'token_failed' | 'create_task_failed';
@@ -64,6 +68,7 @@ export type RestTaskEnqueuerOptions = Readonly<{
 /** Cloud Run のサービスアカウントで Cloud Tasks に投入するクライアント。 */
 export type RestTaskEnqueuer = Readonly<{
   enqueuePrepareTask: EnqueuePrepareTask;
+  enqueueDecisionTask: EnqueueDecisionTask;
   /** トークンを先に取り始める。待たず、失敗しても例外を投げない（次の投入が取り直す）。 */
   prefetchToken: () => void;
 }>;
@@ -143,8 +148,9 @@ async function withinDeadline<T>(start: () => Promise<T>, signal: AbortSignal): 
 }
 
 /**
- * Cloud Run のサービスアカウントで `prepare` タスクを投入するクライアントを生成する。
- * タスクの名前に `event_id` を使うので、Slack が再送したイベントは `duplicate` になる。
+ * Cloud Run のサービスアカウントで `prepare`・`decision` タスクを投入するクライアントを生成する。
+ * `prepare` は、タスクの名前に `event_id` を使うので、Slack が再送したイベントは `duplicate` になる。
+ * `decision` は、名前を付けない（同じ名前を先に使われると、本物の操作が重複として消えるため。押した人ごとの操作は、本体が判定する）。
  *
  * @param options - キュー・送信先・OIDC のアカウントの設定。
  * @returns 投入する関数と、トークンを先に取る関数。投入は、制限時間を超えたとき（`TimeoutError`）と、
@@ -168,15 +174,18 @@ export function createRestTaskEnqueuer(options: RestTaskEnqueuerOptions): RestTa
     return response;
   }
 
-  const enqueuePrepareTask: EnqueuePrepareTask = async payload => {
-    assertValidEventId(payload.eventId);
+  /**
+   * 本体の `path` に POST するタスクを作る。`taskId` があれば名前にして、同じ名前のタスクを `duplicate` にする。
+   * 名前がなければ、毎回新しいタスクになる。
+   */
+  async function enqueueTask(path: string, payload: unknown, taskId?: string): Promise<EnqueueResult> {
     const signal = AbortSignal.timeout(timeoutMs);
     const task = {
-      name: `${parent}/tasks/prepare-${payload.eventId}`,
+      ...(taskId !== undefined && { name: `${parent}/tasks/${taskId}` }),
       dispatchDeadline: DISPATCH_DEADLINE,
       httpRequest: {
         httpMethod: 'POST',
-        url: `${options.serviceUrl}/internal/tasks/prepare`,
+        url: `${options.serviceUrl}${path}`,
         headers: { 'Content-Type': 'application/json' },
         body: Buffer.from(JSON.stringify(payload), 'utf8').toString('base64'),
         oidcToken: { serviceAccountEmail: options.serviceAccountEmail, audience: options.serviceUrl }
@@ -192,10 +201,21 @@ export function createRestTaskEnqueuer(options: RestTaskEnqueuerOptions): RestTa
     await discardBody(response);
     if (response.ok) return 'created';
     throw new TaskRequestError('create_task_failed', response.status);
+  }
+
+  const enqueuePrepareTask: EnqueuePrepareTask = async payload => {
+    assertValidEventId(payload.eventId);
+    return enqueueTask('/internal/tasks/prepare', payload, `prepare-${payload.eventId}`);
+  };
+
+  const enqueueDecisionTask: EnqueueDecisionTask = async payload => {
+    assertValidEventId(payload.requestId);
+    await enqueueTask('/internal/tasks/decision', payload);
   };
 
   return {
     enqueuePrepareTask,
+    enqueueDecisionTask,
     prefetchToken: () => {
       token.get().catch(() => undefined);
     }
