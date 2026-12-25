@@ -136,7 +136,7 @@ describe('POST /slack/events: signature (TC-NFR-01-01)', () => {
     expect(enqueue).not.toHaveBeenCalled();
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0] ?? '')).toMatchObject({ severity: 'WARNING', message: 'slack.signature_rejected' });
-    expect(lines.join('')).not.toMatch(/taro@example\.com|v0=/);
+    expect(lines.join('')).not.toMatch(/taro@example\.com|v0=|test-secret/);
   });
 
   test('rejects a body that was changed after signing', async () => {
@@ -325,6 +325,6 @@ describe('POST /slack/events: app_mention', () => {
     expect(logged()).toContainEqual(
       expect.objectContaining({ message: 'slack.enqueue_failed', severity: 'ERROR', event_id: 'Ev0001' })
     );
-    expect(lines.join('')).not.toContain('taro@example.com');
+    expect(lines.join('')).not.toMatch(/taro@example\.com|test-secret/);
   });
 });

@@ -1,9 +1,13 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { type AddressInfo, createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test } from 'vitest';
-import { validEnv } from './helpers.ts';
+import { validEnv as validEnvWithReceiverSecrets } from './helpers.ts';
+
+/** 本体に渡す設定。署名の鍵と、依頼を投入するキューは受け口だけのもの（Phase 8）なので、渡さない */
+const { SLACK_SIGNING_SECRET: _signingSecret, CLOUD_TASKS_QUEUE: _queue, ...validEnv } = validEnvWithReceiverSecrets;
 
 const entryPoint = fileURLToPath(new URL('../src/index.ts', import.meta.url));
 const COMMIT_SHA = '0123456789abcdef0123456789abcdef01234567';
@@ -15,8 +19,8 @@ afterEach(() => {
   for (const child of children.splice(0)) child.kill('SIGKILL');
 });
 
-function start(env: Record<string, string>) {
-  const child = spawn(process.execPath, [entryPoint], { env: { PATH: process.env.PATH ?? '', ...env } });
+function start(env: Record<string, string>, nodeArgs: string[] = []) {
+  const child = spawn(process.execPath, [...nodeArgs, entryPoint], { env: { PATH: process.env.PATH ?? '', ...env } });
   children.push(child);
   let output = '';
   const append = (chunk: Buffer) => {
@@ -110,6 +114,50 @@ describe('startup', { timeout: TEST_TIMEOUT_MS }, () => {
     const [code] = await exited;
     expect(code).toBe(0);
     expect(output()).toContain('server.stopping');
+    expect(output()).not.toContain('server.close_failed');
+  });
+
+  test('Phase 8: no longer receives Slack events (POST /slack/events is 404, even when it is signed)', async () => {
+    const { child, exited, output } = start({ ...validEnv, PORT: '0' });
+    await expect.poll(output, { timeout: START_TIMEOUT_MS }).toContain('server.started');
+    const { port } = JSON.parse(output().split('\n')[0] ?? '');
+
+    const body = JSON.stringify({ type: 'url_verification', challenge: 'abc-challenge' });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = `v0=${createHmac('sha256', validEnvWithReceiverSecrets.SLACK_SIGNING_SECRET).update(`v0:${timestamp}:${body}`).digest('hex')}`;
+    const response = await fetch(`http://127.0.0.1:${port}/slack/events`, {
+      method: 'POST',
+      headers: {
+        connection: 'close',
+        'content-type': 'application/json',
+        'x-slack-request-timestamp': String(timestamp),
+        'x-slack-signature': signature
+      },
+      body
+    });
+    expect(response.status).toBe(404);
+    expect(await response.text()).not.toContain('abc-challenge');
+
+    child.kill('SIGTERM');
+    await exited;
+  });
+
+  test('Phase 8: loads neither Bolt nor the Cloud Tasks library', async () => {
+    const hook = `import { registerHooks } from 'node:module';
+      const urls = [];
+      registerHooks({ load(url, context, next) { if (url.startsWith('file:')) urls.push(url); return next(url, context); } });
+      process.once('SIGTERM', () => console.log('LOADED ' + JSON.stringify(urls)));`;
+    const { child, exited, output } = start({ ...validEnv, PORT: '0' }, [
+      '--import',
+      `data:text/javascript,${encodeURIComponent(hook)}`
+    ]);
+    await expect.poll(output, { timeout: START_TIMEOUT_MS }).toContain('server.started');
+    child.kill('SIGTERM');
+    await exited;
+    const urls: string[] = JSON.parse(/LOADED (.*)/.exec(output())?.[1] ?? '[]');
+    // 読み込みの記録そのものが働いていることを、本体のコードで確かめる
+    expect(urls.some(url => url.endsWith('/src/handlers/internal-prepare.ts'))).toBe(true);
+    expect(urls.filter(url => /@slack[/+](bolt|oauth|socket-mode)|@google-cloud[/+]tasks/.test(url))).toEqual([]);
   });
 
   test('exits with a failure and logs process.crashed when the port is already in use', async () => {

@@ -32,13 +32,11 @@ export type Config = Readonly<{
   gcpProjectId: string;
   gcpRegion: string;
   firestoreDatabaseId: string;
-  cloudTasksQueue: string;
   tasksInvokerSaEmail: string;
   tasksIntakeSaEmail: string;
   serviceUrl: string;
   allowedChannelId: string;
   slackBotToken: string;
-  slackSigningSecret: string;
   geminiApiKey: string;
   driveInvoiceFolderId: string;
   spreadsheetId: string;
@@ -88,7 +86,8 @@ const allowlist = list(z.email().toLowerCase()).transform((emails): RecipientPol
 const blankToUndefined = (value: unknown): unknown =>
   typeof value === 'string' && splitList(value).length === 0 ? undefined : value;
 
-const nonBlankSecret = z
+/** 前後の空白を除いて {@link MIN_SECRET_LENGTH} 字以上で、途中に空白がない秘密の値。 */
+export const nonBlankSecret = z
   .string()
   .transform(value => value.trim())
   .refine(value => value.length >= MIN_SECRET_LENGTH && !/\s/.test(value));
@@ -118,11 +117,9 @@ export const sharedFields = {
       .default(UNKNOWN_VERSION)
   ),
   GCP_REGION: z.string().regex(/^[a-z0-9-]+$/),
-  CLOUD_TASKS_QUEUE: z.string().regex(/^[A-Za-z0-9-]+$/),
   TASKS_INVOKER_SA_EMAIL: z.email().toLowerCase(),
   SERVICE_URL: httpsOriginUrl,
-  ALLOWED_CHANNEL_ID: z.string().regex(/^[CG][A-Z0-9]+$/),
-  SLACK_SIGNING_SECRET: nonBlankSecret
+  ALLOWED_CHANNEL_ID: z.string().regex(/^[CG][A-Z0-9]+$/)
 } as const;
 
 const common = {
@@ -265,13 +262,11 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     gcpProjectId: data.GCP_PROJECT_ID,
     gcpRegion: data.GCP_REGION,
     firestoreDatabaseId: data.FIRESTORE_DATABASE_ID,
-    cloudTasksQueue: data.CLOUD_TASKS_QUEUE,
     tasksInvokerSaEmail: data.TASKS_INVOKER_SA_EMAIL,
     tasksIntakeSaEmail: data.TASKS_INTAKE_SA_EMAIL,
     serviceUrl: data.SERVICE_URL,
     allowedChannelId: data.ALLOWED_CHANNEL_ID,
     slackBotToken: data.SLACK_BOT_TOKEN,
-    slackSigningSecret: data.SLACK_SIGNING_SECRET,
     geminiApiKey: data.GEMINI_API_KEY,
     driveInvoiceFolderId: data.DRIVE_INVOICE_FOLDER_ID,
     spreadsheetId: data.SPREADSHEET_ID,

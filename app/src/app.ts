@@ -77,7 +77,7 @@ const handleError =
  *
  * @param logger - 構造化ログを出力するロガー。
  * @param version - `/health` レスポンスに含めるアプリバージョン。
- * @param addRoutes - Slack 等の追加ルートを登録するコールバック。省略時は何もしない。
+ * @param addRoutes - 追加のルート（Phase 5 の承認など）を登録するコールバック。省略時は何もしない。Slack のイベントは受け口が受けるので、本体には入口がない。
  * @param internal - `/internal` 配下の OIDC 認証およびハンドラ設定。省略時は `/internal` を既定拒否（401）する。
  *   `/internal/tasks/prepare` 以外は `internal.oidcAuth`（`…-tasks` だけ）で守る。
  *   `/internal` に共通の本文の解析はない。ルートを足すときは、認証の後に `express.json` を自分で付ける。

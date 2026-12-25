@@ -30,6 +30,19 @@ describe('loadReceiverConfig', () => {
     });
   });
 
+  test.each([undefined, '', 'bad queue'])('rejects the queue name %j', value => {
+    expect(() => loadReceiverConfig({ ...env, CLOUD_TASKS_QUEUE: value })).toThrow(/CLOUD_TASKS_QUEUE/);
+  });
+
+  test.each(['short-secret', '123456789012345', 'abcd efgh ijkl mnop'])('rejects the signing secret %j', value => {
+    expect(() => loadReceiverConfig({ ...env, SLACK_SIGNING_SECRET: value })).toThrow(/SLACK_SIGNING_SECRET/);
+  });
+
+  test('trims outer whitespace of the signing secret', () => {
+    const config = loadReceiverConfig({ ...env, SLACK_SIGNING_SECRET: '  test-secret-0000\n' });
+    expect(config.slackSigningSecret).toBe('test-secret-0000');
+  });
+
   test.each(Object.keys(env))('refuses to start without %s', name => {
     const { [name]: _removed, ...rest } = env as Record<string, string>;
     expect(() => loadReceiverConfig(rest)).toThrow(ConfigError);

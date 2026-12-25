@@ -8,15 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from './app.ts';
 import { ConfigError, loadConfig } from './config/env.ts';
 import { createInternalPrepareHandler } from './handlers/internal-prepare.ts';
-import { createSlackEventsRouter } from './handlers/slack-events.ts';
 import { createDriveFolderReader, createReadonlyDriveClient } from './services/drive.ts';
 import { createDriveContentHasher } from './services/drive-content.ts';
-import { createApprovalStore, createEventStore, createFirestoreDb, createPrepareStore } from './services/firestore.ts';
+import { createApprovalStore, createFirestoreDb, createPrepareStore } from './services/firestore.ts';
 import { createGeminiExtractor } from './services/gemini.ts';
 import { createPrepareService } from './services/prepare-service.ts';
 import { createCustomerSheetReader } from './services/sheets.ts';
 import { createSlackPoster } from './services/slack-poster.ts';
-import { createTaskEnqueuer } from './services/tasks.ts';
 import { createLogger, type Logger } from './utils/logger.ts';
 import { createInternalOidcAuth, verifyRuntimeProjectId } from './utils/oidc-auth.ts';
 
@@ -51,7 +49,6 @@ async function start(): Promise<void> {
   await verifyRuntimeProjectId(config.gcpProjectId, process.env);
 
   const db = createFirestoreDb(config.gcpProjectId, config.firestoreDatabaseId);
-  const eventStore = createEventStore(db);
   const prepareStore = createPrepareStore(db);
   const geminiExtractor = createGeminiExtractor({
     apiKey: config.geminiApiKey,
@@ -79,22 +76,6 @@ async function start(): Promise<void> {
     mailSignature: config.mailSignature,
     logger: defaultLogger
   });
-  const taskEnqueuer = createTaskEnqueuer({
-    projectId: config.gcpProjectId,
-    location: config.gcpRegion,
-    queue: config.cloudTasksQueue,
-    serviceUrl: config.serviceUrl,
-    serviceAccountEmail: config.tasksInvokerSaEmail
-  });
-
-  const slackEventsRouter = createSlackEventsRouter({
-    signingSecret: config.slackSigningSecret,
-    botToken: config.slackBotToken,
-    allowedChannelId: config.allowedChannelId,
-    eventStore,
-    taskEnqueuer,
-    logger: defaultLogger
-  });
   const { oidcAuth, prepareOidcAuth } = createInternalOidcAuth(config, defaultLogger);
   const prepareHandler = createInternalPrepareHandler({
     allowedChannelId: config.allowedChannelId,
@@ -102,14 +83,11 @@ async function start(): Promise<void> {
     logger: defaultLogger
   });
 
-  const server = createApp(
-    defaultLogger,
-    config.version,
-    app => {
-      app.use(slackEventsRouter);
-    },
-    { oidcAuth, prepareOidcAuth, prepareHandler }
-  ).listen(config.port, error => {
+  const server = createApp(defaultLogger, config.version, undefined, {
+    oidcAuth,
+    prepareOidcAuth,
+    prepareHandler
+  }).listen(config.port, error => {
     if (error) return exitOnCrash(error);
     defaultLogger.info('server.started', {
       appEnv: config.appEnv,
@@ -126,7 +104,7 @@ async function start(): Promise<void> {
       if (closeError) {
         defaultLogger.error('server.close_failed', { error: closeError });
       }
-      await closeResources([() => eventStore.close(), () => taskEnqueuer.close()], defaultLogger);
+      await closeResources([() => db.terminate()], defaultLogger);
     });
   });
 }
