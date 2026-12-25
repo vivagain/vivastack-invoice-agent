@@ -21,7 +21,7 @@ export function composeReceiver(
   logger: Logger,
   fetchImpl: typeof fetch = fetch
 ): Readonly<{ server: Server; prefetchToken: () => void }> {
-  const { enqueuePrepareTask, prefetchToken } = createRestTaskEnqueuer({
+  const { enqueuePrepareTask, enqueueDecisionTask, prefetchToken } = createRestTaskEnqueuer({
     projectId: config.gcpProjectId,
     location: config.gcpRegion,
     queue: config.cloudTasksQueue,
@@ -34,6 +34,7 @@ export function composeReceiver(
     allowedChannelId: config.allowedChannelId,
     version: config.version,
     enqueuePrepareTask,
+    enqueueDecisionTask,
     logger
   });
   return { server, prefetchToken };

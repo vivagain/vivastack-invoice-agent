@@ -1,10 +1,11 @@
-import { LogLevel } from '@slack/web-api';
+import { type ChatPostEphemeralArguments, LogLevel } from '@slack/web-api';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
   createSafeSlackWebLogger,
   createSlackPoster,
   createSlackWebClient,
-  SlackPostRejectedError
+  SlackPostRejectedError,
+  type SlackWebClientLike
 } from '../../src/services/slack-poster.ts';
 import { createCapturingLogger } from '../helpers.ts';
 
@@ -66,7 +67,7 @@ describe('createSlackPoster', () => {
   test('posts thread message via chat.postMessage and returns message ts', async () => {
     const { logger } = createCapturingLogger();
     const postMessage = vi.fn(async () => ({ ok: true, ts: '1700000001.000100' }));
-    const client = { chat: { postMessage } };
+    const client = { chat: { postMessage, postEphemeral: vi.fn() } };
     const poster = createSlackPoster({ botToken: 'xoxb-dummy', logger, client });
 
     const res = await poster.postThreadMessage({
@@ -88,7 +89,7 @@ describe('createSlackPoster', () => {
   test('throws SlackPostRejectedError without PII when Slack returns ok: false', async () => {
     const { logger } = createCapturingLogger();
     const postMessage = vi.fn(async () => ({ ok: false, error: 'invalid_blocks for taro@example.com' }));
-    const client = { chat: { postMessage } };
+    const client = { chat: { postMessage, postEphemeral: vi.fn() } };
     const poster = createSlackPoster({ botToken: 'xoxb-dummy', logger, client });
 
     let caught: unknown;
@@ -113,7 +114,7 @@ describe('createSlackPoster', () => {
   ])('throws ambiguous non-SlackPostRejectedError when Slack returns %s', async (_label, response) => {
     const { logger } = createCapturingLogger();
     const postMessage = vi.fn(async () => response as { ok?: boolean; ts?: string });
-    const client = { chat: { postMessage } };
+    const client = { chat: { postMessage, postEphemeral: vi.fn() } };
     const poster = createSlackPoster({ botToken: 'xoxb-dummy', logger, client });
 
     let caught: unknown;
@@ -127,6 +128,62 @@ describe('createSlackPoster', () => {
     } catch (error) {
       caught = error;
     }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(SlackPostRejectedError);
+  });
+});
+
+describe('postEphemeral', () => {
+  const params = {
+    channelId: 'C0000001',
+    userId: 'U0000001',
+    threadTs: '1700000000.000100',
+    text: 'このプレビューは無効です'
+  };
+  const poster = (postEphemeral: SlackWebClientLike['chat']['postEphemeral']) =>
+    createSlackPoster({
+      botToken: 'xoxb-dummy',
+      logger: createCapturingLogger().logger,
+      client: { chat: { postMessage: vi.fn(), postEphemeral } }
+    });
+
+  test('posts a message that only the person sees, in the thread', async () => {
+    const postEphemeral = vi.fn(async (_args: ChatPostEphemeralArguments) => ({ ok: true }));
+
+    await poster(postEphemeral).postEphemeral(params);
+
+    expect(postEphemeral).toHaveBeenCalledExactlyOnceWith({
+      channel: 'C0000001',
+      user: 'U0000001',
+      thread_ts: '1700000000.000100',
+      text: 'このプレビューは無効です'
+    });
+  });
+
+  test('leaves the thread out when it is not known', async () => {
+    const postEphemeral = vi.fn(async (_args: ChatPostEphemeralArguments) => ({ ok: true }));
+
+    await poster(postEphemeral).postEphemeral({ ...params, threadTs: undefined });
+
+    expect(postEphemeral.mock.calls[0]?.[0]).not.toHaveProperty('thread_ts');
+  });
+
+  test('throws SlackPostRejectedError without the Slack error text when Slack returns ok: false', async () => {
+    const postEphemeral = vi.fn(async () => ({ ok: false, error: 'user_not_in_channel taro@example.com' }));
+
+    const caught = await poster(postEphemeral)
+      .postEphemeral(params)
+      .catch((e: unknown) => e);
+
+    expect(caught).toBeInstanceOf(SlackPostRejectedError);
+    expect((caught as Error).message).not.toContain('taro@example.com');
+  });
+
+  test('throws when ok is not true, which is an unknown result', async () => {
+    const caught = await poster(async () => ({}))
+      .postEphemeral(params)
+      .catch((e: unknown) => e);
 
     expect(caught).toBeInstanceOf(Error);
     expect(caught).not.toBeInstanceOf(SlackPostRejectedError);

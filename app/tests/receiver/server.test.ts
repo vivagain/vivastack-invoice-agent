@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import type { Server } from 'node:http';
 import { type AddressInfo, connect } from 'node:net';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import type { DecisionTaskPayload } from '../../src/domain/slack-interaction.ts';
 import { createReceiverServer } from '../../src/receiver/server.ts';
 import type { EnqueueResult } from '../../src/services/tasks-rest.ts';
 import { createCapturingLogger } from '../helpers.ts';
@@ -27,13 +28,17 @@ const nowSec = () => Math.floor(Date.now() / 1000);
 const sign = (body: string | Buffer, timestamp: number | string, secret = SIGNING_SECRET) =>
   `v0=${createHmac('sha256', secret).update(`v0:${timestamp}:`).update(body).digest('hex')}`;
 
-async function serve(enqueue = vi.fn(async (): Promise<EnqueueResult> => 'created')) {
+async function serve(
+  enqueue = vi.fn(async (): Promise<EnqueueResult> => 'created'),
+  enqueueDecision = vi.fn(async (_payload: DecisionTaskPayload) => {})
+) {
   const { logger, lines } = createCapturingLogger();
   const server = createReceiverServer({
     signingSecret: SIGNING_SECRET,
     allowedChannelId: ALLOWED_CHANNEL,
     version: VERSION,
     enqueuePrepareTask: enqueue,
+    enqueueDecisionTask: enqueueDecision,
     logger
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
@@ -54,8 +59,39 @@ async function serve(enqueue = vi.fn(async (): Promise<EnqueueResult> => 'create
     const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
     return post(body, { 'x-slack-request-timestamp': String(timestamp), 'x-slack-signature': sign(body, timestamp) });
   };
+  /** `payload` を form で包んで署名した、`/slack/interactions` への POST。 */
+  const postForm = (text: string, timestamp = nowSec(), headers: Record<string, string> = {}) =>
+    fetch(`${base}/slack/interactions`, {
+      method: 'POST',
+      headers: {
+        connection: 'close',
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-slack-request-timestamp': String(timestamp),
+        'x-slack-signature': sign(text, timestamp),
+        ...headers
+      },
+      body: text
+    });
+  const postInteraction = (payload: unknown, timestamp = nowSec(), headers: Record<string, string> = {}) =>
+    postForm(
+      new URLSearchParams({ payload: typeof payload === 'string' ? payload : JSON.stringify(payload) }).toString(),
+      timestamp,
+      headers
+    );
   const logged = () => lines.map(line => JSON.parse(line) as Record<string, unknown>);
-  return { base, port, post, postSigned, enqueue, lines, logged, allClosed };
+  return {
+    base,
+    port,
+    post,
+    postSigned,
+    postForm,
+    postInteraction,
+    enqueue,
+    enqueueDecision,
+    lines,
+    logged,
+    allClosed
+  };
 }
 
 const mention = (event: Record<string, unknown> = {}, eventId: unknown = 'Ev0001') => ({
@@ -82,6 +118,7 @@ describe('GET /health and unknown routes', () => {
 
   test.each([
     ['GET', '/slack/events'],
+    ['GET', '/slack/interactions'],
     ['POST', '/health'],
     ['GET', '/'],
     ['POST', '/internal/tasks/prepare']
@@ -326,5 +363,213 @@ describe('POST /slack/events: app_mention', () => {
       expect.objectContaining({ message: 'slack.enqueue_failed', severity: 'ERROR', event_id: 'Ev0001' })
     );
     expect(lines.join('')).not.toMatch(/taro@example\.com|test-secret/);
+  });
+});
+
+describe('POST /slack/interactions', () => {
+  const CODE = 'k'.repeat(43);
+  const press = (patch: Record<string, unknown> = {}, value: unknown = `Ev0001.${CODE}`) => ({
+    type: 'block_actions',
+    user: { id: 'U0000001' },
+    channel: { id: ALLOWED_CHANNEL },
+    container: { message_ts: '1700000001.000100' },
+    message: { ts: '1700000001.000100', blocks: [] },
+    response_url: 'https://hooks.slack.com/actions/T0/B0/secret-url',
+    trigger_id: 'trigger-secret',
+    actions: [{ type: 'button', action_id: 'approve_invoice', value }],
+    ...patch
+  });
+
+  test('TC-FR-07-01: enqueues the decision of an approve press with only the fields it needs, and answers 200 without a body', async () => {
+    const { postInteraction, enqueueDecision, enqueue } = await serve();
+
+    const response = await postInteraction(press());
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('');
+    expect(enqueueDecision).toHaveBeenCalledExactlyOnceWith({
+      requestId: 'Ev0001',
+      code: CODE,
+      action: 'approve',
+      userId: 'U0000001',
+      channelId: ALLOWED_CHANNEL,
+      messageTs: '1700000001.000100'
+    });
+    expect(JSON.stringify(enqueueDecision.mock.calls)).not.toMatch(/response_url|secret-url|trigger-secret|blocks/);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  test('TC-FR-07-02: enqueues a reject press', async () => {
+    const { postInteraction, enqueueDecision } = await serve();
+
+    await postInteraction(
+      press({ actions: [{ type: 'button', action_id: 'reject_invoice', value: `Ev0001.${CODE}` }] })
+    );
+
+    expect(enqueueDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'reject' }));
+  });
+
+  test('keeps the code out of the logs, in both the success and the failure', async () => {
+    const failure = vi.fn(async (_payload: DecisionTaskPayload) => Promise.reject(new Error(`boom ${CODE}`)));
+    const ok = await serve();
+    const ng = await serve(undefined, failure);
+
+    await ok.postInteraction(press());
+    await ng.postInteraction(press());
+
+    expect(ok.logged()).toContainEqual(
+      expect.objectContaining({ message: 'slack.decision_enqueued', request_id: 'Ev0001', outcome: 'enqueued' })
+    );
+    expect([...ok.lines, ...ng.lines].join('')).not.toContain(CODE);
+    expect([...ok.lines, ...ng.lines].join('')).not.toMatch(/secret-url|trigger-secret|test-secret/);
+  });
+
+  test.each<[string, () => Record<string, string>]>([
+    ['no signature headers', () => ({ 'x-slack-request-timestamp': '', 'x-slack-signature': '' })],
+    [
+      'a signature of another secret',
+      () => ({ 'x-slack-signature': sign('payload=%7B%7D', nowSec(), 'wrong-secret-0000') })
+    ],
+    [
+      'a timestamp older than 5 minutes',
+      () => ({ 'x-slack-request-timestamp': String(nowSec() - 301), 'x-slack-signature': `v0=${'0'.repeat(64)}` })
+    ]
+  ])('TC-NFR-01-01: rejects %s with 401, without enqueueing', async (_name, headers) => {
+    const { postInteraction, enqueueDecision, lines } = await serve();
+
+    const response = await postInteraction(press(), nowSec(), headers());
+
+    expect(response.status).toBe(401);
+    expect(enqueueDecision).not.toHaveBeenCalled();
+    expect(JSON.parse(lines[0] ?? '')).toMatchObject({ severity: 'WARNING', message: 'slack.signature_rejected' });
+    expect(lines.join('')).not.toContain(CODE);
+  });
+
+  test('rejects a form body that was changed after signing', async () => {
+    const { base, enqueueDecision } = await serve();
+    const timestamp = nowSec();
+    const signed = new URLSearchParams({ payload: JSON.stringify(press()) }).toString();
+
+    const response = await fetch(`${base}/slack/interactions`, {
+      method: 'POST',
+      headers: { 'x-slack-request-timestamp': String(timestamp), 'x-slack-signature': sign(signed, timestamp) },
+      body: signed.replace('Ev0001', 'Ev0002')
+    });
+
+    expect(response.status).toBe(401);
+    expect(enqueueDecision).not.toHaveBeenCalled();
+  });
+
+  test('accepts the payload of a preview with 100 files, which is far over the 64 KB of the events', async () => {
+    const { postInteraction, enqueueDecision } = await serve();
+    const blocks = Array.from({ length: 50 }, (_, i) => ({
+      type: 'section',
+      text: { type: 'mrkdwn', text: `${i}${'x'.repeat(2900)}` }
+    }));
+    const raw = press({ message: { ts: '1700000001.000100', blocks } });
+    expect(new URLSearchParams({ payload: JSON.stringify(raw) }).toString().length).toBeGreaterThan(64 * 1024);
+
+    const response = await postInteraction(raw);
+
+    expect(response.status).toBe(200);
+    expect(enqueueDecision).toHaveBeenCalledTimes(1);
+  });
+
+  test('answers 413 to a body over 256 KB, without reading the rest', async () => {
+    const { base, enqueueDecision } = await serve();
+    const body = 'x'.repeat(256 * 1024 + 1);
+
+    const response = await fetch(`${base}/slack/interactions`, {
+      method: 'POST',
+      headers: { 'x-slack-request-timestamp': String(nowSec()), 'x-slack-signature': `v0=${'0'.repeat(64)}` },
+      body
+    });
+
+    expect(response.status).toBe(413);
+    expect(enqueueDecision).not.toHaveBeenCalled();
+  });
+
+  test('keeps the limit of /slack/events at 64 KB', async () => {
+    const { post } = await serve();
+    const headers = { 'x-slack-request-timestamp': String(nowSec()), 'x-slack-signature': `v0=${'0'.repeat(64)}` };
+
+    expect((await post('x'.repeat(64 * 1024 + 1), headers)).status).toBe(413);
+  });
+
+  test.each([['payload=%7Bbroken'], ['payload=null'], ['payload=%5B%5D'], ['other=1'], ['']])(
+    'answers 400 to a signed body %j that has no usable payload',
+    async body => {
+      const { postForm, enqueueDecision } = await serve();
+
+      const response = await postForm(body);
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: 'bad_request' });
+      expect(enqueueDecision).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each<[string, unknown, string]>([
+    ['another channel', press({ channel: { id: 'C9999999' } }), 'disallowed_channel'],
+    [
+      'an unknown action_id',
+      press({ actions: [{ type: 'button', action_id: 'other', value: `Ev0001.${CODE}` }] }),
+      'ignored_event'
+    ],
+    ['another payload type', press({ type: 'view_submission' }), 'ignored_event']
+  ])('answers 200 to %s without enqueueing', async (_name, payload, outcome) => {
+    const { postInteraction, enqueueDecision, logged, lines } = await serve();
+
+    const response = await postInteraction(payload);
+
+    expect(response.status).toBe(200);
+    expect(enqueueDecision).not.toHaveBeenCalled();
+    expect(logged()).toContainEqual(expect.objectContaining({ message: 'slack.interaction_ignored', outcome }));
+    expect(lines.join('')).not.toContain(CODE);
+  });
+
+  test.each<[string, unknown, string[]]>([
+    ['a value that is not usable', press({}, 'x/y.z'), ['button_value']],
+    ['a bad user id', press({ user: { id: 'taro' } }), ['user_id']],
+    ['a bad message ts', press({ container: { message_ts: 'x' }, message: { ts: 'x' } }), ['message_ts']],
+    ['no actions', press({ actions: [] }), ['action_id']],
+    ['no channel id', press({ channel: {} }), ['channel_id']]
+  ])(
+    'logs an ERROR with the field names and answers 200 without enqueueing, for %s',
+    async (_name, payload, problems) => {
+      const { postInteraction, enqueueDecision, logged, lines } = await serve();
+
+      const response = await postInteraction(payload);
+
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe('');
+      expect(enqueueDecision).not.toHaveBeenCalled();
+      expect(logged()).toContainEqual(
+        expect.objectContaining({
+          severity: 'ERROR',
+          message: 'slack.interaction_malformed',
+          problems,
+          outcome: 'invalid_request',
+          component: 'slack'
+        })
+      );
+      expect(lines.join('')).not.toMatch(/x\/y\.z|taro|secret-url|trigger-secret/);
+      expect(lines.join('')).not.toContain(CODE);
+    }
+  );
+
+  test('answers 500 when enqueueing fails, so that the person who pressed sees an error', async () => {
+    const { postInteraction, logged } = await serve(
+      undefined,
+      vi.fn(async (_payload: DecisionTaskPayload) => Promise.reject(new Error('down')))
+    );
+
+    const response = await postInteraction(press());
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'internal_error' });
+    expect(logged()).toContainEqual(
+      expect.objectContaining({ message: 'slack.decision_enqueue_failed', severity: 'ERROR', request_id: 'Ev0001' })
+    );
   });
 });

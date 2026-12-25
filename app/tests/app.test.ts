@@ -3,6 +3,7 @@ import express, { type Express } from 'express';
 import type { LoginTicket } from 'google-auth-library';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createApp, type InternalAppRoutes } from '../src/app.ts';
+import { createInternalDecisionHandler } from '../src/handlers/internal-decision.ts';
 import { createInternalPrepareHandler } from '../src/handlers/internal-prepare.ts';
 import { createInternalOidcAuth } from '../src/utils/oidc-auth.ts';
 import { createCapturingLogger } from './helpers.ts';
@@ -228,6 +229,15 @@ describe('error handling', () => {
   });
 });
 
+const PREPARE_BODY_OF_TEST = JSON.stringify({
+  eventId: 'Ev123',
+  channelId: 'C0000001',
+  threadTs: '1700000000.000100',
+  messageTs: '1700000000.000200',
+  requestedBy: 'U0000001',
+  text: 'send invoice'
+});
+
 describe('/internal/* protection and routing', () => {
   const AUDIENCE = 'https://invoice-dev.example.com';
   const ALLOWED_SA = 'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com';
@@ -252,7 +262,7 @@ describe('/internal/* protection and routing', () => {
         return { getPayload: () => ({ email, email_verified: true }) } as LoginTicket;
       }
     };
-    const { oidcAuth, prepareOidcAuth } = createInternalOidcAuth(
+    const { oidcAuth, prepareOidcAuth, decisionOidcAuth } = createInternalOidcAuth(
       { serviceUrl: AUDIENCE, tasksInvokerSaEmail: ALLOWED_SA, tasksIntakeSaEmail: INTAKE_SA },
       logger,
       verifier
@@ -263,13 +273,25 @@ describe('/internal/* protection and routing', () => {
       prepareService: { handlePrepareTask },
       logger
     });
-    const app = createApp(logger, VERSION, addRoutes, { oidcAuth, prepareOidcAuth, prepareHandler });
+    const handleDecision = vi.fn(async () => 'not_available' as const);
+    const decisionHandler = createInternalDecisionHandler({
+      allowedChannelId: 'C0000001',
+      decisionService: { handleDecision },
+      logger
+    });
+    const app = createApp(logger, VERSION, addRoutes, {
+      oidcAuth,
+      prepareOidcAuth,
+      prepareHandler,
+      decisionOidcAuth,
+      decisionHandler
+    });
     const server = await new Promise<ReturnType<Express['listen']>>(resolve => {
       const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
     });
     servers.push(server);
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    return { base, lines, handlePrepareTask };
+    return { base, lines, handlePrepareTask, handleDecision };
   }
 
   test('denies /internal/tasks/prepare by default even when internal routes are omitted', async () => {
@@ -507,6 +529,98 @@ describe('/internal/* protection and routing', () => {
 
       expect(response.status).toBe(403);
       expect(handlePrepareTask).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('/internal/tasks/decision (the buttons of Slack)', () => {
+    const DECISION_BODY = JSON.stringify({
+      requestId: 'Ev123',
+      code: 'k'.repeat(43),
+      action: 'approve',
+      userId: 'U0000001',
+      channelId: 'C0000001',
+      messageTs: '1700000001.000100'
+    });
+    const call = (base: string, path: string, token: string | undefined, method = 'POST', body = DECISION_BODY) =>
+      fetch(`${base}${path}`, {
+        method,
+        headers: {
+          connection: 'close',
+          'content-type': 'application/json',
+          ...(token !== undefined && { authorization: `Bearer ${token}` })
+        },
+        ...(method === 'POST' || method === 'PUT' ? { body } : {})
+      });
+
+    test('lets only the intake account call decision, and the tasks account gets 403', async () => {
+      const { base, handleDecision } = await serveWithInternal();
+
+      const accepted = await call(base, '/internal/tasks/decision', INTAKE_JWT);
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toEqual({ status: 'not_available' });
+      expect(handleDecision).toHaveBeenCalledOnce();
+
+      const tasks = await call(base, '/internal/tasks/decision', VALID_JWT);
+      expect(tasks.status).toBe(403);
+      expect(await tasks.json()).toEqual({ error: 'forbidden' });
+      expect((await call(base, '/internal/tasks/decision', OTHER_JWT)).status).toBe(403);
+      expect((await call(base, '/internal/tasks/decision', undefined)).status).toBe(401);
+      expect((await call(base, '/internal/tasks/decision', 'bad.token.here')).status).toBe(401);
+      expect(handleDecision).toHaveBeenCalledOnce();
+    });
+
+    test('keeps prepare open to both accounts and a route for send closed to the intake account', async () => {
+      const { base, handlePrepareTask, handleDecision } = await serveWithInternal();
+
+      expect((await call(base, '/internal/tasks/prepare', INTAKE_JWT, 'POST', PREPARE_BODY_OF_TEST)).status).toBe(200);
+      expect((await call(base, '/internal/tasks/prepare', VALID_JWT, 'POST', PREPARE_BODY_OF_TEST)).status).toBe(200);
+      expect((await call(base, '/internal/tasks/send', INTAKE_JWT)).status).toBe(403);
+      expect(handlePrepareTask).toHaveBeenCalledTimes(2);
+      expect(handleDecision).not.toHaveBeenCalled();
+    });
+
+    test('checks the account before it reads the body, and keeps the body small', async () => {
+      const { base, handleDecision } = await serveWithInternal();
+
+      expect((await call(base, '/internal/tasks/decision', OTHER_JWT, 'POST', '{invalid-json')).status).toBe(403);
+      expect((await call(base, '/internal/tasks/decision', undefined, 'POST', '{invalid-json')).status).toBe(401);
+      expect((await call(base, '/internal/tasks/decision', INTAKE_JWT, 'POST', 'x'.repeat(70_000))).status).toBe(413);
+      expect(handleDecision).not.toHaveBeenCalled();
+    });
+
+    // 受け口のアカウントが、decision の外に届かないこと。許可は、パスを比べず、ルートごとに付けた認証で決める
+    test.each([
+      ['a route added later below decision', 'POST', '/internal/tasks/decision/send', 403, 404],
+      ['a trailing slash', 'POST', '/internal/tasks/decision/', 403, 404],
+      ['another case', 'POST', '/internal/tasks/DECISION', 403, 404],
+      ['another case of the prefix', 'POST', '/INTERNAL/tasks/decision', 403, 404],
+      ['a double slash in the middle', 'POST', '/internal//tasks/decision', 403, 404],
+      ['a double slash at the start', 'POST', '//internal/tasks/decision', 404, 404],
+      ['a percent-encoded letter', 'POST', '/internal/tasks/%64ecision', 403, 404],
+      ['a percent-encoded prefix', 'POST', '/%69nternal/tasks/decision', 404, 404],
+      ['the send route', 'POST', '/internal/tasks/send', 403, 404],
+      ['the GET method', 'GET', '/internal/tasks/decision', 403, 404],
+      ['the PUT method', 'PUT', '/internal/tasks/decision', 403, 404],
+      ['the DELETE method', 'DELETE', '/internal/tasks/decision', 403, 404],
+      ['the HEAD method', 'HEAD', '/internal/tasks/decision', 403, 404]
+    ])(
+      'answers the intake account with its own status on %s (%s %s)',
+      async (_name, method, path, intakeStatus, tasksStatus) => {
+        const { base, handleDecision } = await serveWithInternal();
+
+        expect((await call(base, path, INTAKE_JWT, method)).status).toBe(intakeStatus);
+        expect((await call(base, path, VALID_JWT, method)).status).toBe(tasksStatus);
+        expect(handleDecision).not.toHaveBeenCalled();
+      }
+    );
+
+    test('checks the account before it answers OPTIONS on decision', async () => {
+      const { base, handleDecision } = await serveWithInternal();
+
+      expect((await call(base, '/internal/tasks/decision', undefined, 'OPTIONS')).status).toBe(401);
+      expect((await call(base, '/internal/tasks/decision', INTAKE_JWT, 'OPTIONS')).status).toBe(403);
+      expect((await call(base, '/internal/tasks/decision', VALID_JWT, 'OPTIONS')).status).toBe(404);
+      expect(handleDecision).not.toHaveBeenCalled();
     });
   });
 });

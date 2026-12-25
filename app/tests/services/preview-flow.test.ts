@@ -1,5 +1,6 @@
 import { Timestamp } from '@google-cloud/firestore';
 import { describe, expect, test, vi } from 'vitest';
+import { hashApprovalCode } from '../../src/domain/approval-code.ts';
 import type { RawCustomerRow } from '../../src/domain/customer-matcher.ts';
 import type { DrivePdfFile } from '../../src/domain/drive-matcher.ts';
 import type { ExtractedRequest } from '../../src/domain/invoice-request.ts';
@@ -209,7 +210,45 @@ describe('preview path (happy path)', () => {
       previewMessageTs: '1700000001.000100'
     });
     expect(s.postedText()).toContain('approve_invoice');
-    expect(s.postedText()).toContain('"value":"EvPrev001"');
+    expect(s.postedText()).toMatch(/"value":"EvPrev001\.[A-Za-z0-9_-]{43}"/);
+  });
+
+  describe('approval codes (Q1 plan A)', () => {
+    const buttonCodes = (text: string) => ({
+      approve: /"action_id":"approve_invoice".*?"value":"EvPrev001\.([A-Za-z0-9_-]{43})"/.exec(text)?.[1],
+      reject: /"action_id":"reject_invoice".*?"value":"EvPrev001\.([A-Za-z0-9_-]{43})"/.exec(text)?.[1]
+    });
+
+    test('saves only the hashes of two different codes, which are the ones in the buttons', async () => {
+      const s = setup();
+
+      await s.run();
+
+      const request = vi.mocked(s.approvalStore.beginApprovalPosting).mock.calls[0]?.[0].request;
+      const { approve, reject } = buttonCodes(s.postedText());
+      expect(approve).toBeDefined();
+      expect(reject).toBeDefined();
+      expect(approve).not.toBe(reject);
+      expect(request?.approveCodeHash).toBe(hashApprovalCode(approve ?? ''));
+      expect(request?.rejectCodeHash).toBe(hashApprovalCode(reject ?? ''));
+      expect(request?.approveCodeHash).not.toBe(request?.rejectCodeHash);
+      const saved = JSON.stringify(vi.mocked(s.approvalStore.beginApprovalPosting).mock.calls);
+      expect(saved).not.toContain(approve);
+      expect(saved).not.toContain(reject);
+    });
+
+    test('makes new codes for each preview, and keeps the codes out of the logs', async () => {
+      const first = setup();
+      const second = setup();
+
+      await first.run();
+      await second.run();
+
+      const [a, b] = [buttonCodes(first.postedText()), buttonCodes(second.postedText())];
+      expect(a.approve).not.toBe(b.approve);
+      const logs = [...first.lines, ...second.lines].join('\n');
+      for (const code of [a.approve, a.reject, b.approve, b.reject]) expect(logs).not.toContain(code);
+    });
   });
 
   test('supports an explicit file name request and keeps only the requested file', async () => {

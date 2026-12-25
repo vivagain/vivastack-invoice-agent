@@ -5,7 +5,17 @@
 import { type DestinationStream, pino } from 'pino';
 import { INVALID, maskText, toSafeError } from './sanitize.ts';
 
-const LOG_COMPONENTS = ['slack', 'gemini', 'sheets', 'drive', 'firestore', 'tasks', 'oidc', 'prepare'] as const;
+const LOG_COMPONENTS = [
+  'slack',
+  'gemini',
+  'sheets',
+  'drive',
+  'firestore',
+  'tasks',
+  'oidc',
+  'prepare',
+  'decision'
+] as const;
 
 /** ログの `component` フィールドに指定可能なコンポーネント識別子。 */
 export type LogComponent = (typeof LOG_COMPONENTS)[number];
@@ -30,6 +40,11 @@ const LOG_OUTCOMES = [
   'terminal_failed',
   'post_unknown',
   'rejected',
+  'invalid_request',
+  'code_mismatch',
+  'not_approver',
+  'expired',
+  'not_available',
   'ok',
   'error'
 ] as const;

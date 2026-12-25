@@ -30,8 +30,13 @@ const fileOf = (patch: Partial<FilePreviewState> = {}): FilePreviewState => ({
   ...patch
 });
 
+const APPROVE_CODE = 'A'.repeat(43);
+const REJECT_CODE = 'R'.repeat(43);
+
 const basePreviewInput: PreviewMessageInput = {
   requestId: 'Ev123',
+  approveCode: APPROVE_CODE,
+  rejectCode: REJECT_CODE,
   requestedBy: 'U0000001',
   appEnv: 'dev',
   customer: {
@@ -111,6 +116,17 @@ describe('buildPreviewMessage', () => {
     expect(serialized).toContain('reject_invoice');
     expect(serialized).toContain('承認して送信');
     expect(serialized).toContain('拒否');
+  });
+
+  it('puts a separate code in the value of each button, as {requestId}.{code} (Q1 plan A)', () => {
+    const msg = buildPreviewMessage(basePreviewInput);
+
+    const actions = msg.blocks.find(block => block.type === 'actions');
+    const buttons = actions?.type === 'actions' ? actions.elements : [];
+    expect(buttons.map(b => [b.action_id, b.value])).toEqual([
+      ['approve_invoice', `Ev123.${APPROVE_CODE}`],
+      ['reject_invoice', `Ev123.${REJECT_CODE}`]
+    ]);
   });
 
   it('TC-FR-06-02 & TC-FR-06-03: renders SENT, SEND_UNKNOWN, and REVOKE_FAILED warnings per file without mutual exclusion', () => {

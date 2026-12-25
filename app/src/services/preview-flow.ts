@@ -3,6 +3,7 @@
  * 顧客確定後の Drive 照合・前月案内・送信履歴の取得・プレビュー投稿と `approval_requests` の保存。
  * 投稿の共通処理（エラー分類・リース・`postAttempted`）は {@link PreviewPostingHelpers} として注入される。
  */
+import { generateApprovalCode, hashApprovalCode } from '../domain/approval-code.ts';
 import type { MatchedCustomer } from '../domain/customer-matcher.ts';
 import { type DrivePdfFile, type MatchedDriveFile, matchDriveFiles } from '../domain/drive-matcher.ts';
 import { resolveSendHistory, type SendHistoryResult } from '../domain/invoice-history.ts';
@@ -110,11 +111,15 @@ export type PreviewFlow = Readonly<{
   run: (input: PreviewFlowInput) => Promise<PrepareTaskResult>;
 }>;
 
-/** タスク・顧客・照合結果から、`approval_requests` に保存する前の承認依頼を組み立てる。 */
+/** プレビューのボタンに入れる承認コードの平文（承認用と拒否用は別の値）。投稿するメッセージにだけ使い、保存はハッシュ値だけにする。 */
+type ApprovalCodes = Readonly<{ approveCode: string; rejectCode: string }>;
+
+/** タスク・顧客・照合結果から、`approval_requests` に保存する前の承認依頼を組み立てる。承認コードはハッシュ値だけを入れる。 */
 function buildDraft(
   input: Pick<PreviewFlowInput, 'task' | 'customer' | 'target'>,
   files: ApprovalRequestDraft['files'],
-  previewEstimatedExpiresAt: string
+  previewEstimatedExpiresAt: string,
+  codes: ApprovalCodes
 ): ApprovalRequestDraft {
   const { task, customer, target } = input;
   return {
@@ -131,6 +136,8 @@ function buildDraft(
       ccEmails: [...customer.ccEmails]
     },
     targetMonth: target.targetMonth,
+    approveCodeHash: hashApprovalCode(codes.approveCode),
+    rejectCodeHash: hashApprovalCode(codes.rejectCode),
     files,
     previewEstimatedExpiresAt
   };
@@ -235,10 +242,12 @@ export function createPreviewFlow(options: PreviewFlowOptions): PreviewFlow {
   function buildPreview(
     input: PreviewFlowInput,
     files: ApprovalRequestDraft['files'],
-    previewEstimatedExpiresAt: string
+    previewEstimatedExpiresAt: string,
+    codes: ApprovalCodes
   ): SlackMessagePayload {
     return buildPreviewMessage({
       requestId: input.task.eventId,
+      ...codes,
       requestedBy: input.task.requestedBy,
       appEnv: options.appEnv,
       customer: input.customer,
@@ -336,11 +345,12 @@ export function createPreviewFlow(options: PreviewFlowOptions): PreviewFlow {
 
     const files = await buildFiles(hashed);
     const previewEstimatedExpiresAt = addDays(jstDate(now), options.shareTtlDays);
-    const message = buildPreview(input, files, previewEstimatedExpiresAt);
+    const codes = { approveCode: generateApprovalCode(), rejectCode: generateApprovalCode() };
+    const message = buildPreview(input, files, previewEstimatedExpiresAt, codes);
     // 承認ボタンのない案内（表示上限超過）は承認依頼を作らず、聞き返しとして投稿する
     if (!message.blocks.some(block => block.type === 'actions')) return post(message);
 
-    const request = buildDraft(input, files, previewEstimatedExpiresAt);
+    const request = buildDraft(input, files, previewEstimatedExpiresAt, codes);
     const posted = await helpers.postOnce(task, leaseToken, retryCount, message, () =>
       approvalStore.beginApprovalPosting({ eventId: task.eventId, leaseToken, request })
     );

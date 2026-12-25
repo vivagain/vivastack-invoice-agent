@@ -1,6 +1,6 @@
 /**
  * @module tests/fake-firestore
- * Firestore のトランザクションと `getAll`、1 項目の `in` の検索（`collection().where(field, 'in', values).get()`）だけを模した、
+ * Firestore のトランザクションと `getAll`、1 文書の読み取り（`doc(id).get()`）、1 項目の `in` の検索（`collection().where(field, 'in', values).get()`）だけを模した、
  * メモリ上のテスト用クライアント。複数のテストで共有する。
  */
 import type { Firestore } from '@google-cloud/firestore';
@@ -25,7 +25,14 @@ export function createFakeFirestore(initialDocs: Record<string, StoredDoc> = {},
   const getAllCalls: string[][] = [];
   const queryCalls: { collection: string; field: string; op: string; values: unknown[] }[] = [];
 
-  const makeDocRef = (path: string) => ({ path });
+  const makeDocRef = (path: string) => ({
+    path,
+    /** 1 文書の読み取り（`doc(id).get()`）。 */
+    get: async () => {
+      const data = docs.get(path);
+      return { exists: data !== undefined, id: path.split('/')[1], data: () => (data ? { ...data } : undefined) };
+    }
+  });
 
   const db = {
     collection: (name: string) => ({

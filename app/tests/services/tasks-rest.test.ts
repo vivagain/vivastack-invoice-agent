@@ -21,7 +21,11 @@ function setup(
   const fetchImpl = vi.fn(async (url: string | URL | Request, _init?: RequestInit) =>
     String(url) === TOKEN_URL ? token() : create()
   );
-  const { enqueuePrepareTask: enqueue, prefetchToken } = createRestTaskEnqueuer({
+  const {
+    enqueuePrepareTask: enqueue,
+    enqueueDecisionTask: enqueueDecision,
+    prefetchToken
+  } = createRestTaskEnqueuer({
     projectId: 'p-1',
     location: 'asia-northeast1',
     queue: 'q-1',
@@ -34,6 +38,7 @@ function setup(
   const callsTo = (target: string) => fetchImpl.mock.calls.filter(([url]) => String(url) === target);
   return {
     enqueue,
+    enqueueDecision,
     prefetchToken,
     fetchImpl,
     callsTo,
@@ -165,5 +170,61 @@ describe('createRestTaskEnqueuer', () => {
     const { enqueue, fetchImpl } = setup(() => Response.json({}));
     await expect(enqueue({ ...payload, eventId: '../x' })).rejects.toThrow();
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  describe('enqueueDecisionTask', () => {
+    const decision = {
+      requestId: 'Ev0001',
+      code: 'C'.repeat(43),
+      action: 'approve',
+      userId: 'U0000001',
+      channelId: 'C0000001',
+      messageTs: '1700000001.000100'
+    } as const;
+
+    test('creates a task without a name, so that each press is its own task, signed as the same account', async () => {
+      const { enqueueDecision, callsTo } = setup(() => Response.json({}));
+
+      await enqueueDecision(decision);
+
+      const { task } = JSON.parse(String(callsTo(TASKS_URL)[0]?.[1]?.body));
+      expect(task).not.toHaveProperty('name');
+      expect(task).toMatchObject({
+        dispatchDeadline: '180s',
+        httpRequest: {
+          httpMethod: 'POST',
+          url: 'https://app.example.com/internal/tasks/decision',
+          headers: { 'Content-Type': 'application/json' },
+          oidcToken: { serviceAccountEmail: 'tasks@p-1.iam.gserviceaccount.com', audience: 'https://app.example.com' }
+        }
+      });
+      expect(JSON.parse(Buffer.from(task.httpRequest.body, 'base64').toString('utf8'))).toEqual(decision);
+    });
+
+    test('refuses an invalid request id before any request', async () => {
+      const { enqueueDecision, fetchImpl } = setup(() => Response.json({}));
+
+      await expect(enqueueDecision({ ...decision, requestId: '../x' })).rejects.toThrow();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    });
+
+    test('throws the status only, without the response body or the code', async () => {
+      const { enqueueDecision } = setup(() => new Response(`echo ${decision.code}`, { status: 500 }));
+
+      const error = await enqueueDecision(decision).catch((e: unknown) => e);
+
+      expect(error).toMatchObject({ code: 'create_task_failed', status: 500 });
+      expect(String(error)).not.toContain(decision.code);
+    });
+
+    test('shares the token and the retry on 401 with the prepare tasks', async () => {
+      const statuses = [401, 200];
+      const { enqueueDecision, callsTo } = setup(() => Response.json({}, { status: statuses.shift() ?? 500 }));
+
+      await enqueueDecision(decision);
+
+      expect(callsTo(TOKEN_URL)).toHaveLength(2);
+      expect(callsTo(TASKS_URL)).toHaveLength(2);
+    });
   });
 });
