@@ -209,3 +209,94 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 - 承認コードの平文は、ボタンの値と Cloud Tasks の `decision` の本文にだけ現れる。ログ・エラー・例外のメッセージ・Firestore には出ない（受け口・本体・プレビューの処理のテストで固定した）。スライス 3 以降でも同じにする。
 - `decision` のペイロードの形を変えるときは、`prepare` と同じ規則（本体が新旧の両方を受ける PR を先に出す）に従う。固定値は `task-auth.test.ts` の `DECISION_PAYLOAD_OF_RECEIVER_V1`。
 - Q1 の案 A の限界（計画の Q1）は変わらない。`prod` の前（Phase 7 の着手の条件）に、案 B か C に強めるかを決め直す。
+
+## スライス 3（2026-12-25、ブランチ `feat/phase-5-s3`）
+
+### 概要
+
+拒否のボタンを確定する。拒否の操作が確かめ（①〜⑤）を通ると、確定のトランザクションの中で①〜⑤をもう一度行い、`REJECTED`・`approvedBy`（押した人）にする。その後、プレビューを「要約を残す」形（拒否した人・会社名・対象月・ファイル名。ボタンなし）に替え、`notifiedAt` を保存する。承認は今までどおり「この操作はまだ使えません」（確定はスライス 5）。Drive・Gmail・`send_logs`・infra・manifest には触れない。
+
+### タスク一覧
+
+| # | タスク | 状態 | チェックポイント（tree） |
+|---|---|---|---|
+| 7 | 拒否の確定 | 完了 | `d8aa23dfa3fa9da50ae75beb62d138c7618ad514`（コードとテスト。この節と計画の Status は含まない） |
+
+### TDD の記録
+
+先にテストを書き、層ごとに実装した。
+
+- `notifiedAt`（契約）：新しい文書が `notifiedAt: null` で作られること、項目のない文書が `null` として通ること、不正な値は通らないことの 2 件が失敗 → 通った。
+- `updateMessage`（`chat.update`）：3 件が失敗 → 通った。
+- `buildRejectedMessage`：5 件が失敗 → 通った。
+- ストア（`confirmRejection`・`markNotified`）、判定の規則（`decision-examination.ts`）、サービス、結びつきのテスト（`decision-service-reject.test.ts`・`decision-reject-flow.test.ts`）：実装より先に書いたが、実装がない状態では型の検査で止まるため、そのままの失敗は実行していない。代わりに、実装の後に 3 通りの意図的な誤り（元に戻した）を入れて、テストが落ちることを確かめた：
+  - 確定のトランザクションの中で判定をやり直さない → 11 件が失敗（確定と同時の別の操作・時刻の経過・同時押し・連打）。
+  - 表示のやり直しの条件から `notifiedAt` が空であることを外す → 2 件が失敗。
+  - 表示・`notifiedAt` の失敗を 503 にせず成功扱いにする → 4 件が失敗。
+- ハンドラの 503（`retryable_error`）：実装を外して 1 件が失敗することを確かめた → 通った。
+
+### 実装した内容
+
+- `services/decision-examination.ts`（新規。約 190 行）：確かめる規則（①〜⑤と「表示のやり直し」）を、外に何も起こさない 1 つの関数 `examineDecision` にした。サービスの読み取りの結果と、ストアの確定のトランザクションの中の、どちらもこの 1 つを使う（規則を二重に書かない）。ログはここでは出さず、記録するべきもの（イベント名・重大度・outcome・`problems`）を値で返す（Firestore がトランザクションの関数を複数回呼んでも、副作用が重ならない）。`DecisionReply`・`DecisionLookup` もここに置いた（`decision-service.ts`・`decision-store.ts` から再 export。既存の import は変えていない）。
+- `services/decision-store.ts`：`confirmRejection`（トランザクションの中で文書を読み直し、渡された判定を行い、`proceed` のときだけ `REJECTED`・`approvedBy`・`updatedAt` を書く。それ以外は何も書かずに判定を返す）と、`markNotified`（`notifiedAt` を保存する。すでにあれば最初の日時を残す。`REJECTED` でない文書は例外）。`createDecisionStore` は、時計を受けるようにした（`clockOrOptions`）。
+- `services/decision-service.ts`：`handleDecision` が、読み取り → 判定 →（拒否なら）確定 → 表示の更新 → `notifiedAt` の保存。結果は `DecisionOutcome`（`DecisionReply`・`reject_confirmed`・`retryable_error`）。確定の後の表示の更新の失敗と `notifiedAt` の保存の失敗は、どちらも `retryable_error`（WARNING の `decision.display_failed`・`decision.notify_unsaved`。値は出さない）。確定は INFO の `decision.rejected`。承認は今までどおり `not_available`。
+- `handlers/internal-decision.ts`：`retryable_error` のときだけ 503（`prepare` と同じ形の `{ status }`）、それ以外は 200。
+- `services/slack-poster.ts`：`updateMessage`（`chat.update`。`SlackMessageUpdater`）。
+- `domain/preview-formatter.ts`：`buildRejectedMessage`。「拒否しました」・`<@ユーザー ID>`・会社名・対象月・ファイル名（30 件まで。超えた分は「…他 N 件」）。会社名・ファイル名は `escapeMrkdwn`（改行は空白）を通し、ブロックは既存の `pushSections`（1 ブロック 3,000 文字・50 ブロック）。メール本文・宛先・リンクは出さない。申請者の表示の関数 `mentionOf` を取り出して共有した。
+- `services/firestore.ts`：`ApprovalRequestSchema` に `notifiedAt`（`timestamp | null`、項目がなければ `null`）。新しい文書は `null` で作る。`runTransactionWithTimeout` を export した。
+- テストの補助：`tests/fake-firestore.ts` に `serialTransactions`（トランザクションを 1 つずつ動かす。実際の Firestore が、重なったトランザクションを最初からやり直す結果と同じにする）、`tests/approval-request-fixture.ts` に `approvalFile` と `notifiedAt: null`。
+
+### 検証
+
+| 項目 | 結果 |
+|---|---|
+| `cd app && pnpm check` | 合格（40 ファイル・1,217 件。行カバレッジ 95.03%、分岐 93.66%。`decision-store.ts` 行 100%） |
+| `pnpm vitest run tests/receiver tests/app.test.ts tests/services tests/handlers` | 合格（20 ファイル・596 件） |
+| `docker build -t viva app && docker run --rm viva node src/receiver.ts` | イメージのビルドは成功。設定なしでは `config.invalid`（`APP_ENV must be "dev" or "prod"`）で終わった。作ったイメージは消した |
+| `markdownlint-cli2 "**/*.md" "#**/node_modules"` | 0 件（421 ファイル） |
+| `yamllint .` | 警告 2 件だけ（`.yamllint`・`app/pnpm-workspace.yaml` の `document-start`。変更していないファイル） |
+
+### 本番コードの大きさ
+
+追加 約 475 行（新規 1 ファイル 188 行＋既存への追加 約 287 行）、削除 約 131 行、7 ファイル（新規 1・更新 6。`app/src` だけ。文書・テストを除く）。見込み（約 200 行・6 ファイル）より大きいが、上限（600 行・15 ファイル）には収まる。増えた理由は、判定の規則を 1 つの純粋な関数に取り出したこと（ドキュメントコメントを含む）と、ストアとサービスの契約の説明。削除のうち約 100 行は、規則を `decision-examination.ts` に移した分。
+
+### 計画からの逸脱
+
+- **判定の規則を新しいファイル `decision-examination.ts` に取り出した。**計画の「Files to Change」には、このファイルはない（`decision-service.ts`・`decision-store.ts` の更新だけ）。GATE 1 の補足 3（判定の規則をサービスとストアで二重に書かない・トランザクションの中で副作用を起こさない）を満たすため。
+- **チェックポイントは、タスク 7 の 1 つだけ**（スライスの 1 タスク）。RED は層ごとに確かめた（上の「TDD の記録」）。
+- **ストア・サービス・結びつきのテストは、実装の後に初めて実行した**（上のとおり、意図的な誤りで確かめた）。
+- `SlackPostRejectedError` のメッセージは `Slack chat.postMessage rejected` のまま、`chat.update` の拒否にも使った（理由の文字列を含まないので、値の漏れはない。メッセージの文言だけが実際の API と違う）。
+- 表示のやり直し（`decision.redisplay`）のログの outcome は、既存の一覧から `in_progress` を使った（新しい値は足していない）。
+- `notifiedAt` を保存するのは、表示の更新の後（`markNotified`）。表示の更新が済んでも `notifiedAt` の保存が失敗すれば、再試行で表示をもう一度更新する（同じ内容の `chat.update` は何度でも同じ結果）。
+
+### 確かめられなかったこと
+
+- Slack の実機での確認（外部のサービスは呼んでいない）。マージとデプロイの後、`dev` で拒否のボタンを押し、プレビューが要約に替わってボタンが消えること、続けて押しても「拒否済みです」と返ることを確かめる。
+- `chat.update` が、ボタン（actions ブロック）を含む元のメッセージを、ボタンのないブロックで置き換えること（Slack の公式の資料では、`blocks` を渡せば置き換わる。実機では未確認）。
+- 本物の Firestore での同時押し（テストは、トランザクションを 1 つずつ動かす代役で、実際の再試行の動きと同じ結果を確かめた。Firestore の実際の競合の処理は確かめていない）。
+- `dev` の `approval_requests` に残る、`notifiedAt` のない `PENDING` の文書への実際の拒否（テストでは、項目のない文書を拒否できることを確かめた。そのような文書は、承認コードのハッシュ値もない場合は「無効」の返事になる）。
+
+### 次のスライスへの引き継ぎ
+
+- スライス 5 は、`decision-service.ts` の承認の分岐（今は `not_available`）を、`confirmRejection` と同じ形の確定（`examineDecision` を渡す）に置き換える。`PROCESSING` の `send.phase` を足すときも、規則は `decision-examination.ts` の `REPLY_BY_STATUS` だけに足す。
+- `DecisionOutcome` に値を足すときは、ハンドラの 503 の条件（`retryable_error` だけ）を確かめる。
+- `notifiedAt` は、スライス 6 以降の「終わりの状態で、記録か投稿が済んでいない依頼を補う」処理が読む（計画の「送信の状態」）。拒否では `markNotified` が保存する。送信の完了・失敗の知らせも、同じ項目を使う。
+- 承認コードの平文は、ログ・エラー・例外のメッセージ・Firestore に出ない（サービスとストアのテストで、すべての経路のログを調べて固定した）。会社名・ファイル名・メールアドレスもログに出さない。
+- `send_logs` への拒否の記録はスライス 6。それまでの拒否は `send_logs` に残らない（計画の「着手の条件」のとおり）。
+- `decision-reject-flow.test.ts` の import のテスト（`/drive|gmail|googleapis|send|mime/i` に合う import がないこと）は、スライス 5 が送信のタスクの投入を足すと落ちる。そのときに、承認の経路に合わせて書き換える（R1-10）。
+- 承認の経路で `redisplay` を型で除く整理（R1-15）も、スライス 5 で承認の分岐を書き換えるときに行う。
+- `confirmRejection` の歯止め（R1-1）は、`examine` が返す `action` を信じている。スライス 5 で承認の確定を足すときに、`examine` の型を操作ごとに狭めるかを見直す（R2-1）。
+- `confirmRejection` は、`proceed` の `action` が `reject` 以外なら、何も書かずに例外にする。スライス 5 の承認の確定は、別の関数にし、`action` が `approve` の `proceed` だけを書く。
+
+### レビューの指摘の修正（1 回目。R1-1・R1-3〜R1-11）
+
+- R1-1：`proceed` に `action`（操作の種類）を持たせた（`decision-examination.ts`）。`confirmRejection` は、`reject` 以外の `proceed` なら何も書かずに例外にする（文に値は入れない）。先に、承認の `proceed` で文書が `PENDING` のまま変わらず例外になるテストを書き、失敗を確かめた（RED）。
+- R1-3：`decision-service-reject.test.ts` の `retries a document made before the notice field` を消した（`decision-reject-flow.test.ts` の「項目のない文書」の 2 つのテストが実際に確かめている）。
+- R1-4：`decision-reject-flow.test.ts` で、`PENDING` の文書に `reject` と承認用のコードを送ると `invalid` になり、文書も表示も変わらないテストに直した。元の中身（割り込みで `SENT` になった文書は変わらない）は、表に `SENT` がなかったので、別のテストとして残した。
+- R1-5：`decision-service-reject.test.ts` のテスト名を、内容（ストアに渡すのは依頼の ID・押した人・判定だけ）に合わせた。
+- R1-6：`decision-examination.ts` と `decision-store.ts` の JSDoc を、サービスが `examine` として渡す実際の形に合わせ、解決できない `{@link}` をやめた。
+- R1-7：`ConfirmRejectionParams`（JSDoc 付き）を `decision-store.ts` に切り出した。
+- R1-8：`fake-firestore.ts` に `replayTransactions`（トランザクションの関数を 2 回呼び、1 回目の書き込みを捨てる。既定はオフ）と `betweenReplays` を足した。`decision-store.test.ts` で、結果と文書が 1 回分と同じになること、2 回の間に `SENT` へ変わった文書には何も書かないことを確かめた。
+- R1-9：`runTransactionWithTimeout` の JSDoc に、時間切れの後に裏で確定することがあること、再試行で保存済みの状態を読み直す必要があることを書いた。
+- R1-10：上の引き継ぎに足した。
+- R1-11：`ApprovalRequestSchema` の JSDoc に、`approvedBy` は操作を確定した人で、`REJECTED` では拒否した人を指すこと、承認者として読むのは承認が確定した状態のときだけであることを書いた。項目は変えていない。

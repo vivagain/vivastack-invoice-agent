@@ -112,7 +112,20 @@ export async function withTimeout<T>(timeoutMs: number, operation: Promise<T>): 
   }
 }
 
-function runTransactionWithTimeout<T>(
+/**
+ * トランザクションを、制限時間つきで実行する（`decision-store` も使う）。
+ *
+ * 注意：制限時間を超えて例外を返しても、裏のトランザクションは止まらず、その後に確定することがある（待つのをやめるだけで、取り消さない）。
+ * 呼び出し側は、時間切れの後に「書き込みは起きていない」と決めつけず、再試行のときに、保存済みの状態を読み直してから判断すること
+ * （書き込みが済んでいれば、その状態に合う処理に進む）。
+ *
+ * @param db - Firestore。
+ * @param timeoutMs - 制限時間（ミリ秒）。
+ * @param fn - トランザクションの関数（Firestore が複数回呼ぶことがある）。
+ * @returns `fn` の結果。
+ * @throws {Error} 制限時間を超えたとき（書き込みの結果は不明）、または `fn` が投げたとき。
+ */
+export function runTransactionWithTimeout<T>(
   db: Firestore,
   timeoutMs: number,
   fn: (tx: Transaction) => Promise<T>
@@ -338,6 +351,12 @@ export type FileState = z.infer<typeof FileStateSchema>;
  * `approveCodeHash`・`rejectCodeHash`: 承認ボタンと拒否ボタンの承認コード（別々の乱数）の SHA-256。平文は保存しない（Q1 の案 A）。
  *   この項目ができる前に作られた `PENDING` の文書にはないので、契約に合わない文書として扱い、押された操作は「無効」と返す。
  *
+ * `approvedBy`: 操作（承認または拒否）を確定した人。`REJECTED` では、拒否した人を指す（承認した人ではない）。
+ *   承認者として読むのは、承認が確定した状態（`PROCESSING`・`SENT`・`FAILED`・`SEND_UNKNOWN`）のときだけにし、状態を見ずに承認者として扱わない。
+ *
+ * `notifiedAt`: 結果の表示（拒否では、プレビューを「拒否しました」に替えること）が済んだ日時。済んでいなければ `null`。
+ *   この項目ができる前に作られた文書（`dev` の `PENDING`）にはないので、なくても契約に合い、`null` として読む。新しい文書は `null` で作る。
+ *
  * `files[]` は、対象のファイル自身の値と、その請求書の最後の送信の値を分けて持つ（最後の送信は別のファイルのことがある）：
  * - 対象のファイル自身: `fileId`・`fileName`・`webViewLink`・`invoiceKey`・`sha256`（プレビューのときの PDF のハッシュ値）・
  *   `shareStatus`・`shareExpiresAt`（このファイル自身の共有の状態。記録がなければ `PRIVATE`・`null`）。
@@ -354,6 +373,7 @@ export const ApprovalRequestSchema = z.object({
   previewMessageTs: z.string().nullable(),
   requestedBy: z.string(),
   approvedBy: z.string().nullable(),
+  notifiedAt: timestampSchema.nullable().default(null),
   status: z.enum(['POSTING', 'PENDING', 'PROCESSING', 'SENT', 'REJECTED', 'FAILED', 'EXPIRED', 'SEND_UNKNOWN']),
   customer: z.object({
     customerId: z.string(),
@@ -397,7 +417,7 @@ export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 /** {@link ApprovalStore.beginApprovalPosting} に渡す、ストアが状態・時刻を補う前の承認依頼。 */
 export type ApprovalRequestDraft = Omit<
   ApprovalRequest,
-  'status' | 'previewMessageTs' | 'approvedBy' | 'createdAt' | 'expiresAt' | 'updatedAt'
+  'status' | 'previewMessageTs' | 'approvedBy' | 'notifiedAt' | 'createdAt' | 'expiresAt' | 'updatedAt'
 >;
 
 /** 送信履歴の参照と、承認依頼の投稿前後の保存を行うストア。更新はすべて `prepare` 実行リースを検証する。 */
@@ -540,6 +560,7 @@ export function createApprovalStore(
           status: 'POSTING',
           previewMessageTs: null,
           approvedBy: null,
+          notifiedAt: null,
           createdAt: nowTs,
           expiresAt: Timestamp.fromMillis(now.getTime() + APPROVAL_TTL_MS),
           updatedAt: nowTs

@@ -43,11 +43,13 @@ function setup(
 ) {
   const { logger, lines } = createCapturingLogger();
   const getApprovalRequest = vi.fn(typeof lookup === 'function' ? lookup : async () => lookup);
-  const decisionStore: DecisionStore = { getApprovalRequest };
+  // この操作（承認・確定しない拒否）は、状態を書かない。呼ばれたら失敗させる
+  const unexpected = async (): Promise<never> => Promise.reject(new Error('the status must not be written'));
+  const decisionStore: DecisionStore = { getApprovalRequest, confirmRejection: unexpected, markNotified: unexpected };
   const postEphemeral = vi.fn(options.postEphemeral ?? (async (_params: PostEphemeralParams) => {}));
   const service = createDecisionService({
     decisionStore,
-    slackPoster: { postEphemeral },
+    slackPoster: { postEphemeral, updateMessage: unexpected },
     approvers: options.approvers ?? { kind: 'users', userIds: [APPROVER] },
     logger,
     clock: () => options.now ?? BEFORE_EXPIRY
@@ -62,14 +64,12 @@ const found = (patch: Partial<ApprovalRequest>): DecisionLookup => ({
   request: approvalRequest(patch)
 });
 
-describe('everything passes (TC-FR-07-01, TC-FR-07-02)', () => {
-  test.each([
-    ['approve', press()],
-    ['reject', press({ action: 'reject', code: REJECT_CODE })]
-  ])('tells only the person that a %s is not available yet, in the thread of the preview', async (_name, payload) => {
+describe('everything passes (TC-FR-07-01)', () => {
+  // 拒否の確定は decision-service-reject.test.ts。承認の確定はスライス 5
+  test('tells only the person that an approve is not available yet, in the thread of the preview', async () => {
     const s = setup();
 
-    const result = await s.service.handleDecision(payload);
+    const result = await s.service.handleDecision(press());
 
     expect(result).toBe('not_available');
     expect(s.postEphemeral).toHaveBeenCalledExactlyOnceWith({
@@ -299,8 +299,12 @@ describe('the clock', () => {
     const expired = approvalRequest({ expiresAt: Timestamp.fromMillis(Date.now() - 1000) });
     const postEphemeral = vi.fn(async (_params: PostEphemeralParams) => {});
     const service = createDecisionService({
-      decisionStore: { getApprovalRequest: async () => ({ kind: 'found', request: expired }) },
-      slackPoster: { postEphemeral },
+      decisionStore: {
+        getApprovalRequest: async () => ({ kind: 'found', request: expired }),
+        confirmRejection: async () => Promise.reject(new Error('unexpected')),
+        markNotified: async () => Promise.reject(new Error('unexpected'))
+      },
+      slackPoster: { postEphemeral, updateMessage: async () => Promise.reject(new Error('unexpected')) },
       approvers: { kind: 'anyone' },
       logger
     });

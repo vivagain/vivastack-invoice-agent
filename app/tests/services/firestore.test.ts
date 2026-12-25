@@ -450,6 +450,18 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       files: [{ ...DRAFT.files[0], ...filePatch }]
     });
 
+    test('notifiedAt: a document without it (made before the field) is accepted as null; a Timestamp is kept', () => {
+      const { notifiedAt: _none, ...without } = { ...stored({}), notifiedAt: undefined };
+
+      const missing = ApprovalRequestSchema.safeParse(without);
+      const given = ApprovalRequestSchema.safeParse({ ...without, notifiedAt: NOW_TS });
+      const invalid = ApprovalRequestSchema.safeParse({ ...without, notifiedAt: 'yesterday' });
+
+      expect(missing.success && missing.data.notifiedAt).toBeNull();
+      expect(given.success && given.data.notifiedAt).toEqual(NOW_TS);
+      expect(invalid.success).toBe(false);
+    });
+
     test('accepts a correction whose last send was another file, keeping own and last share states apart', () => {
       const parsed = ApprovalRequestSchema.safeParse(
         stored({
@@ -584,6 +596,7 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       status: 'POSTING',
       previewMessageTs: null,
       approvedBy: null,
+      notifiedAt: null,
       targetMonth: '2026-10',
       approveCodeHash: 'a'.repeat(64),
       rejectCodeHash: 'b'.repeat(64),

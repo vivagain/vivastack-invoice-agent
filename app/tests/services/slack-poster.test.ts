@@ -1,4 +1,4 @@
-import { type ChatPostEphemeralArguments, LogLevel } from '@slack/web-api';
+import { type ChatPostEphemeralArguments, type ChatUpdateArguments, LogLevel } from '@slack/web-api';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
   createSafeSlackWebLogger,
@@ -67,7 +67,7 @@ describe('createSlackPoster', () => {
   test('posts thread message via chat.postMessage and returns message ts', async () => {
     const { logger } = createCapturingLogger();
     const postMessage = vi.fn(async () => ({ ok: true, ts: '1700000001.000100' }));
-    const client = { chat: { postMessage, postEphemeral: vi.fn() } };
+    const client = { chat: { postMessage, postEphemeral: vi.fn(), update: vi.fn() } };
     const poster = createSlackPoster({ botToken: 'xoxb-dummy', logger, client });
 
     const res = await poster.postThreadMessage({
@@ -89,7 +89,7 @@ describe('createSlackPoster', () => {
   test('throws SlackPostRejectedError without PII when Slack returns ok: false', async () => {
     const { logger } = createCapturingLogger();
     const postMessage = vi.fn(async () => ({ ok: false, error: 'invalid_blocks for taro@example.com' }));
-    const client = { chat: { postMessage, postEphemeral: vi.fn() } };
+    const client = { chat: { postMessage, postEphemeral: vi.fn(), update: vi.fn() } };
     const poster = createSlackPoster({ botToken: 'xoxb-dummy', logger, client });
 
     let caught: unknown;
@@ -114,7 +114,7 @@ describe('createSlackPoster', () => {
   ])('throws ambiguous non-SlackPostRejectedError when Slack returns %s', async (_label, response) => {
     const { logger } = createCapturingLogger();
     const postMessage = vi.fn(async () => response as { ok?: boolean; ts?: string });
-    const client = { chat: { postMessage, postEphemeral: vi.fn() } };
+    const client = { chat: { postMessage, postEphemeral: vi.fn(), update: vi.fn() } };
     const poster = createSlackPoster({ botToken: 'xoxb-dummy', logger, client });
 
     let caught: unknown;
@@ -145,7 +145,7 @@ describe('postEphemeral', () => {
     createSlackPoster({
       botToken: 'xoxb-dummy',
       logger: createCapturingLogger().logger,
-      client: { chat: { postMessage: vi.fn(), postEphemeral } }
+      client: { chat: { postMessage: vi.fn(), postEphemeral, update: vi.fn() } }
     });
 
   test('posts a message that only the person sees, in the thread', async () => {
@@ -183,6 +183,54 @@ describe('postEphemeral', () => {
   test('throws when ok is not true, which is an unknown result', async () => {
     const caught = await poster(async () => ({}))
       .postEphemeral(params)
+      .catch((e: unknown) => e);
+
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(SlackPostRejectedError);
+  });
+});
+
+describe('updateMessage', () => {
+  const params = {
+    channelId: 'C0000001',
+    ts: '1700000001.000100',
+    text: '請求書送信を拒否しました',
+    blocks: [{ type: 'section', text: { type: 'mrkdwn', text: '*拒否しました*' } }] as const
+  };
+  const poster = (update: SlackWebClientLike['chat']['update']) =>
+    createSlackPoster({
+      botToken: 'xoxb-dummy',
+      logger: createCapturingLogger().logger,
+      client: { chat: { postMessage: vi.fn(), postEphemeral: vi.fn(), update } }
+    });
+
+  test('replaces the text and the blocks of the message with chat.update, so the buttons go away', async () => {
+    const update = vi.fn(async (_args: ChatUpdateArguments) => ({ ok: true }));
+
+    await poster(update).updateMessage(params);
+
+    expect(update).toHaveBeenCalledExactlyOnceWith({
+      channel: 'C0000001',
+      ts: '1700000001.000100',
+      text: '請求書送信を拒否しました',
+      blocks: [{ type: 'section', text: { type: 'mrkdwn', text: '*拒否しました*' } }]
+    });
+  });
+
+  test('throws SlackPostRejectedError without the Slack error text when Slack returns ok: false', async () => {
+    const update = vi.fn(async () => ({ ok: false, error: 'message_not_found taro@example.com' }));
+
+    const caught = await poster(update)
+      .updateMessage(params)
+      .catch((e: unknown) => e);
+
+    expect(caught).toBeInstanceOf(SlackPostRejectedError);
+    expect((caught as Error).message).not.toContain('taro@example.com');
+  });
+
+  test('throws when ok is not true, which is an unknown result', async () => {
+    const caught = await poster(async () => ({}))
+      .updateMessage(params)
       .catch((e: unknown) => e);
 
     expect(caught).toBeInstanceOf(Error);
