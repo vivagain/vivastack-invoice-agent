@@ -489,12 +489,13 @@ run "dev_receiver_service_settings" {
 
   assert {
     condition = (
-      google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].http_get[0].path == "/health"
-      && google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].period_seconds == 1
-      && google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].timeout_seconds == 1
-      && google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].failure_threshold == 60
+      length(google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].tcp_socket) == 1
+      && length(google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].http_get) == 0
+      && google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].period_seconds == 240
+      && google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].timeout_seconds == 240
+      && google_cloud_run_v2_service.receiver.template[0].containers[0].startup_probe[0].failure_threshold == 1
     )
-    error_message = "The receiver must be checked on /health every second, so that a started container gets traffic without waiting."
+    error_message = "The receiver must use the TCP check of Cloud Run's default, because a check once per second can add up to 1 s to a cold start."
   }
 
   # The first apply runs a sample image, which cannot take the receiver's arguments. deploy.yml sets them.
