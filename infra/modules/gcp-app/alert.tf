@@ -20,6 +20,13 @@ locals {
     "AND httpRequest.requestUrl:\"/internal/\"",
     "AND httpRequest.userAgent:\"Google-Cloud-Tasks\"",
     "AND (httpRequest.status<200 OR httpRequest.status>=300))",
+    # An attempt of the queue that did not end with OK, from the log of Cloud Tasks itself. It also shows a task
+    # that never reached the app (no connection, or no instance in time), which leaves no log of the app.
+    # The field must exist: NOT alone would match every other entry of the queue.
+    "OR (resource.type=\"cloud_tasks_queue\"",
+    "AND resource.labels.queue_id=\"${google_cloud_tasks_queue.app.name}\"",
+    "AND jsonPayload.attemptResponseLog.status:*",
+    "AND NOT jsonPayload.attemptResponseLog.status=\"OK\")",
   ])
 }
 
@@ -59,9 +66,9 @@ resource "google_monitoring_alert_policy" "failures" {
     mime_type = "text/markdown"
     subject   = "${local.name_prefix}: 請求書の依頼の処理に失敗した可能性があります"
     content   = <<-EOT
-      本体（`${google_cloud_run_v2_service.app.name}`）か受け口（`${google_cloud_run_v2_service.receiver.name}`）がエラーを記録したか、Cloud Tasks から本体への依頼が受け付けられませんでした。Cloud Tasks の再試行で、後から成功していることもあります。
+      本体（`${google_cloud_run_v2_service.app.name}`）か受け口（`${google_cloud_run_v2_service.receiver.name}`）がエラーを記録したか、Cloud Tasks から本体への依頼が届かなかったか、受け付けられませんでした。Cloud Tasks の再試行で、後から成功していることもあります。
 
-      **確かめ方**：Cloud Logging で、前の通知の時刻から今までの、両方のサービスの `severity>=ERROR` と、本体の `/internal/` への 2xx 以外のリクエストを見ます。通知は 30 分に 1 回、1 日 20 件までなので、間に起きた別の失敗は通知されません。ログに依頼文は出ません。
+      **確かめ方**：Cloud Logging で、前の通知の時刻から今までの、両方のサービスの `severity>=ERROR` と、本体の `/internal/` への 2xx 以外のリクエストと、キュー（`resource.type="cloud_tasks_queue"`）の `attemptResponseLog.status` が `OK` でないログを見ます。通知は 30 分に 1 回、1 日 20 件までなので、間に起きた別の失敗は通知されません。両方のサービスのログに依頼文は出ません。
 
       **再開の方法**：依頼した人が、Slack でもう一度メンションします（新しい依頼になります）。Cloud Tasks の再試行が尽きた依頼は、自動では再開しません。
     EOT

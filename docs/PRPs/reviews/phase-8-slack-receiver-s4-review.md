@@ -1,6 +1,6 @@
 # レビュー記録: Slack の受け口の分離（phase 8）スライス 4
 
-- 計画: docs/PRPs/plans/phase-8-slack-receiver.plan.md
+- 計画: docs/PRPs/plans/completed/phase-8-slack-receiver.plan.md
 - レポート: docs/PRPs/reports/phase-8-slack-receiver-report.md
 - ブランチ: feat/phase-8-s4
 - スライス: 4 / 6

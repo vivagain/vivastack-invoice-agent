@@ -178,10 +178,10 @@ variable "alert_notification_channel" {
 }
 
 variable "keep_warm_schedule" {
-  description = "Cron schedule (Asia/Tokyo) of the calls that keep the service from stopping. Null turns them off."
+  description = "Cron schedule (Asia/Tokyo) of the calls that keep the app from stopping, such as \"*/10 8-19 * * 1-5\". Null (the default) creates no job."
   type        = string
   nullable    = true
-  default     = "*/10 8-19 * * 1-5"
+  default     = null
 
   validation {
     condition     = var.keep_warm_schedule == null || can(regex("^[0-9*/,-]+( [0-9*/,-]+){4}$", var.keep_warm_schedule))
