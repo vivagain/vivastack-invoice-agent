@@ -373,6 +373,14 @@ Slack アプリの設定は `slack/manifest.dev.yaml` で管理する。`prod` �
 3. Signing Secret・トークンは、記録しない。
 4. 確かめること：「Your Apps」に `viva-worker-dev` がある。
 
+**Request URL（Slack の向き先）を変えるとき**：`dev` の向き先は、受け口（`vivastack-invoice-dev-slack`）の `/slack/events` である（Phase 8 のスライス 4 で、本体から変えた）。
+
+1. 保存の直前に、新しい向き先の `/health` を呼んで起動しておく。保存のとき、Slack が検証のリクエスト（`url_verification`）を送り、3 秒以内の応答を求めるため。
+2. **[人]** 「Your Apps」→ `viva-worker-dev` →「Event Subscriptions」の Request URL を変え、「Verified」を確かめて「Save Changes」を押す。
+3. `slack/manifest.dev.yaml` の `request_url` を同じ値にする。テスト用の依頼を 1 件投稿し、プレビューが出ることを確かめる。
+
+**本体に戻すとき**（受け口の障害など）：上の手順で、`https://vivastack-invoice-dev-app-1089256227774.asia-northeast1.run.app/slack/events` に戻す。Phase 8 のスライス 5（本体から `/slack/events` を外す）をデプロイするまでの間だけ使える。
+
 ## 8. アプリのインフラを `dev` に適用する（[承認]）
 
 `infra/modules/gcp-app/` が、`dev` と `prod` に共通のモジュールである。`infra/envs/dev/` がその呼び出しと state の場所（`app/`）を持つ。state は bootstrap（`bootstrap/`）と同じバケットに置き、prefix で分ける。
@@ -824,6 +832,7 @@ Terraform は、イメージと `gcloud` が書く項目の差分を無視する
 - 2 つのサービスは、同じ commit のイメージで更新される。`deploy` のジョブだけを再実行すると、本体 → 受け口の順に、2 つが同じ版にそろう（途中で止まっていた場合の復旧にも使える）。前の版に戻す再実行は本体を先に替えるので、受け口のペイロードが前の版と違うときは、その数分間の依頼を、前の本体が捨てることがある（`prepare.invalid_payload` の警告。再メンションで直る）。ペイロードを変えた版から戻すときは、上の順番（受け口 → 本体）を、PR で 1 つずつデプロイして守る。
 - 再実行（前の版に戻す）は応急処置である。前に成功した実行を開き、**`deploy` のジョブだけ**を再実行する。Actions の画面の「Re-run jobs」から `deploy` を選ぶか、`gh run rerun --job <job の ID>` を使う。ID は `gh run view <実行の ID> --json jobs --jq '.jobs[] | {name, databaseId}'` で得る `deploy` の `databaseId` である（ブラウザーの URL にある番号では 404 になる）。`check` は動かない。「Re-run all jobs」（すべてのジョブの再実行）だと `check` も動くので使わない。元の実行から 30 日以内だけできる。`deploy.yml` は、元の実行のときの版が使われる。**ジョブだけの再実行で、前の版に戻ることは、実機では未確認である。** main と稼働中の版が違うままになるので、戻した後に、続けて revert か修正の PR を出す。トラフィックや版を `gcloud` で手で変えない。
 - **スライス 3（本体が `…-intake` を受ける版）のマージより前の実行は、再実行しない。** その実行の `deploy.yml` は、本体だけを、`…-intake` を知らない版に戻す。Slack の向き先を受け口に替えた後は、受け口の依頼がすべて 403 になる。
+- **本体の `…-intake` の許可（スライス 3）を revert するときは、先に Slack の向き先を本体に戻す**（7 の「本体に戻すとき」）。逆の順にすると、受け口は Slack に 200 を返すのに、本体が依頼をすべて 403 で断る。
 - ワークフローのファイル名を変えると、認証を通らなくなる（GCP の条件がファイル名を見ている）。
 
 ### `prod`（Phase 7 から）
