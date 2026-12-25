@@ -63,7 +63,7 @@ resource "google_cloud_run_v2_service" "receiver" {
         value = google_cloud_tasks_queue.app.name
       }
 
-      # The intake account, not the tasks account: the app lets it call /internal/tasks/prepare only.
+      # The intake account, not the tasks account: the app lets it call /internal/tasks/prepare and /internal/tasks/decision only.
       env {
         name  = "TASKS_INVOKER_SA_EMAIL"
         value = google_service_account.intake.email

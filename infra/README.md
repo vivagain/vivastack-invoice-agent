@@ -352,11 +352,12 @@ node --env-file="$E" scripts/phase-1/gmail-draft-check.js refresh
 node --env-file="$E" scripts/phase-1/gmail-draft-check.js revoke   # 了承を得てから
 ```
 
-- **途中でやめるときも `revoke` を実行する。** 使わなくなったクライアントは、コンソールで消す。
+- **Phase 5 では、先に `revoke` しない。**`revoke` は、そのプロジェクトのすべてのトークン（`dev` のアプリのトークンを含む）を無効にする（計画の Q5 の表）。V-13・V-15 は、計画の Q5 の順（V-15 は受入の最後）で行う。
+- 上の Phase 5 の場合を除き、**途中でやめるときも `revoke` を実行する。** 使わなくなったクライアントは、コンソールで消す。
 - 送信元の Gmail のパスワードを、V-13 の確認まで変えない（Gmail のスコープを含むトークンは無効になる）。
-- Phase 5 の着手のときの認可のやり直しは、`revoke` の後に行う。先にやり直していたら、`revoke` の後に新しいトークンが使えるかを確かめ、使えなければもう一度認可する。
+- 認可のやり直しは、`revoke` の後に行う（V-15 の後）。先にやり直していたら、`revoke` の後に新しいトークンが使えるかを確かめ、使えなければもう一度認可する。
 - **`refresh`（V-13）が `invalid_grant` なら**、公開状態を見直す（計画の T8 の案 B への切り替えは、ユーザーが決める）。`revoke` の後の更新が `invalid_grant` になるのは、正常な結果である。
-- トークンのファイルがあるときは、`authorize` は拒否される。先に `revoke` で失効させてから認可し直す。ファイルが壊れていて `revoke` できないときは、Google アカウントの「サードパーティ製のアプリとサービス」からこのアプリを消し、ファイルを手で消す。
+- トークンのファイルがあるときは、`authorize` は拒否される。先に `revoke` で失効させてから認可し直す（Phase 5 では V-15 の後）。ファイルが壊れていて `revoke` できないときは、Google アカウントの「サードパーティ製のアプリとサービス」からこのアプリを消し、ファイルを手で消す。
 - 期限つきのトークンが返ったとき（`refresh_token_expires_in`）は、保存されず失効する。公開ステータスが「本番環境」かを確かめる。
 - クライアントのファイルは、Phase 5 の着手のときに使うので残す。
 
@@ -409,14 +410,14 @@ Cloud Run のサービスは 2 つある。本体（`vivastack-invoice-<env>-app
 cd infra/envs/dev
 terraform init -input=false -lockfile=readonly
 
-# 1 回目 [承認]：API 11 件と秘密の値の入れ物 8 件（19 件の追加だけ）
+# 1 回目 [承認]：API 11 件と秘密の値の入れ物 9 件（20 件の追加だけ）
 terraform plan -input=false -out=app.tfplan \
   -target='module.app.google_secret_manager_secret.this'
 terraform apply -input=false app.tfplan
 
 # （9 の [人] の手順で、版 1 を入れる）
 
-# 2 回目 [承認]：残り（35 件の追加だけ。受け口のサービスと 2 つのアカウント、警告を含む）
+# 2 回目 [承認]：残り（37 件の追加だけ。受け口のサービスと 2 つのアカウント、送信のキューと投入の権限、警告を含む）
 terraform plan -input=false -out=app.tfplan
 terraform apply -input=false app.tfplan
 rm -f app.tfplan
@@ -615,9 +616,10 @@ gcloud run services describe vivastack-invoice-dev-app \
        https://logging.googleapis.com/v2/entries:write \
        -d '{"entries":[{"logName":"projects/vivastack-invoice-dev-518512/logs/alert-test","severity":"ERROR","textPayload":"alert test, not a real failure","resource":{"type":"cloud_run_revision","labels":{"project_id":"vivastack-invoice-dev-518512","service_name":"vivastack-invoice-dev-slack","location":"asia-northeast1","revision_name":"alert-test","configuration_name":"vivastack-invoice-dev-slack"}}}]}'
      ```
-   - 3 つ目の組（キューのログ。Cloud Tasks が本体に届けられなかった依頼も見つける）：届かない URL へのタスクをキューに 1 件入れる。本文もトークンもなく、`.invalid` は実在しない名前なので、外にも本体にも届かない。`OK` でない `status` がログに出るのを待ってから、再試行が続かないようタスクを消す（消し忘れても、5 回・20 分で止まる）。
+   - 3 つ目の組（キューのログ。Cloud Tasks が本体に届けられなかった依頼も見つける）：届かない URL へのタスクをキューに 1 件入れる。本文もトークンもなく、`.invalid` は実在しない名前なので、外にも本体にも届かない。`OK` でない `status` がログに出るのを待ってから、再試行が続かないようタスクを消す。消し忘れても止まる：今のキュー（`…-app`）は約 20 分、送信のキュー（`…-send`）は最長で約 40 分で止まる（回数と期間の両方の上限に達するまで続く。5 回以上。間隔は 60・120・240・300 秒）。**キューは 2 つあるので、この組は両方で 1 回ずつ試す**（`Q` を変える。通知は 30 分に 1 回までなので、2 回目は 30 分以上あける）。
 
      ```bash
+     # 今のキュー：Q=vivastack-invoice-dev-app、送信のキュー：Q=vivastack-invoice-dev-send
      P=vivastack-invoice-dev-518512 Q=vivastack-invoice-dev-app TASK=alert-test-$(date +%Y%m%d%H%M%S)
      gcloud tasks create-http-task "$TASK" --queue "$Q" --location asia-northeast1 --project "$P" \
        --url https://alert-test.invalid/ --method POST
@@ -638,7 +640,7 @@ gcloud run services describe vivastack-invoice-dev-app \
 
 4. アドレスを変えるときは、新しい通知先を作って ID を差し替え、適用してから、古い通知先を消す。
 
-通知が届いたときの確かめ方と再開の方法は、警告の説明文（`alert.tf` の `documentation`）に書いてある。再開の方法は、依頼した人が Slack でもう一度メンションすること。
+通知が届いたときの確かめ方と再開の方法は、警告の説明文（`alert.tf` の `documentation`）に書いてある。再開の方法は、依頼した人が Slack でもう一度メンションすること。**ただし、送信のキューか `/internal/tasks/decision`・`/internal/tasks/send` の失敗のときは、もう一度メンションしない。**待ってから、12 の「途中で止まった送信の片付け」を見る。
 
 ## 9. 秘密の値を入れる（[人]）
 
@@ -651,6 +653,7 @@ gcloud run services describe vivastack-invoice-dev-app \
 | `gemini-api-key` | Gemini の API キー（課金有効プロジェクト） | Phase 4 の 2 段階適用の途中 | する（Phase 4 で結線。版の番号で指定） |
 | `drive-invoice-folder-id`・`spreadsheet-id` | 請求書 PDF の親 Drive フォルダ ID と管理スプレッドシート ID | Phase 4 の 2 段階適用の途中 | する（Phase 4 で結線。版の番号で指定） |
 | `gmail-oauth-client`・`gmail-refresh-token` | OAuth のクライアントと、認可をやり直したトークン | T13（2026-12-31 以降）の後、Phase 5 の着手のとき | まだしない（Phase 5 で結線） |
+| `mail-signature` | メールの署名（氏名と電話番号を含むので、Terraform の変数にしない） | Phase 5 のスライス 7 | まだしない（入れ物だけ。値と結線はスライス 7） |
 
 ### 9-1. 許可する宛先の入力（Phase 3）
 
@@ -815,6 +818,18 @@ done
 
 `prod`（`infra/envs/prod/main.tf`）では、`allowed_recipients_version` と Phase 4 の各 `*_version` に既定値がない。`prod.tfvars` に必ず指定する（`allowed_recipients_version` は `null` か版番号のどちらか）。失敗の警告の通知先 `alert_notification_channel`（8-(f) で作った ID）も既定値がなく、同じく `prod.tfvars` に書く。書かないと `plan` が止まる。
 
+### 9-4. `customers` のタブを保護する（[人]。Phase 5 のスライス 6 の着手まで）
+
+Sheets の権限はファイル単位なので、サービスアカウントを編集者にしたままでは、顧客マスタ（`customers`）を書き換えられる。`customers` のタブだけ、サービスアカウントが編集できない保護範囲にする。`send_logs` のタブは保護しない（追記するため）。ブラウザーで、スプレッドシートのオーナーのアカウントで行う。
+
+1. スプレッドシートを開き、下の `customers` のタブを右クリックして「シートを保護」を選ぶ。
+2. 右に出る「保護されているシートと範囲」で「シートを保護」を押す。
+3. 「権限を設定」を押し、「この範囲を編集できるユーザーを制限する」を選ぶ。
+4. 編集できる人を「自分のみ」にする。**「この範囲を編集するときに警告を表示する」は選ばない。**警告だけだと、サービスアカウントは書き換えられる。
+5. 「完了」を押す。サービスアカウントのアドレスが、編集できる人の一覧に出ていないことを確かめる。
+
+確かめ方：保護した後で、`dev` の Slack チャンネルでテスト用の取引先を `@viva-worker` に依頼し、プレビューが 1 件出ること（保護しても、顧客マスタを読めること）。書き込みができないことは、スライス 6 のコードが入った後に、`send_logs` への追記だけが成功することで確かめる。スプレッドシートの ID は、git・文書・レポートに書かない。
+
 ## 10. デプロイ
 
 `app/` を変える PR を main にマージすると、`.github/workflows/deploy-dev.yml` が動く。文書・infra・フック・ワークフローだけの変更では動かない（イメージの中身は `app/` だけで決まるため）。`deploy.yml`・`deploy-dev.yml` を変えたときは、マージの後に手動実行（`gh workflow run deploy-dev.yml --ref main`）で確かめる。流れは次のとおり。
@@ -841,6 +856,7 @@ Terraform は、イメージと `gcloud` が書く項目の差分を無視する
 ### 進め方
 
 - **先に infra をマージして適用し、後でコードをマージする。** 新しい必須の設定を読むコードの PR に、infra の変更を混ぜない。新しい版は起動に失敗し、前の版が応答し続けるだけだが、デプロイは失敗する。
+- **設定を読むコードを戻すときは、コード → infra の順にする。** 逆にすると、必須の環境変数がなくなり、本体の新しい版が起動しない。
 - **`app/` を変える PR をマージした人が、`deploy-dev.yml` の成功まで見届ける。** 失敗したときの状態と対応は次の表。
 
 | 失敗した場所 | 応答している版 | 残るもの | 対応 |
@@ -870,3 +886,85 @@ gh workflow run deploy-prod.yml --ref v1.0.0 -f confirm=prod
 ```
 
 デプロイのジョブは、環境ごとに 1 つずつ動く（`deploy.yml` の `concurrency`）。2 つのタグで実行すると、後のものは待ち、待ち始めた順にデプロイされる。最後にデプロイされた版が残るので、古いタグを後から実行しない。
+
+## 11. 送信の緊急停止（[承認]）
+
+誤った宛先に送りそうなとき、公開したままのリンクが見つかったとき、トークンが漏れたかもしれないときの手順。**①〜④の順に行い、再開（④）は最後にする。**
+
+Gmail と公開と送信は、まだ実装していない（Phase 5 のスライス 8 以降）。「スライス 8 以降」「スライス 9 以降」と印のある項目は、実装した名前（Secret Manager の入れ物・Drive の操作・`approval_requests` の項目）と突き合わせてから使う。スライス 8 より前は、①と④だけでよい。
+
+`P` と `Q` は、手順のたびに入れる。`dev` の値は次のとおり。
+
+```bash
+P=vivastack-invoice-dev-518512 Q=vivastack-invoice-dev-send
+```
+
+**① 送信のキューを止める。**
+
+```bash
+gcloud tasks queues pause "$Q" --location asia-northeast1 --project "$P"
+gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --format='value(state)'   # PAUSED
+```
+
+- 実行中の 1 件は止まらない。Cloud Run のログで、その依頼が終わったかを確かめる。
+- 待っているタスクは、消えずに残る。
+- 手で止めたら、**すぐ Terraform に同じ状態を反映する。** `infra/modules/gcp-app/main.tf` の `google_cloud_tasks_queue.send` に `desired_state = "PAUSED"` を足す infra の PR を出し、8-(c) の手順で適用する。反映するまでは、ほかの適用が、黙って再開させる見込みである（実機では未確認）。
+- `desired_state = "PAUSED"` を入れる PR では、`infra/modules/gcp-app/tests/module.tftest.hcl` の `dev_send_queue` の検査（`PAUSED` でないこと）が落ちる。**同じ PR で、その検査の `!= "PAUSED"` を `== "PAUSED"` に変える（消さない）。**④で `RUNNING` に戻す PR で、`!=` に戻す。
+- 止めている間は、タスクが実行されず、失敗も起きないので、失敗の警告は鳴らない。
+- **承認ボタンは、送信のキューを止めても押せる。**押されると、`PROCESSING` の依頼とタスクが増える。承認も止めたいときは、今のキュー（`Q=vivastack-invoice-dev-app`、`google_cloud_tasks_queue.app`）も、同じ方法（`pause`・Terraform への反映・④の再開）で止める。プレビューも止まる。
+
+**② Gmail の失効（スライス 8 以降）。** 送信元の Google アカウントの「サードパーティ製のアプリとサービス」から、このアプリを消す。以降の下書きと送信は、認証切れで失敗する。
+
+- 失効は、すぐ効くとは限らない。得てあるアクセストークンは、しばらく使えることがある。**すぐ止めるのは①である。**実行中の依頼が終わり、失効が効いたこと（6-4 の `refresh` が `invalid_grant` になる）を確かめるまで、④に進まない。
+- ②を行ったら、④の再開の前に、認可のやり直しが要る。Google 側ではもう失効しているので、`revoke` は要らない。手元のトークンのファイルを手で消し（あると `authorize` が拒否される）、6-2 で認可し、新しい版を入れて適用する。6-4 の「V-15 の後」の条件は、この場合は当てはめない。
+- V-13（7 日を過ぎたトークンの確認）の前に②を行うと、確認に使うトークンも切れるので、新しいトークンで 8 日を数え直す。
+- Secret Manager の版を無効にするだけでは止まらない。動いているインスタンスは、起動時に読んだ値を持っているため。
+- 漏えいの疑いがあるときは、OAuth のクライアントのシークレットも作り直す（[人]。Google Cloud の「API とサービス」の「認証情報」）。
+
+**③ 公開の総点検（スライス 9 以降）。** ②では、公開したリンクは止まらない。次の両方を行う。
+
+1. Firestore の `file_states`（`file_states/{driveFileId}` の独立したコレクション。`approval_requests` の項目ではない）で、`shareStatus` が `REVOKE_FAILED` の文書と、止めたい送信の `PUBLIC` の文書を探す。
+2. Drive の請求書のフォルダで、「リンクを知っている全員」で共有されているファイルを探し、共有を解除する。人が共有したものも含めて、持ち主に確かめてから解除する。
+
+**④ 再開の確認（最後の項目）。**
+
+1. 待っているタスクを見て、送りたくないものを消す。
+
+   ```bash
+   gcloud tasks list --queue "$Q" --location asia-northeast1 --project "$P" --format='value(name)'
+   gcloud tasks delete <タスクの名前の最後の部分> --queue "$Q" --location asia-northeast1 --project "$P" --quiet
+   ```
+
+   止めた後に積まれた分も、この一覧に出る。タスクを消した依頼は、12 の手順で片付ける（`PROCESSING` のまま残るため）。
+2. 原因が直ったことを確かめる。②を行ったときは、実行中の依頼が終わり、失効が効いたことも確かめ、認可のやり直し・新しい版・適用を済ませる。
+3. Terraform で `desired_state = "RUNNING"` に書き換え、適用する。**行を消すだけにしない**（消したときに、再開されるかを確かめていないため）。`plan` で `PAUSED` から `RUNNING` への変更が出ることを確かめる。同じ PR で、`module.tftest.hcl` の `dev_send_queue` の検査を元に戻す。今のキューも止めたときは、それも同じ手順で再開する。
+4. `gcloud tasks queues describe`（①の 2 行目）が `RUNNING` を返すこと（今のキューも止めたときは、両方）。止めたままにしない。
+5. 再開しても、`send.startedAt` から 45 分を過ぎた依頼は、送られずに `FAILED` になる（スライス 5 以降）。
+
+`dev` で、止める → 再開を 1 回試す（Phase 5 のスライス 12）。
+
+## 12. 途中で止まった送信の片付け
+
+**Phase 5 のスライス 5〜8 の間に起こる場合だけを書いている。**この間は、公開も送信も起きないので、残るのは `PROCESSING` の依頼とロックだけである（スライス 8 では、下書きも残る）。公開が絡む場合はスライス 9、送信が絡む場合はスライス 10 が、実装した名前で書き足す。項目の名前は、スライス 5 を実装した後に、実際の名前と突き合わせて直す。
+
+**探し方：** `approval_requests` で、`status` が `PROCESSING` で、`send.startedAt` が 45 分より前の依頼。
+
+**始めてよい条件（すべて満たすとき）：**
+
+- `approval_requests/<依頼の ID>` の `send.startedAt` から 45 分以上たっている。
+- `send.leaseUntil` が過ぎている。
+- 送信のキューに、`send-<依頼の ID>` のタスクがない。
+
+  ```bash
+  gcloud tasks list --queue vivastack-invoice-dev-send --location asia-northeast1 --project vivastack-invoice-dev-518512 --format='value(name)'
+  ```
+
+急ぐときに省けるのは、45 分だけである。タスクがないことと、`send.leaseUntil` が過ぎていることは省けない。タスクがあれば先に消し（11 の④の 1）、`leaseUntil` が過ぎるのを待つ。
+
+**直し方：**
+
+1. （スライス 8 以降）その依頼の下書きを、送信元の Gmail で消す。`send.draftId` の下書きである。消す前に、送られていないことを「送信済み」で確かめる。
+2. 依頼の `status` を `FAILED` にする。
+3. その依頼が持つロックだけを消す（`invoice_locks` で、持ち主がその依頼のもの。請求書のキーの `key_…` と、ファイルの `file_…`）。ほかの依頼のロックは消さない。
+
+**原則：** 下書き → 共有 → Firestore の順に片付ける。Firestore を手で直すのは、`dev` でも、先にユーザーの了承を得てから行う。直した後は、その依頼のスレッドに「送信されずに終わった」と書く（プレビューの表示は変わらないため）。同じ請求書は、もう一度メンションして、新しい依頼として始める。

@@ -148,6 +148,7 @@ run "dev_service_settings" {
       ALLOWED_CHANNEL_ID     = "C0123456789"
       APP_ENV                = "dev"
       APPROVER_USER_IDS      = "*"
+      CLOUD_TASKS_SEND_QUEUE = "vivastack-invoice-dev-send"
       FIRESTORE_DATABASE_ID  = "vivastack-invoice-dev-db"
       GCP_PROJECT_ID         = "vivastack-invoice-dev-000000"
       GCP_REGION             = "asia-northeast1"
@@ -158,7 +159,7 @@ run "dev_service_settings" {
       TASKS_INTAKE_SA_EMAIL  = "intake@p.iam.gserviceaccount.com"
       TASKS_INVOKER_SA_EMAIL = "tasks@p.iam.gserviceaccount.com"
     }
-    error_message = "The service must receive the settings that the app requires at startup."
+    error_message = "The service must receive the settings that the app requires at startup, and the name of the send queue."
   }
 
   assert {
@@ -204,8 +205,8 @@ run "dev_service_settings" {
       "gemini-api-key",
       "slack-bot-token",
       "spreadsheet-id",
-    ] && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-oauth-client") && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-refresh-token")
-    error_message = "The app must read only the 5 secrets that it uses. The signing secret belongs to the receiver, and gmail-* is not used yet."
+    ] && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-oauth-client") && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-refresh-token") && !contains(keys(google_secret_manager_secret_iam_member.app), "mail-signature")
+    error_message = "The app must read only the 5 secrets that it uses. The signing secret belongs to the receiver, and gmail-* and mail-signature are not used yet."
   }
 
   assert {
@@ -215,11 +216,12 @@ run "dev_service_settings" {
       "gemini-api-key",
       "gmail-oauth-client",
       "gmail-refresh-token",
+      "mail-signature",
       "slack-bot-token",
       "slack-signing-secret",
       "spreadsheet-id",
     ]
-    error_message = "All 8 secret containers must exist."
+    error_message = "All 9 secret containers must exist. The signature has a container only: the app does not read it before slice 7."
   }
 
   assert {
@@ -286,6 +288,47 @@ run "dev_service_settings" {
   assert {
     condition     = google_cloud_tasks_queue.app.stackdriver_logging_config[0].sampling_ratio == 1
     error_message = "Every attempt must be logged. The alert finds the tasks that never reached the app in this log."
+  }
+}
+
+# The send queue holds one task per approved request, one at a time. The numbers come from "排他と再試行の計算" of the
+# plan of Phase 5: a task is tried until both limits are reached, and the last attempt ends within about 40 minutes.
+run "dev_send_queue" {
+  assert {
+    condition     = google_cloud_tasks_queue.send.name == "vivastack-invoice-dev-send" && google_cloud_tasks_queue.send.location == "asia-northeast1"
+    error_message = "The send queue must be named vivastack-invoice-<env>-send, in the region of the app."
+  }
+
+  assert {
+    condition = (
+      google_cloud_tasks_queue.send.retry_config[0].max_attempts == 5
+      && google_cloud_tasks_queue.send.retry_config[0].max_retry_duration == "1800s"
+      && google_cloud_tasks_queue.send.retry_config[0].min_backoff == "60s"
+      && google_cloud_tasks_queue.send.retry_config[0].max_backoff == "300s"
+      && google_cloud_tasks_queue.send.retry_config[0].max_doublings == 4
+    )
+    error_message = "The send queue must keep trying until 5 attempts and 30 minutes are both reached, 60 s to 300 s apart, so that the lock of a dead attempt (330 s) has expired by the 4th run (the third retry, 420 s after the first)."
+  }
+
+  assert {
+    condition     = google_cloud_tasks_queue.send.rate_limits[0].max_concurrent_dispatches == 1
+    error_message = "The send queue must run one task at a time."
+  }
+
+  assert {
+    condition     = google_cloud_tasks_queue.send.stackdriver_logging_config[0].sampling_ratio == 1
+    error_message = "Every attempt must be logged. The alert finds the tasks that never reached the app in this log."
+  }
+
+  assert {
+    condition     = google_cloud_tasks_queue.send.desired_state != "PAUSED"
+    error_message = "The send queue must not be PAUSED in the merged code. Null and RUNNING pass. The PR that pauses it in an emergency changes this check too (infra/README.md 11)."
+  }
+
+  # The app queue keeps its own limits: a revoke batch relies on its 20 minutes.
+  assert {
+    condition     = google_cloud_tasks_queue.app.retry_config[0].max_retry_duration == "1200s" && google_cloud_tasks_queue.send.name != google_cloud_tasks_queue.app.name
+    error_message = "The send queue must be a separate queue from the one that the receiver adds tasks to."
   }
 }
 
@@ -543,6 +586,33 @@ run "dev_receiver_roles" {
   }
 }
 
+# The two Cloud Tasks grants that are allowed: the receiver adds to the app queue, the app adds to the send queue.
+# These checks pin what each grant says. They cannot see a third grant that someone adds (a test reads only the
+# resources named here), so the CI step "Cloud Tasks roles are only the two that are allowed" counts the
+# declarations of Cloud Tasks roles in infra/ and fails on any other.
+run "dev_send_enqueuer" {
+  assert {
+    condition = (
+      google_cloud_tasks_queue_iam_member.app_send_enqueuer.name == google_cloud_tasks_queue.send.name
+      && google_cloud_tasks_queue_iam_member.app_send_enqueuer.name == "vivastack-invoice-dev-send"
+      && google_cloud_tasks_queue_iam_member.app_send_enqueuer.location == "asia-northeast1"
+      && google_cloud_tasks_queue_iam_member.app_send_enqueuer.role == "roles/cloudtasks.enqueuer"
+      && google_cloud_tasks_queue_iam_member.app_send_enqueuer.member == "serviceAccount:app@p.iam.gserviceaccount.com"
+    )
+    error_message = "The app account must add tasks to the send queue, and to no other queue."
+  }
+
+  assert {
+    condition     = google_cloud_tasks_queue_iam_member.slack_enqueuer.name == "vivastack-invoice-dev-app"
+    error_message = "The receiver account must add tasks to the app queue only, never to the send queue."
+  }
+
+  assert {
+    condition     = google_project_iam_member.app_firestore.role == "roles/datastore.user"
+    error_message = "The project-wide role of the app must stay the Firestore role: an enqueuer role on the project would reach every queue."
+  }
+}
+
 run "dev_deploy_account_reaches_only_the_services" {
   assert {
     condition = (
@@ -593,11 +663,11 @@ run "dev_alert_policy" {
       "AND httpRequest.userAgent:\"Google-Cloud-Tasks\"",
       "AND (httpRequest.status<200 OR httpRequest.status>=300))",
       "OR (resource.type=\"cloud_tasks_queue\"",
-      "AND resource.labels.queue_id=\"vivastack-invoice-dev-app\"",
+      "AND (resource.labels.queue_id=\"vivastack-invoice-dev-app\" OR resource.labels.queue_id=\"vivastack-invoice-dev-send\")",
       "AND jsonPayload.attemptResponseLog.status:*",
       "AND NOT jsonPayload.attemptResponseLog.status=\"OK\")",
     ])
-    error_message = "The filter must match ERROR logs of both services, non-2xx answers of /internal/ to Cloud Tasks, and attempts of the queue that did not end with OK. Signature rejections (401 from other callers) must not match."
+    error_message = "The filter must match ERROR logs of both services, non-2xx answers of /internal/ to Cloud Tasks, and attempts of the app queue and the send queue that did not end with OK. Signature rejections (401 from other callers) must not match."
   }
 
   assert {
@@ -609,7 +679,9 @@ run "dev_alert_policy" {
     error_message = "The alert must be enabled and notify the channel that the variable names."
   }
 
-  # A task is tried up to 5 times within about 20 minutes. Without a limit, each try notifies again.
+  # A task of the app queue is tried 5 times or more, until both limits are reached (within about 20 minutes), and
+  # one of the send queue likewise within about 40 minutes (so it can notify twice). Without a limit, each try
+  # notifies again.
   assert {
     condition = (
       length(google_monitoring_alert_policy.failures.alert_strategy) == 1
@@ -627,6 +699,33 @@ run "dev_alert_policy" {
       && !strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "gmail")
     )
     error_message = "The notice must say how to start again (mention again) and the notification limits, and must carry no address."
+  }
+
+  # Mentioning again is wrong for a failed send: it can overlap a request that is still running, or send again
+  # what was already sent. The notice sends the reader to the cleanup first.
+  assert {
+    condition = (
+      strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "/internal/tasks/send")
+      && strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "/internal/tasks/decision")
+      && strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "約 40 分")
+      && strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "PAUSED")
+      && strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "途中で止まった送信の片付け")
+      && strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "infra/README.md")
+    )
+    error_message = "The notice must name the send queue and the tasks, say to wait about 40 minutes, to check that the queue is not PAUSED, and where the cleanup is."
+  }
+
+  # The ban comes before the way to start again, so that a reader in a hurry meets it first. The second part
+  # (after the heading of the way to start again) says that mentioning again is only for a failed prepare.
+  assert {
+    condition = (
+      strcontains(split("**再開の方法**", google_monitoring_alert_policy.failures.documentation[0].content)[0], "もう一度メンションしないでください")
+      && !strcontains(split("**再開の方法**", google_monitoring_alert_policy.failures.documentation[0].content)[0], "もう一度メンションします")
+      && strcontains(split("**再開の方法**", google_monitoring_alert_policy.failures.documentation[0].content)[1], "/internal/tasks/prepare")
+      && strcontains(split("**再開の方法**", google_monitoring_alert_policy.failures.documentation[0].content)[1], "もう一度メンションします")
+      && strcontains(google_monitoring_alert_policy.failures.documentation[0].content, "\n\n1. ")
+    )
+    error_message = "The notice must say not to mention again for the send queue before it says how to start again, and mention again only after a failed prepare. The numbered list must follow a blank line."
   }
 }
 

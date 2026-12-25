@@ -14,6 +14,7 @@
 | Q2 | Phase 8 のスライス 6 で外す権限から、`…-app` が `…-tasks` を使う権限（`app_acts_as_tasks`）と、環境変数 `GCP_REGION` を除く（残す） | **決定（2026-12-25）：残す。**外すと、Phase 5 のスライス 4 で同じものを戻すことになる | Phase 8 のスライス 6 の着手まで |
 | Q3 | `send_logs` の `requested_by`・`approved_by` に書く値。設計書は `Uxxxx (表示名)` だが、表示名を取るには Slack の権限 `users:read` の追加とアプリの入れ直しが要る | **決定（2026-12-25）：ユーザー ID だけにする** | スライス 6 の着手まで |
 | Q4 | `dev` の承認者の Slack ユーザー ID（今は `*`）。Phase 3 の引き継ぎで、送信を作る前に明示した ID に替えることになっている | **決定（2026-12-25）：`U0ACZGLEVHB` の 1 人にする**（設定はスライス 4 で変える） | スライス 4 の着手まで |
+| Q5 | Gmail を使うスライス（7 以降）も、V-13・V-15 を待たずに進めるか（下の「Q5」） | **決定（2026-12-25）：案 A'。**手元にある 1 つ目のトークンをそのまま Secret Manager に入れて進める。V-13 は 2026-12-31 以降に 1 回で判定し、V-15 と認可のやり直しは受入（スライス 12）の最後に行う | スライス 7 の着手まで。**スライス 4〜6 は、どちらでも変わらない** |
 
 `TASKS_INVOKER_SA_EMAIL` は、本体の `/internal` の既定の認証が使うので、Phase 8 でも外せない（Q2 の対象ではない）。
 
@@ -51,6 +52,42 @@
 | B | タスク 5・7・10 に `reactions.get` の確認、タスク 6 に `reactions:read` とアプリの入れ直しを足す。ほかは同じ |
 | C | スライス 3 の後に「確認のボタンを出して受ける」スライスを 1 つ足し、`approval_requests` に確認用のコードのハッシュ値・相手・期限を足す。タスク 10 は、確認を受けた後に進む形にする。ほかは同じ |
 
+### Q5: V-13・V-15 を待たずに、Gmail を使うスライスへ進むか
+
+2026-12-25 に、ユーザーが「Gmail に依存しない部分を先に進める」と決めた（スライス 4〜6）。Q5 は、その先のスライス 7 以降の話である。
+
+**案 A'（推奨）：手元のトークンで進める。**
+
+1. スライス 7 で、2026-12-23 に取ったトークンとクライアントを、そのまま Secret Manager に入れる。許可し直さない。
+2. 2026-12-31 以降に、手元の同じトークンで `refresh` を 1 回実行し、V-13 を判定する。スライスの進み具合とは関係なく、その日が来たら行う。
+3. V-15（`revoke`）は、受入のいちばん最後に行う。`dev` のアプリのトークンも同時に切れるので、承認すると公開せずに `FAILED` で終わること（TC-FR-08-06）も実機で確かめる。その後に認可をやり直し、新しい版を入れて適用する。
+
+- 前に「Phase 1 のトークンは移さない」と決めた理由は、V-15 の失効が新しいトークンを巻き込むことだった。案 A' でも、V-15 の後に認可をやり直すので守られる。
+- 代償：同じトークンが、受入まで手元と Secret Manager の 2 か所にある。認可のやり直しと、版を上げる infra の PR が 1 回ずつ要る。
+- `gmail-client.json`・`gmail-token.json` は手元にある（2026-12-25 に、中身を見ずに確認）。`phase-1.env` はなくなっているので、V-13 の前に `GMAIL_EXPECTED_SENDER`・`GMAIL_CLIENT_FILE`・`GMAIL_TOKEN_FILE` だけで作り直す（[人]。`infra/README.md` 2、6-1 の 9）。
+
+**案 B：待つ。**スライス 7 の着手の条件を「V-13 の合格（2026-12-31 以降）→ V-15 → 認可のやり直し」にする。トークンが 2 か所に残らず、版を上げる PR も要らないが、スライス 7〜12 がそれまで止まる。
+
+**採らない案：2 つ目のトークンを取る。**取っても 1 つ目は無効にならないが、許可し直すと 1 つ目の期限も延びる疑いを除けず、V-13 の判定が 8 日延びる。`authorize` が途中で失敗すると、1 つ目も失効する。
+
+**公式の資料で確かめたこと（2026-12-25）：**
+
+| 確かめたこと | 結果 | 根拠 |
+|---|---|---|
+| `revoke` は、1 つのトークンだけを無効にするか | **しない。すべて無効になる。**「Revocation removes all OAuth 2.0 scopes previously granted to a project, invalidating any issued access or refresh tokens for all clients registered under that project.」 | <https://developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke> |
+| 失効した後の更新の応答 | `invalid_grant`（期限切れか無効）。HTTP の値は V-15 で確かめる | <https://developers.google.com/identity/protocols/oauth2/web-server> |
+| トークンの数の上限 | 1 アカウント・1 クライアントで 100 個。達すると、古いものから無効になる | <https://developers.google.com/identity/protocols/oauth2#expiration> |
+| 7 日の期限は、いつから数えるか | 「テスト」の状態では、許可した時点から（「seven days from the time of consent」） | <https://support.google.com/cloud/answer/15549945> |
+
+**V-13 が不合格だったときの手戻り**（どちらの案でも起きる）：
+
+| 対応 | 手戻り |
+|---|---|
+| OAuth 専用のプロジェクトを、個人用モードで作る（Phase 1 の計画の案 B） | プロジェクトの作成と **Gmail API の有効化**、クライアントの作成、認可、秘密の値の新しい版と適用、手順書、PRD の決定（1 環境 1 プロジェクト）の見直し。**新しいトークンが 7 日を過ぎても使えることを、もう一度確かめる期間（8 日以上）**も要る。アプリのコードは、同じ API とスコープなので変わらない見込み。認可できるのは、そのプロジェクトを作ったアカウントだけ |
+| Gmail API をやめる | スライス 8 と、10 の送信・結果不明の処理は作り直し。9 と 11 も、下書きに関わるところを直す |
+
+案 A' は、結果が分かる前に 8〜11 を書き始めるので、2 行目になった場合に捨てるコードが多い。取得時の応答に期限（`refresh_token_expires_in`）はなく、公開ステータスも「本番環境」なので、不合格の見込みは低いと考える。
+
 ## User Story
 
 請求書の承認者として、プレビューを確かめてボタンを押すだけで請求書を送りたい。二重に送られたり、失敗したときに請求書が公開されたまま残ったりしないようにするため。
@@ -61,10 +98,10 @@
 
 ## Metadata
 
-- **Complexity**: XL（11 スライス）
+- **Complexity**: XL（12 スライス）
 - **Source PRD**: `docs/PRPs/prds/vivastack-invoice.prd.md`
 - **PRD Phase**: Phase 5: 承認から送信まで
-- **Estimated Files**: 本番コード 約 35 ファイル、約 4,100 行（スライスの見込みの合計）
+- **Estimated Files**: 本番コード 約 35 ファイル、約 4,150 行（スライスの見込みの合計）
 - **PR の上限**: 1 スライスの本番コードおよそ 600 行・15 ファイル
 
 ### 対象のテストケース
@@ -81,13 +118,13 @@
 | NFR-02 | TC-NFR-02-01 | 5 |
 | FR-08 | TC-FR-08-07・09・10・11 | 6 |
 | FR-12 | TC-FR-12-02（拒否・失敗。失効は Phase 6） | 6 |
-| FR-08 | TC-FR-08-05・06 | 7 |
-| FR-10 | TC-FR-10-05（期限を 1 回だけ計算して保存する部分） | 7・9 |
-| FR-08 | TC-FR-08-01・03・04・08 | 8 |
-| FR-08・FR-09 | TC-FR-08-02、TC-FR-09-01・02（03〜05 は Phase 6） | 9 |
-| FR-12 | TC-FR-12-01・03 | 9 |
-| FR-15 | TC-FR-15-03・04・05（05 の「次の日次バッチが解除する」は Phase 6） | 10 |
-| FR-13・NFR-02・04・06 | TC-FR-13-01、TC-NFR-02-02、TC-NFR-04-03（`dev` 側）、TC-NFR-06-01（送信まで） | 11 |
+| FR-08 | TC-FR-08-05・06（06 の実機での確認は 12） | 8 |
+| FR-10 | TC-FR-10-05（期限を 1 回だけ計算して保存する部分） | 8・10 |
+| FR-08 | TC-FR-08-01・03・04・08 | 9 |
+| FR-08・FR-09 | TC-FR-08-02、TC-FR-09-01・02（03〜05 は Phase 6） | 10 |
+| FR-12 | TC-FR-12-01・03 | 10 |
+| FR-15 | TC-FR-15-03・04・05（05 の「次の日次バッチが解除する」は Phase 6） | 11 |
+| FR-13・NFR-02・04・06 | TC-FR-13-01、TC-NFR-02-02、TC-NFR-04-03（`dev` 側）、TC-NFR-06-01（送信まで） | 12 |
 
 ---
 
@@ -120,7 +157,7 @@
 | 共有の状態 | 1 つだけ | 対象のファイル自身の状態と、前回送ったファイルの状態を分けて表示 | スライス 1 |
 | 前回の送信日 | 日付だけ | 日時（JST） | スライス 1。受入基準は「送信日時」 |
 | ハッシュ値を取れない PDF | 区別なし | ボタンを出さず、送れないことを知らせる | スライス 1 |
-| ボタン | 動かない | 承認・拒否ができる | 返事だけ（スライス 2）→ 拒否（3）→ 承認から送信（5〜9） |
+| ボタン | 動かない | 承認・拒否ができる | 返事だけ（スライス 2）→ 拒否（3）→ 承認から送信（5〜10） |
 
 ---
 
@@ -130,7 +167,7 @@
 |---|---|---|---|
 | スライス 4（着手済み。ブランチ `feat/phase-8-s4`） | `slack/manifest.dev.yaml` | スライス 2 が同じファイルに `interactivity` を足す | 8-s4 が先 |
 | スライス 5 | `firestore.ts`（`EventStore`・`claimSlackEvent`。35〜62 行の型と、154〜253 行付近）、`index.ts`、`env.ts`（署名の鍵）、`tasks.ts` | **スライス 1 は `firestore.ts` の 387 行より後だけを変え、`index.ts`・`env.ts` は変えない。**文字の衝突はほぼ起きない | どちらが先でもよい。後からマージする側が main を取り込み、`pnpm check` を通す |
-| スライス 5 | 同上と、`ci.yml`・`.env.example`・`tests/helpers.ts`（署名の鍵を外す） | スライス 2・3・5・7 が同じファイルを変える | 8-s5 が先（Phase 8 の完了を待つ） |
+| スライス 5 | 同上と、`ci.yml`・`.env.example`・`tests/helpers.ts`（署名の鍵を外す） | スライス 2・3・5・8 が同じファイルを変える | 8-s5 が先（Phase 8 の完了を待つ） |
 | スライス 6 | `identities.tf`・`service.tf`・`module.tftest.hcl`・`envs/dev/main.tf` | スライス 4 が同じファイルを変える。`app_acts_as_tasks` と `GCP_REGION` は残す（Q2） | 8-s6 が先 |
 
 - 8-s5 は `slack_events.postAttempted` と `claimPrepare` を残す必要がある。プレビューの二重投稿を防いでいるため。
@@ -314,7 +351,7 @@ Sheets の権限はファイル単位なので、範囲の固定だけでは顧�
 
 ## Mandatory Reading
 
-行番号は 2026-12-25 の main（`01f676b`）のもの。スライス 2 以降は、Phase 8 のスライス 5・6 の後にずれるので、着手のときに名前で探す。
+行番号は 2026-12-25 の main（`01f676b`）のもの。スライス 2 以降は、Phase 8 のスライス 5・6 の後にずれるので、着手のときに名前で探す。s4・s7 の行番号は、Phase 8 の後の main（`c5d039f`）で確かめた。
 
 | Priority | File | Lines | Why |
 |---|---|---|---|
@@ -328,10 +365,16 @@ Sheets の権限はファイル単位なので、範囲の固定だけでは顧�
 | P0（s2） | `app/src/receiver/server.ts` | all | `/slack/interactions` を足す |
 | P0（s2） | `app/src/services/tasks-rest.ts` | 60-203 | 投入の共通化 |
 | P0（s2） | `app/src/app.ts`、`app/src/utils/oidc-auth.ts` | 12-55、138-170 | ルートごとの許可 |
-| P0（s2〜10） | PRD「受入基準」 | FR-07・FR-08・FR-09・FR-15 | 期待する結果の正本 |
-| P0（s7〜9） | `scripts/phase-1/gmail-draft-check.js` | 67-190 | メールの組み立てと、応答の分類 |
-| P0（s7〜9） | `docs/PRPs/reports/phase-1-prerequisites-report.md` | 268-342 | V-05・V-06・V-10・V-11・V-14 の観測値、V-13・V-15 の結果 |
-| P1（s4） | `infra/README.md` | 8-(c)、9（680-783）、10 | 秘密の値と適用の順番 |
+| P0（s2〜11） | PRD「受入基準」 | FR-07・FR-08・FR-09・FR-15 | 期待する結果の正本 |
+| P0（s8〜10） | `scripts/phase-1/gmail-draft-check.js` | 67-190 | メールの組み立てと、応答の分類 |
+| P0（s8〜10） | `docs/PRPs/reports/phase-1-prerequisites-report.md` | 268-342 | V-05・V-06・V-10・V-11・V-14 の観測値、V-13・V-15 の結果 |
+| P0（s4） | `infra/modules/gcp-app/main.tf` | 19-29、103-126 | 秘密の値の入れ物の一覧と、今のキュー（`stackdriver_logging_config` を含む） |
+| P0（s4） | `infra/modules/gcp-app/identities.tf` | 19-38、56-61 | 直すコメントと、投入の権限の書き方 |
+| P0（s4） | `infra/modules/gcp-app/alert.tf` | 1-30、62-77 | 警告の条件（キューの組は 24-29）と説明文 |
+| P0（s4） | `infra/modules/gcp-app/service.tf`、`receiver.tf` | 76-106、57-70 | 環境変数と、直すコメント（102、66） |
+| P0（s4） | `infra/modules/gcp-app/tests/module.tftest.hcl` | 143-290、507-543、578-631 | 環境変数・入れ物・キュー・権限・警告の検査 |
+| P1（s4） | `infra/README.md` | 388-532（8-(a)〜(c)）、564-641（8-(f)）、643-653（9 の表） | 適用の手順、件数、警告の試し方 |
+| P0（s7） | `infra/README.md` | 284-308（6-2）、343-363（6-4）、731-816（9-2 のステップ 3・9-3） | 認可、トークンの寿命、値の入れ方 |
 | P2 | `.claude/docs/invoice-agent_design_doc.md` | 60-75, 102-128 | 状態の遷移と `send_logs` の列（PRD を優先） |
 
 ## External Documentation
@@ -345,6 +388,8 @@ Sheets の権限はファイル単位なので、範囲の固定だけでは顧�
 | キューの一時停止 | Terraform `google_cloud_tasks_queue` | `desired_state`（`RUNNING`・`PAUSED`）で止められる |
 | ハッシュ値 | Drive「files」 | `sha256Checksum` は、Drive に中身があるファイルだけに付く。**普通の PDF でも付かないことがある**（2026-12-25 に `dev` で確認。仕様は「あれば返す」）。ないときは `services/drive-content.ts` で、中身から計算する |
 | 下書きの送信 | Gmail「Drafts」 | 送ると下書きは消え、新しい ID のメッセージになる |
+| トークンの寿命と失効 | Google「Using OAuth 2.0」ほか（URL は Q5） | `revoke` は、そのプロジェクトのすべてのトークンを無効にする |
+| 秘密の値の料金 | Secret Manager「Pricing」 | 請求先アカウントごとに、有効・無効を合わせて 6 版まで無料。超えた分は 1 版あたり月に約 0.06 ドル。破棄した版と、版のない入れ物は無料 |
 | Firestore の `in` | Firestore「Queries」 | 1 回に最大 30 個 |
 
 ---
@@ -441,14 +486,18 @@ export class FileStateSchemaError extends Error {
 | `app/src/services/tasks-rest.ts` | UPDATE | 2・5 | `decision`・`send` の投入 |
 | `app/src/handlers/internal-decision.ts`、`app/src/services/{decision-service,decision-store}.ts` | CREATE | 2（3・5 で UPDATE） | 承認・拒否の判定 |
 | `app/src/services/slack-poster.ts` | UPDATE | 2・3 | 本人だけへの投稿と、表示の更新 |
-| `app/src/{app,index}.ts`、`app/src/utils/{oidc-auth,logger}.ts` | UPDATE | 2・5〜8 | ルートと許可、組み立て、ログの値 |
+| `app/src/{app,index}.ts`、`app/src/utils/{oidc-auth,logger}.ts` | UPDATE | 2・5・6・8・9 | ルートと許可、組み立て、ログの値 |
 | `slack/manifest.dev.yaml` | UPDATE | 2 | `interactivity` |
-| `infra/modules/gcp-app/{main,identities,service,variables}.tf`、`infra/envs/{dev,prod}/main.tf`、`infra/README.md` | UPDATE | 4 | 送信のキュー・秘密の値・承認者・手順書 |
-| `app/src/handlers/internal-send.ts`、`app/src/services/{send-service,send-store}.ts` | CREATE | 5（6〜10 で UPDATE） | 送信の実行と状態 |
-| `app/src/config/env.ts`、`.github/workflows/ci.yml`、`app/.env.example`、`app/tests/helpers.ts` | UPDATE | 5・7 | 必須の環境変数を足す（5 は `CLOUD_TASKS_SEND_QUEUE`、7 は Gmail と署名） |
-| `app/src/services/{drive-files,send-log}.ts` | CREATE | 6（10 で UPDATE） | 照合と記録 |
-| `app/src/services/gmail.ts`、`app/src/utils/mime.ts`、`app/package.json` | CREATE・UPDATE | 7（9 で UPDATE） | 下書き |
-| `app/src/services/drive-share.ts` | CREATE | 8 | 公開と解除 |
+| `infra/modules/gcp-app/{main,identities,service,alert}.tf`、`infra/envs/dev/main.tf` | UPDATE | 4 | 送信のキュー・投入の権限・環境変数・警告・署名の入れ物・承認者 |
+| `infra/modules/gcp-app/receiver.tf` | UPDATE | 4 | 古いコメントだけ |
+| `infra/README.md`、`docs/PRPs/reports/phase-5-approval-send-report.md`、`docs/PRPs/reports/phase-1-prerequisites-report.md` | UPDATE | 4 | 手順書、スライス 3 の実機の結果、V-13 の条件とトークンの扱いの注記 |
+| `infra/modules/gcp-app/{identities,service,variables}.tf`、`infra/envs/{dev,prod}/main.tf`、`infra/README.md` | UPDATE | 7 | Gmail と署名の読み取りの権限・版・環境変数・手順 |
+| `infra/README.md` | UPDATE | 9・10 | 片付けの手順のうち、公開（9）と送信（10）が絡むもの |
+| `app/src/handlers/internal-send.ts`、`app/src/services/{send-service,send-store}.ts` | CREATE | 5（6・8〜11 で UPDATE） | 送信の実行と状態 |
+| `app/src/config/env.ts`、`.github/workflows/ci.yml`、`app/.env.example`、`app/tests/helpers.ts` | UPDATE | 5・8 | 必須の環境変数を足す（5 は `CLOUD_TASKS_SEND_QUEUE`、8 は Gmail と署名） |
+| `app/src/services/{drive-files,send-log}.ts` | CREATE | 6（11 で UPDATE） | 照合と記録 |
+| `app/src/services/gmail.ts`、`app/src/utils/mime.ts`、`app/package.json` | CREATE・UPDATE | 8（10 で UPDATE） | 下書き |
+| `app/src/services/drive-share.ts` | CREATE | 9 | 公開と解除 |
 
 各ファイルに対応するテスト（`app/tests/`・`module.tftest.hcl`）も足す。
 
@@ -457,7 +506,7 @@ export class FileStateSchemaError extends Error {
 - 日次バッチ、`EXPIRED` への変更、途中で止まった送信の後始末、差し替えの警告（Phase 6）
 - 送信済みかを Gmail で自動で確かめること（`gmail.compose` では読めない。PRD の決定）
 - 待機料金のかかる構成（最小のインスタンスは 0 のまま）
-- 警告の条件の追加（Phase 8 で、料金のため 1 つと決めた）
+- 警告の条件の追加（Phase 8 で、料金のため 1 つと決めた）。今の 1 つの条件の中で、送信のキューも対象にする（スライス 4）
 - PDF が変わったときの、新しいプレビューの自動投稿（PRD の決定）
 - 本体を非公開にすること、`prod` への適用（Phase 7）
 - 承認者ごとの権限の細分化、承認の取り消し
@@ -465,12 +514,13 @@ export class FileStateSchemaError extends Error {
 ## Phase 6・7 への引き継ぎ
 
 - **`PROCESSING` の依頼のファイルは、期限の解除の対象にしない。**先に後始末で終わりの状態にしてから、解除を判定する。`SENT_SAVED` は、記録を補って `SENT` にする。
-- 終わりの状態で `logRecordedAt`・`notifiedAt` が空の依頼は、記録と知らせを補う。
+- 終わりの状態で `logRecordedAt`・`notifiedAt` が空の依頼は、記録と知らせを補う。ただし、**スライス 3〜5 の間に終わった依頼は、`send_logs` に書く処理がまだなかったので `logRecordedAt` が空である。補わずに除くのを推奨する**（`dev` のテストの依頼だけのため。スライス 6 を `dev` にデプロイした日時より前のものを除く）。
 - 後始末で終わらせるときは、`invoice_locks` も外す。持ち主が自分の依頼のものだけを消す。
 - 後始末でも「戻す順番」の表と `wasPublic` を使う。`outcomeUnclear` と `draftDeleteAttemptedAt` を見ずに、404 だけで判断しない。
 - `REVOKE_FAILED` は毎日再試行する。送信の履歴がないファイル（一度も送れていないもの）にもこの状態がありうる。
 - 送られずに残った下書き（D9、認証切れで消せなかったもの）は、プログラムからは見つけられない。人が送信元の Gmail の下書きを見て消す手順を、Phase 7 の手順書に書く。
 - Phase 7 の着手の条件に「承認の偽造への対策を、案 B か C に強めるかを決める」を足す（PRD の変更はメインのセッションが行う）。
+- Phase 7 で、`prod` の承認者に `*` を使えないようにする検査（Terraform の変数と `env.ts`）を足すかを、承認者を決めるときに合わせて決める。
 
 ---
 
@@ -483,33 +533,41 @@ export class FileStateSchemaError extends Error {
 | 1 | 1〜3 | プレビューが、置き直した請求書の送信済みと訂正版を見分ける | 約 530 行・9 ファイル（約 40 行は移動） | `feat/phase-5` | complete | #40 |
 | 2 | 4〜6 | ボタンを押すと、本人に返事が出る（無効・承認者でない・失効・処理済み）。正しい承認・拒否には「まだ使えません」と返す | 約 600 行・14 ファイル | `feat/phase-5-s2` | complete | #46 |
 | 3 | 7 | 拒否が完了する | 約 200 行・6 ファイル | `feat/phase-5-s3` | complete | #47 |
-| 4 | 8・9 | 送信のキュー・Gmail と署名の秘密の値・承認者・手順書（infra だけ） | 約 130 行・6 ファイル | `feat/phase-5-s4` | pending | - |
+| 4 | 8・9 | 送信のキュー・投入の権限・警告・承認者・署名の入れ物・手順書（infra だけ。Gmail のトークンに依存しない） | 約 80 行・6 ファイル | `feat/phase-5-s4` | complete | #48 |
 | 5 | 10・11 | 承認が確定し、送信のタスクが 1 回だけ動く。宛先が許可リストになければ中止する。通っても、送らずに `FAILED`（準備中）で終える | 約 560 行・14 ファイル | `feat/phase-5-s5` | pending | - |
 | 6 | 12・13 | 履歴と PDF を照合し、違えば中止して知らせる。拒否と失敗を `send_logs` に残す | 約 500 行・8 ファイル | `feat/phase-5-s6` | pending | - |
-| 7 | 14 | 下書きを作り、消して終える。認証切れを、公開の前に検知する | 約 450 行・10 ファイル | `feat/phase-5-s7` | pending | - |
-| 8 | 15 | 公開して 2 回目の照合をし、戻して終える | 約 470 行・7 ファイル | `feat/phase-5-s8` | pending | - |
-| 9 | 16 | 送信する。結果不明・再開・完了の知らせと記録 | 約 450 行・7 ファイル | `feat/phase-5-s9` | pending | - |
-| 10 | 17 | 訂正版を送った後に、旧ファイルの共有を解除する | 約 220 行・6 ファイル | `feat/phase-5-s10` | pending | - |
-| 11 | 18 | 開発環境での受入（受入スライス） | 約 20 行・2 ファイル | `feat/phase-5-s11` | pending | - |
+| 7 | 19 | Gmail と署名の秘密の値を、本体が読めるようにする（infra だけ） | 約 70 行・5 ファイル | `feat/phase-5-s7` | pending | - |
+| 8 | 14 | 下書きを作り、消して終える。認証切れを、公開の前に検知する | 約 450 行・10 ファイル | `feat/phase-5-s8` | pending | - |
+| 9 | 15 | 公開して 2 回目の照合をし、戻して終える | 約 470 行・7 ファイル | `feat/phase-5-s9` | pending | - |
+| 10 | 16 | 送信する。結果不明・再開・完了の知らせと記録 | 約 450 行・7 ファイル | `feat/phase-5-s10` | pending | - |
+| 11 | 17 | 訂正版を送った後に、旧ファイルの共有を解除する | 約 220 行・6 ファイル | `feat/phase-5-s11` | pending | - |
+| 12 | 18 | 開発環境での受入（受入スライス）。V-15 と認可のやり直しを含む | 約 20 行・2 ファイル | `feat/phase-5-s12` | pending | - |
+
+**番号の変更（2026-12-25）**：スライス 7（Gmail の秘密の値）を足し、前の 7〜11 を 8〜12 にずらした。1〜6 は変わらない。タスクの番号は、過去のレビューの記録が指しているので変えず、足した分を 19 にした。これより前に書いたレビューの記録（`docs/PRPs/reviews/`）の「スライス 11」は、今のスライス 12（受入）を指す。
 
 ### 着手の条件
 
-| # | 条件 |
-|---|---|
-| 1 | なし。Phase 8 と並行してよい |
-| 2 | スライス 1 のマージ、**Phase 8 の完了**（スライス 6 まで）、Q1 の決定 |
-| 3 | スライス 2 のマージ |
-| 4 | **V-13・V-15 の確認**（2026-12-31 以降）、認可のやり直し、Phase 8 のスライス 6 の適用、Q4 の決定。スライス 2・3 とは並行してよい |
-| 5 | スライス 3 のマージ、スライス 4 の `dev` への適用、**V-13 の合格**。5・6 は Gmail を使わないが、`send` の一部なので、PRD の条件に合わせて待つ |
-| 6 | スライス 5 のマージ、Q3 の決定 |
-| 7 | スライス 6 のマージ、V-15 の値（TC-FR-08-06 の判定） |
-| 8〜11 | 前のスライスのマージ |
+| # | 条件 | V-13・V-15 |
+|---|---|---|
+| 1 | なし。Phase 8 と並行してよい | 待たない |
+| 2 | スライス 1 のマージ、**Phase 8 の完了**（スライス 6 まで）、Q1 の決定 | 待たない |
+| 3 | スライス 2 のマージ | 待たない |
+| 4 | スライス 3 のマージ、Phase 8 のスライス 6 の適用、Q4 の決定（すべて済み） | 待たない |
+| 5 | スライス 4 のマージと `dev` への適用 | 待たない |
+| 6 | スライス 5 のマージ、Q3 の決定（済み）、`customers` のタブの保護（[人]。タスク 9） | 待たない |
+| 7 | スライス 6 のマージ、署名の文面の決定（[人]） | 待たない（Q5 は案 A' に決定） |
+| 8 | スライス 7 の `dev` への適用 | 待たない（`invalid_grant` は公式の資料の値で作り、V-15 で確かめる） |
+| 9〜11 | 前のスライスのマージ。**9・10 は、片付けの手順の書き足し（タスク 15・16）が同じ PR に入っていることを、マージの条件にする** | 待たない。V-13 は、2026-12-31 以降にすぐ判定する |
+| 12 | スライス 11 のマージ | **案 A' なら、V-13 の合格が着手までに、V-15 が完了までに要る** |
 
-- V-13 が不合格なら、スライス 4 以降を止め、OAuth の設定の見直しをユーザーが決める（`infra/README.md` 6-4）。
-- スライス 5〜8 は、承認しても「準備中」で終わる。毎回 `FAILED` になるだけで、送信済みとしては扱われない。スライス 8 は `dev` のテスト用の PDF を短い間公開するので、マージの前にスライス 4 の手順書（片付け）が要る。
+- **V-13 を待たない理由（2026-12-25 に決定）**：スライス 4〜6 は、Gmail の API もトークンも使わない。前は「`send` の一部だから」という理由だけで待っていた。
+- **順番を変えても、誤送付・公開は起きない。**スライス 4〜6 の間、本体には Gmail の秘密の値を読む権限も環境変数もなく、下書き・送信・共有の変更のコードもない。スライス 4 では、承認は「まだ使えません」のまま。5・6 では、承認しても `send_not_ready` の `FAILED` で終わる。6 が Drive で呼ぶのは読み取りだけである（タスク 12 のテストで固定する）。スライス 7 を適用しても、読むコードがないので送信はできない。
+- V-13 が不合格なら、OAuth の設定の見直しをユーザーが決める（`infra/README.md` 6-4。手戻りは Q5）。スライス 4〜6 は影響を受けない。
+- スライス 5〜9 は、承認しても「準備中」で終わる。毎回 `FAILED` になるだけで、送信済みとしては扱われない。スライス 9 は `dev` のテスト用の PDF を短い間公開するので、公開が絡む片付けの手順を同じ PR に入れる（タスク 15）。
 - スライス 3〜5 の間の拒否・失敗は、`send_logs` に残らない（`dev` だけ）。
 - Phase 4 では、見込み 250 行が実際は 633 行になった。ここの見込みはドキュメントコメントの分を含めたが、実装後に大きさを測り、超えたら分け直す。
-- スライス 4 は infra だけの PR にし、適用してからスライス 5 をマージする。
+- スライス 4・7 は infra だけの PR にし、適用してから次のスライスをマージする。
+- **署名（`mail-signature`）の分け方**：入れ物だけをスライス 4 で作り、値と結線はスライス 7 に置く。スライス 5・6 は署名を使わない。4 で結線まですると、「入れ物 → 値 → 残り」の 2 回の適用と人の作業で、5 の着手が遅れる。入れ物を先に作っておけば、値はいつでも入れられ、4 も 7 も適用が 1 回で済む（7 で入れ物も作ると、合わせて 3 回になる）。版のない入れ物に料金はかからない。
 
 ---
 
@@ -642,31 +700,78 @@ export class FileStateSchemaError extends Error {
 - **GOTCHA**: 判定を保存した後で表示の更新に失敗したら 503 を返す。再試行では、**コードの検査を通った後に**、`REJECTED` で同じ人の拒否で `notifiedAt` が空なら、表示の更新だけをやり直す。別の人の操作には「拒否済みです」と返す。
 - **VALIDATE**: TC-FR-07-04。連打・同時押しで確定は 1 回。保存の後の失敗 → 再試行で表示が替わる
 
-### スライス 4（infra だけ）
+### スライス 4（送信のキュー。infra だけ）
 
-#### Task 8: 送信のキュー・秘密の値・承認者
+#### Task 8: 送信のキュー・警告・承認者
 
-- **ACTION**: 送信に要る資源と設定を、コードより先に適用する。
+- **ACTION**: 送信のタスクに要る資源と設定を、コードより先に適用する。Gmail の秘密の値は扱わない（タスク 19）。
 - **IMPLEMENT**:
-  - キュー `…-send`（「排他と再試行の計算」の値と `max_concurrent_dispatches = 1`）と、`…-app` だけの投入の権限。環境変数 `CLOUD_TASKS_SEND_QUEUE`。
-  - 秘密の値の入れ物 `mail-signature` を足す（署名は氏名と電話番号を含むので、変数にしない）。`gmail-oauth-client`・`gmail-refresh-token`・`mail-signature` の読み取りの権限、版の変数、環境変数 `GMAIL_OAUTH_CLIENT`・`GMAIL_REFRESH_TOKEN`・`MAIL_SIGNATURE`。
-  - `dev` の `approver_user_ids` を Q4 の ID にする。
-- **MIRROR**: `local.secret_envs`、`google_cloud_tasks_queue.app`、README 9-2 の 2 段階の適用
+  - `main.tf`：`google_cloud_tasks_queue.send`（名前 `${local.name_prefix}-send`）。`retry_config` は「排他と再試行の計算」の 5 つの値、`rate_limits { max_concurrent_dispatches = 1 }`、`stackdriver_logging_config { sampling_ratio = 1.0 }`（ないと、警告がキューの失敗を見つけられない）、`depends_on` は今のキューと同じ。`desired_state` は書かない（既定は `RUNNING`。緊急停止のときだけ足す）。
+  - `main.tf`：`local.secrets` に `mail-signature` を足す（入れ物だけ。署名は氏名と電話番号を含むので、変数にしない）。
+  - `identities.tf`：`google_cloud_tasks_queue_iam_member.app_send_enqueuer`（送信のキューだけに、`roles/cloudtasks.enqueuer` を `…-app` に付ける）。`app_acts_as_tasks` は今のまま使い、上のコメント（「Not used today」）を直す。
+  - `service.tf`：環境変数 `CLOUD_TASKS_SEND_QUEUE`（キューの `name`）。
+  - `alert.tf`：キューの組を `AND (resource.labels.queue_id="…-app" OR resource.labels.queue_id="…-send")` にする。**足さないと、本体に届かなかった送信のタスクに、誰も気づけない。**条件は 1 つのままなので、料金は増えない。説明文には次を足す。今の「再開の方法」（もう一度メンション）のとおりにすると、処理中の依頼と重なるか、送信済みのものを送り直すおそれがあるため。
+    - 対象は、送信のキュー、または `/internal/tasks/decision`・`/internal/tasks/send` の失敗である。
+    - 先に再試行が終わるまで待つ（送信のキューは、最初の実行から最長で約 40 分）。それでも終わらなければ、`infra/README.md` の「途中で止まった送信の片付け」を見る。
+    - 送信のキューが `PAUSED` でないかを確かめる。
+  - `alert.tf:56` と `module.tftest.hcl:612` の「5 回・約 20 分」は今のキューだけの話なので、送信のキュー（最長 約 40 分。通知は 2 回になりうる）と分けて書く。
+  - `envs/dev/main.tf`：`approver_user_ids` を Q4 の ID にする。
+  - 古いコメント 3 か所を、`prepare` と `decision` に直す：`identities.tf:20`・`receiver.tf:66`・`service.tf:102`。`alert.tf:11` の「a path other than prepare」も同じ理由で直す（4 か所）。
+- **MIRROR**: `google_cloud_tasks_queue.app`（`main.tf:106-126`）、`slack_enqueuer`（`identities.tf:56-61`）
 - **IMPORTS**: なし
-- **GOTCHA**: 値の版がないまま環境変数を足すと、新しい版が起動しない。入れ物 → 値（人の作業）→ 残り、の順に適用する。`module.tftest.hcl` の「`gmail-*` を読まない」の検査（213 行付近）を直す。`envs/prod/main.tf` にも変数が要る（`validate` のため）。**適用すると、コードを変えなくても動作が 2 つ変わる：**今のアプリは `MAIL_SIGNATURE` を読むので、プレビューに実際の署名が出る。承認者も、指定した ID だけになる。
-- **VALIDATE**: `terraform test` で、送信のキューの再試行の 5 つの値と同時の実行数、受け口がこのキューに投入できないことを固定する。`plan` をユーザーに示して了承を得る。適用後の差分なし
+- **GOTCHA**:
+  - 環境変数を足しても、今のアプリは壊れない。`env.ts` は `z.object` なので、知らない変数を無視する。必須にするのはスライス 5。
+  - 新しい変数はないので、`envs/prod/main.tf` は変えない（`validate` は今のまま通る）。
+  - 適用すると、本体の新しいリビジョンができる（イメージは同じ）。`dev` で承認・拒否を押せるのは、指定した 1 人だけになる。
+  - 料金：キューに待機料金はない（操作の回数への課金）。最小のインスタンスは 0 のまま。
+  - `plan` 用のアカウントは、キューと入れ物を読む権限をすでに持つ（`plan-access.tf`）。
+- **VALIDATE**: `module.tftest.hcl` で次を固定する。
+  - 送信のキューの再試行の 5 つの値・同時の実行数 1・ログの割合 1
+  - 送信のキューに投入できるのは `…-app` だけ（`app_send_enqueuer` の `name`・`role`・`member`）。`slack_enqueuer` の `name` は今のキューで、送信のキューの名前と違う。プロジェクトの単位の権限（`app_firestore`）が、投入の権限でない（プロジェクトの単位で付けると、すべてのキューに投入できるため）。テストでは宣言したものしか見られないので、`cloudtasks.enqueuer` の行が 2 つだけであることを grep でも確かめる（「Validation Commands」）
+  - 本体の環境変数の一覧に `CLOUD_TASKS_SEND_QUEUE`（143-161 行の表）。受け口の一覧は変わらない
+  - 入れ物は 9 件（`dev_service_settings` の `google_secret_manager_secret.this` の検査。文言の「8」も直す）。本体が読める秘密の値は 5 件のまま
+  - 警告の条件が 1 つで、2 つのキューを含む。説明文に、片付けの案内・`PAUSED` の確認・待つ時間がある
 
-#### Task 9: 手順書と、人の作業
+#### Task 9: 手順書と、引き継いだ記録
 
-- **ACTION**: `infra/README.md` に、値の入れ方と、異常のときの手順を足す。
+- **ACTION**: `infra/README.md` に、異常のときの手順と `customers` の保護を足し、前のスライスの記録を補う。
 - **IMPLEMENT**:
-  - 9：Gmail の 2 つの値と署名の入れ方。`customers` のタブを、サービスアカウントが編集できない保護範囲にする手順（[人]）。
-  - 新しい節「送信の緊急停止」：①送信のキューを止める（`gcloud tasks queues pause`。急ぎの手作業なので、同じ変更をすぐ Terraform の `desired_state = "PAUSED"` に反映し、再開も Terraform で行う）②Gmail のトークンを無効にする（送信元の Google アカウントの「サードパーティ製のアプリとサービス」から消す）。すでに公開したリンクは止まらないので、Drive で手動で解除する。
-  - 新しい節「途中で止まった送信の片付け」：①Gmail の「送信済み」と下書きを見て、送られていなければ下書きを消す ②`approval_requests` の `send.files` で `wasPublic` が `false` のファイルの共有を外す ③Firestore の依頼を `FAILED` に、`invoice_locks` の持ち主がその依頼のものを消す。送られていたら、共有は残し、`SEND_UNKNOWN` にする。Firestore を手で直すのは、`dev` でもユーザーの了承を得てから。
+  - 8-(b)：件数を直す（入れ物 8 → 9 件、1 回目 19 → 20 件、2 回目 35 → 37 件）。
+  - 8-(f)：3 つ目の組の試し方を、送信のキュー（`Q=…-send`）でも行えるようにする。「5 回・20 分で止まる」は今のキューの値なので、送信のキューの値も書く。
+  - 10：設定を読むコードを戻すときは、**コード → infra の順**にする、と 1 行足す（逆にすると、必須の環境変数がなくなり、本体の新しい版が起動しない）。
+  - 6-4：「Phase 5 では、計画の Q5 に従う。先に `revoke` しない」と 1 行足す。
+  - 9 の表：`mail-signature` の行（値と結線はスライス 7）。`gmail-*` の行と 6-4 の残りは、Q5 の決定に合わせてタスク 19 で直す。
+  - 9：`customers` のタブを、サービスアカウントが編集できない保護範囲にする手順（[人]。スライス 6 の着手まで）。
+  - 新しい節「送信の緊急停止」。まだ実装していない Gmail と公開の部分には、「スライス 8 以降」「スライス 9 以降」と印を付ける。
+    - 順番：①送信のキューを止める（`gcloud tasks queues pause`）②Gmail の失効（送信元の Google アカウントから、このアプリを消す。スライス 8 以降）③公開の総点検（スライス 9 以降。失効では、公開したリンクは止まらない）④再開の確認（最後の項目）。
+    - キューを止めても、実行中の 1 件は止まらない。待っているタスクも消えない。再開の前に、送りたくないものを消し、その依頼を片付ける。
+    - 停止中は、失敗が起きないので警告も鳴らない。止めたままにしないよう、再開を最後の項目にする。
+    - 手で止めた後は、すぐ Terraform に `desired_state = "PAUSED"` を反映する。反映するまでは、ほかの適用が黙って再開させる。再開も Terraform で行う。
+    - Secret Manager の版を無効にするだけでは止まらない（動いているインスタンスは、起動時に読んだ値を持つ）。漏えいの疑いなら、OAuth のクライアントのシークレットも作り直す。
+  - 新しい節「途中で止まった送信の片付け」。**スライス 5〜8 の間に起こる場合だけを書く。**この間は公開も送信も起きないので、残るのは `PROCESSING` とロック（スライス 8 では下書きも）だけである。公開が絡む場合はタスク 15、送信が絡む場合はタスク 16 が、実装した名前で書き足す。
+    - 始めてよい条件：`startedAt` から 45 分以上たち、`leaseUntil` が過ぎていて、送信のキューに `send-<requestId>` のタスクがない。急ぐときは、先にタスクを消し、`leaseUntil` が過ぎるのを待つ。
+    - 直し方：依頼を `FAILED` にし、その依頼が持つロックだけを消す（スライス 8 では、先に下書きを消す）。
+    - 原則：下書き → 共有 → Firestore の順。Firestore を手で直すのは、`dev` でもユーザーの了承を得てから。
+  - レポートの「スライス 3」の「確かめられなかったこと」の後に、節「`dev` の実機での確認（2026-12-25）」を足す：Interactivity を有効にした後、テスト用の取引先のプレビューで「拒否」を押し、約 1 秒で要約に替わり、ボタンが 2 つとも消えた。ログは `decision.rejected` で、再試行はない。Firestore には `REJECTED`・`approvedBy`・`notifiedAt` が保存された。未確認は、2 人の同時押しと、PR #47 より前に作られた依頼の拒否。
+  - `phase-1-prerequisites-report.md` の引き継ぎの 2 行に注記する：「済んでいなければ、`send` の実装の前に終える」（326 行）には「2026-12-25 に変更。条件は Phase 5 の計画の『着手の条件』」、「Phase 1 のトークンは移さない」（324 行）には「Phase 5 の計画の Q5 に従う。V-15 の後に認可をやり直すことは変わらない」。
 - **MIRROR**: README 8-(c)・9-2 の書き方（[人]・[承認] の印）
 - **IMPORTS**: なし
-- **GOTCHA**: 保護範囲にした後も、顧客マスタの読み取りができることをプレビュー 1 件で確かめる。
-- **VALIDATE**: `markdownlint-cli2`。キューの停止と再開を `dev` で 1 回試す（スライス 11）
+- **GOTCHA**: 保護範囲にした後も、顧客マスタの読み取りができることをプレビュー 1 件で確かめる。Slack のユーザー ID・ファイル ID・アドレスを、レポートに書かない。
+- **VALIDATE**: `markdownlint-cli2`。キューの停止と再開を `dev` で 1 回試す（スライス 12）
+
+#### スライス 4 の適用（1 回）
+
+1. PR の `terraform-plan.yml` で差分を見る。見込みは**追加 3・変更 2・削除 0**（追加：キュー・投入の権限・`mail-signature` の入れ物。変更：本体のサービス・警告）。違えば、理由が分かるまで進めない。
+2. PR をマージする（main の `terraform-plan.yml` は、適用するまで失敗のままになる）。
+3. `infra/README.md` の 8-(c) のとおり main から `plan` を作り、**結果をユーザーに示して了承を得てから**適用する。GATE 1 やマージの了承は、適用の了承を兼ねない。適用が終わるまで main にマージしない。
+4. 適用の後：`/health` の版が前と同じ、`plan` に差分がない、`dev` のプレビューが 1 件出る。送信のキューでも警告が届く（8-(f)。[承認]）。**応答中のリビジョン（トラフィックを受けているもの）の `APPROVER_USER_IDS` が 1 つの ID で、`*` でない**こと。新しいリビジョンの起動に失敗すると、`*` の前の版が応答を続けるため。値は表示せず、個数と `*` の有無だけを出す。
+
+   ```bash
+   P=vivastack-invoice-dev-518512
+   REV=$(gcloud run services describe vivastack-invoice-dev-app --region asia-northeast1 --project "$P" --format='value(status.traffic[0].revisionName)')
+   gcloud run revisions describe "$REV" --region asia-northeast1 --project "$P" --format=json \
+     | jq -r '[.spec.containers[0].env[] | select(.name=="APPROVER_USER_IDS") | .value][0] // error("APPROVER_USER_IDS is missing") | "count=\(split(",") | length) star=\(contains("*"))"'   # count=1 star=false
+   ```
 
 ### スライス 5（承認の確定と、送信のタスク）
 
@@ -685,11 +790,21 @@ export class FileStateSchemaError extends Error {
 - **IMPLEMENT**:
   - `send-store.ts`：排他を取る（`attempts` を 1 増やす）・外す・持ち主と残り時間を確かめる、`FAILED` にしてロックを外す、`notifiedAt` を保存する。
   - `send-service.ts`：「再開する場所」の表を分岐の形にし、`CHECKING` と終わりの状態だけを実装する。45 分の規則。承認者の再確認（D3）。To・CC の許可リストの検査。通ったら、理由 `send_not_ready` で `FAILED` にし、「送信の機能は準備中です」と知らせる。
+  - ログの重大度：ERROR は警告が鳴るので、人の片付けか調査が要るものだけにする。テストで固定する。
+
+    | 終わり方 | 重大度 |
+    |---|---|
+    | `send_not_ready` | INFO |
+    | 許可リストにない宛先、承認者から外れた、照合・履歴での中止（タスク 12） | WARNING（スレッドで本人に知らせる） |
+    | 再試行の上限、45 分を過ぎた依頼 | ERROR |
+
   - ペイロードは `z.strictObject({ requestId })`。
+  - `/internal/tasks/send` は、既定の `oidcAuth`（`…-tasks` だけ）に付ける。`…-intake` では 403 になることをテストで固定する（R1-17）。
+  - 引き継ぎ（スライス 4 のレビュー）：排他中の 503 が警告の通知の枠（30 分に 1 回、1 日 20 件）を使うので、頻度を見直す（R1-15）。`infra/README.md` 12 のロックの手順は、持ち主を確かめて消すことを 1 つのトランザクションで行う形にする（R1-14）。
 - **MIRROR**: `prepare-service.ts` の `classifyPrepareError`、`updateWithLease`
 - **IMPORTS**: 許可リストは `Config.recipients`
 - **GOTCHA**: 503 で終えるすべての道で排他を外す（`finally` で行い、排他を失っていたら何もしない）。直らない失敗は、記録して 200 で終える（エラーを返すと 30 分は再試行が続く）。宛先は小文字にそろえて重複を除いた配列を 1 つ作り、検査とメールの組み立て（Task 14）の両方で使う。`CLOUD_TASKS_SEND_QUEUE` は必須なので、`ci.yml`・`.env.example`・`tests/helpers.ts` にも足す。
-- **VALIDATE**: TC-NFR-02-01（Drive の呼び出しが 0 回）。顧客マスタを読まない（Sheets の読み取りが 0 回）。排他中は 503 で `attempts` が増えない、330 秒で再開できる、4 回で `FAILED`、45 分の規則、`FAILED` の後の投稿の失敗 → 再試行で投稿だけ。`PENDING` の依頼は何もしない
+- **VALIDATE**: TC-NFR-02-01（Drive の呼び出しが 0 回）。顧客マスタを読まない（Sheets の読み取りが 0 回）。排他中は 503 で `attempts` が増えない、330 秒で再開できる、4 回で `FAILED`、45 分の規則、`FAILED` の後の投稿の失敗 → 再試行で投稿だけ。`PENDING` の依頼は何もしない。上の表の重大度。**マージの前に、`infra/README.md` の片付けの手順の項目名（`startedAt`・`leaseUntil`・ロックの持ち主・タスク名）を、実装した名前と突き合わせる**（違えば、同じ PR で手順書を直す）
 
 ### スライス 6（照合と記録）
 
@@ -700,7 +815,7 @@ export class FileStateSchemaError extends Error {
 - **MIRROR**: `createDriveFolderReader`（時間切れ・最小のクライアント型）
 - **IMPORTS**: `sanitizeDriveUrl`・`escapeMrkdwn`（表示するとき）
 - **GOTCHA**: 照合できない一時的な失敗は 503。404・契約に合わない応答は中止。`file_states` は書かない（中止した依頼を送信済みとして扱わない。TC-FR-08-11）。
-- **VALIDATE**: TC-FR-08-07・09・10・11。呼ぶ Drive の操作が `files.get` だけ
+- **VALIDATE**: TC-FR-08-07・09・10・11。呼ぶ Drive の操作が `files.get` だけ。中止のログは WARNING（タスク 11 の表）
 
 #### Task 13: `send_logs` への記録
 
@@ -711,44 +826,76 @@ export class FileStateSchemaError extends Error {
 - **GOTCHA**: 追記の応答が時間切れでも、書けていることがある。やり直す前に、必ず組を読み直す。記録に失敗しても、拒否・失敗の判定は変えず、503 で記録だけを再試行する。
 - **VALIDATE**: TC-FR-12-02。2 回目の記録で行が増えない。`=` で始まる会社名が、そのままの文字で入る。すべての範囲が `send_logs!` で始まる。拒否を保存した後に記録が失敗 → 再試行で記録だけ
 
-### スライス 7（下書き）
+### スライス 7（Gmail と署名の秘密の値。infra だけ）
+
+#### Task 19: 秘密の値の投入と結線
+
+- **ACTION**: 本体が、Gmail の認証情報と署名を読めるようにする。Q5 の決定に従う（案 A' に決定。手元のトークンをそのまま入れる）。
+- **本体が読む形**: クライアントとトークンは、入れ物 `gmail-oauth-client` の 1 つの版にまとめる。値は `{ client_id, client_secret, refresh_token }` だけの JSON、環境変数は `GMAIL_CREDENTIALS`。タスク 14 が、この形を起動時に検査する。`gmail-refresh-token` の入れ物は、空のまま残す（料金はかからず、消すと削除の承認が要る）。
+
+  | まとめ方 | 有効な版（スライス 4 の後 → 7 の後） | 無料枠（6 版）を超える分 | 判断 |
+  |---|---|---|---|
+  | まとめない | 6 → 9 | 3 版、月 約 0.18 ドル | 採らない |
+  | **クライアントとトークンをまとめる** | 6 → 8 | 2 版、月 約 0.12 ドル | **決定（2026-12-25 にユーザーが料金を承認）。**2 つは必ず一緒に使い、一緒に入れ替える |
+  | さらに、署名・フォルダ ID・スプレッドシート ID も 1 つにまとめる | 6 → 6 | なし | 採らない。動いている設定の読み方を変え、値の入れ直しも要る。Phase 7 で `prod` の版が増えれば、同じ請求先アカウントなら結局超える。0 ドルを優先するなら、スライス 7 の着手までにこの案を選ぶ |
+
+  今の 6 版は、2026-12-25 に `dev` で確かめた。無料枠は請求先アカウントごとなので、ほかのプロジェクトの版があれば、超える分は増える。
+- **IMPLEMENT**:
+  - [人] 値を入れる。入れ物はあるので、PR より先でもよい。中身を画面・シェルの変数・履歴に出さない。認証情報は、手元の 2 つのファイルから `jq` で必要な 3 項目だけを取り出し、`gcloud secrets versions add --data-file=-` に直接渡す。署名は `umask 077` の一時ファイルに書き、`--data-file` で渡してすぐ消す（複数行なので、README 9-2 の入力の検査は使えない）。確かめるのは版の数だけにする。
+  - `identities.tf` の読み取りの権限に 2 件、`variables.tf` に版の変数 2 つ（`latest` を断る検査を付ける）、`service.tf` の `local.secret_envs` に `GMAIL_CREDENTIALS`・`MAIL_SIGNATURE`、`envs/dev/main.tf` に版、`envs/prod/main.tf` に変数（`validate` のため。先頭のコメントの変数の数も直す）。
+  - `module.tftest.hcl`：先頭の `variables`、`dev_service_settings` の秘密の値の一覧・読み取りの権限の一覧（5 → 7 件。「`gmail-*` を読まない」の条件と文言も）、`refuses_latest_*` を 2 つ。
+  - `infra/README.md`：値の入れ方、6-4 と 9 の表、8-(b)（1 回目の後に入れる値に 2 つを足す。2 回目は 37 → 39 件）、9-3 の `prod` の変数。
+- **MIRROR**: `local.secret_envs`、版の変数の検査、`refuses_latest_spreadsheet_id_version`
+- **IMPORTS**: なし
+- **GOTCHA**:
+  - 値の版がないまま適用すると、本体の新しい版が起動しない。2 つの版があることを確かめてから `plan` を作る。
+  - 手元のクライアントとトークンのファイルを残すのは、V-13・V-15 のためだけである。**それまで `revoke` も `authorize` も実行しない**（本体のトークンも切れる）。送信元のパスワードも変えない。V-15 と認可のやり直しが済んだら、すぐ消す（タスク 18）。
+  - **適用すると、コードを変えなくても、プレビューに実際の署名が出る**（今のアプリは `MAIL_SIGNATURE` を読む）。
+  - スライス 8 の後に戻すときは、コード → infra の順にする。
+  - 料金は毎月かかるので、`plan` の了承のときに示す（上の表）。
+- **VALIDATE**: `terraform test`。`plan` を示して了承を得てから、1 回で適用する。見込みは追加 2・変更 1・削除 0。適用後の差分なし。プレビューに署名が出る（文面はレポートに書かない）
+
+### スライス 8（下書き）
 
 #### Task 14: Gmail の下書き
 
 - **ACTION**: 期限を保存して下書きを作り、このスライスでは消して `FAILED`（準備中）で終える。
 - **IMPLEMENT**:
   - `utils/mime.ts`：Phase 1 の `buildRawMessage` を TypeScript に移し、複数の To と CC に対応する。出すヘッダは `From`・`To`・`Cc`（CC があるときだけ）・`Subject`・`MIME-Version`・`Content-Type`・`Content-Transfer-Encoding` に限る。
-  - `gmail.ts`：`getProfile`・`drafts.create`・`get`・`delete`。認証切れは、トークンの更新の `invalid_grant` と、Gmail の 401 とする。**V-15 の実際の値で直す。**
-  - 「戻す順番」のうち、下書きを消すところ（表の「送信を試みていない」の行）。`GMAIL_*` と `MAIL_SIGNATURE` を必須にする。
+  - `gmail.ts`：`getProfile`・`drafts.create`・`get`・`delete`。認証切れは、トークンの更新の `invalid_grant` と、Gmail の 401 とする。`invalid_grant` は公式の資料の値で、**V-15（スライス 12）の実際の値と違えば直す。**
+  - 「戻す順番」のうち、下書きを消すところ（表の「送信を試みていない」の行）。`GMAIL_CREDENTIALS`（タスク 19 の JSON。Zod で形を検査し、エラーに値を出さない）と `MAIL_SIGNATURE` を必須にする。
   - 送信用のメールでは、全ファイルの URL と署名を必須にする。`buildInvoiceEmail` はプレビューのために `url: null` を受け取れるので、欠けたまま呼ぶと「（承認・公開後に発行）」入りのメールが取引先に届く。型で分けるか、欠けていたら例外にする。本文に入れる社名・担当者名の改行は、空白にする（スライス 1 のレビューの R1-13・R1-14）。
 - **MIRROR**: `scripts/phase-1/gmail-draft-check.js:67-175`
 - **IMPORTS**: `import { gmail } from '@googleapis/gmail';`（新しい依存。2026-12-25 の最新は 22.2.0）
 - **GOTCHA**: 見出しに入る値の改行を断る（宛先を足されないように）。`draftDeleteAttemptedAt` は、**今回の呼び出しの前に読んだ値**で判定する。今回保存した値を見ると、人が送った下書きまで「自分で消した」と誤る。トークンの更新の 5xx・時間切れは、認証切れにしない。必須の変数を足すので、`ci.yml`・`.env.example`・`tests/helpers.ts` も変える。
 - **VALIDATE**: TC-FR-08-05・06。下書きを消した直後に落ちる場合と、消す応答が時間切れになる場合の両方で、次の回の 404 から「解除へ進む」になる。記録がない 404 は `SEND_UNKNOWN`。Drive の権限の操作が 0 回。保存された会社名・宛先だけがメールに入る。URL か署名が欠けていれば、下書きを作らない。社名・担当者名の改行は、本文で空白になる
 
-### スライス 8（公開と、戻す処理）
+### スライス 9（公開と、戻す処理）
 
 #### Task 15: 公開・2 回目の照合・戻す
 
 - **ACTION**: 「送信の順番」の 6・7 と、「戻す順番」の残りを作る。このスライスでは、照合の後に戻して `FAILED`（準備中）で終える。
 - **IMPLEMENT**: `drive-share.ts`：`listAnyone`・`publish`（`type: 'anyone'`・`role: 'reader'`・`allowFileDiscovery: false`）・`unpublish`。`wasPublic` は表のとおり。解除の成功は、`permissions.list` が成功し、`anyone` がないことで決める。戻すのに失敗したら、`file_states` を `REVOKE_FAILED` にし（送信の履歴の項目は変えない）、重大な警告をスレッドに出し、ERROR を残す。
+  - **同じ PR で**、`infra/README.md` の片付けと緊急停止に、公開が絡む場合を実装した名前で書き足す：対象のファイルの `permissions.list` で `type=anyone` だけを消し、同じ呼び出しで消えたことを確かめる。`wasPublic` が `true` のものは残す。請求書のフォルダ全体の `anyone` を総点検する。最後に `file_states` を実際の状態に合わせる。
 - **MIRROR**: `createDriveFolderReader`
 - **IMPORTS**: `import { auth, drive } from '@googleapis/drive';`
 - **GOTCHA**: 再試行では、保存した `wasPublic` を使い、Drive を見直して上書きしない（前の回で公開した分を「以前から公開」と誤る）。1 ファイルの権限の操作は直列にする。解除の後も約 2 分はリンクが開けることがある（Phase 1 の観測）ので、リンクでは判定しない。
 - **VALIDATE**: TC-FR-08-01・03・04・08。`wasPublic` の表の各行。各段階で落ちた後の再試行。呼ぶ Drive の操作が、`files.get` と `permissions.list`・`create`・`delete` だけであることを固定する（ファイルの更新・削除をしない）
 
-### スライス 9（送信）
+### スライス 10（送信）
 
 #### Task 16: 送信・結果不明・成功の記録
 
 - **ACTION**: 「送信の順番」の 8〜11、「送信の応答の扱い」、「再開する場所」の残りを作り、「準備中」を置き換える。
 - **IMPLEMENT**: 成功を 1 つのトランザクションで保存する（`sentAt`・`gmailMessageId`・`SENT_SAVED`、全ファイルの `file_states`、ロックの解除）。直後に完了を投稿し、`send_logs` に記録して `SENT` にする。`SEND_UNKNOWN` でも `file_states` の `lastSentAt`・`lastSentSha256`・`lastRequestId`・`shareStatus: PUBLIC`・`shareExpiresAt` を書き、ロックを外す。
+  - **同じ PR で**、`infra/README.md` の片付けに、送信が絡む場合を実装した名前で書き足す。`send.phase` で分ける。`SENT_SAVED` は、共有もロックも触らず、Phase 6 に任せる。それ以外は、先に Gmail の「送信済み」を見る。送信済みなら、このタスクが書くのと同じ `file_states` の項目を書き、`SEND_UNKNOWN` にしてロックを外す（共有は残す）。送られていなければ、下書き → 共有 → Firestore の順に戻す。`send_logs` の補い方も書く。
+  - 引き継ぎ（スライス 4 のレビュー R1-7）：送信のキューが `PAUSED` のまま放置されたことに気づく手段（停止・再開の監査ログを警告に足すなど）を、**このスライスのマージの前に**決める。
 - **MIRROR**: `saveApprovalPreview` の冪等の扱い（`firestore.ts` の `alreadySaved`）
 - **IMPORTS**: 追加なし
 - **GOTCHA**: `sendAttemptedAt`・`outcomeUnclear` の保存に失敗したら送らない。確定した拒否で `outcomeUnclear` を下ろすときは、この回の前の値に戻す。送信の成功の後に保存が失敗したら、同じ処理の中で 1 回やり直し、だめなら 503。次の回は下書きが 404 なので `SEND_UNKNOWN` になる（二重に送るより、人が確かめるほうを選ぶ）。
 - **VALIDATE**: TC-FR-08-02、TC-FR-09-01・02、TC-FR-10-05、TC-FR-12-01・03。「時間切れ → 次の回で 401」は、下書きを消せなければ `SEND_UNKNOWN` で、共有が残る。「1 回目で 401」は、下書きを消せなくても共有を戻す。記録の失敗でも、完了が知らされ、同じ請求書の次の承認が進む。どの再試行の順でも、`drafts.send` の成功は 1 回
 
-### スライス 10（訂正版）
+### スライス 11（訂正版）
 
 #### Task 17: 旧ファイルの共有の解除
 
@@ -759,16 +906,19 @@ export class FileStateSchemaError extends Error {
 - **GOTCHA**: **今送ったファイルは除く**（同じファイルに上書きした訂正では、旧ファイルと今のファイルが同じ ID になる）。行番号は保存せず、更新の直前に探す。Phase 6 の解除バッチが同じ関数を使えるようにする。
 - **VALIDATE**: TC-FR-15-03〜05。同じ ID の訂正で、今の共有が消えない
 
-### スライス 11（受入）
+### スライス 12（受入）
 
 #### Task 18: `dev` での受入と記録
 
-- **ACTION**: マージ済みの main で、下の「スライス 11」の手順を確かめ、レポートに残す。計画を `completed/` に移す。
-- **IMPLEMENT**: 見つかった問題の修正だけ。
+- **ACTION**: マージ済みの main で、下の「スライス 12」の手順を確かめ、レポートに残す。V-13 と V-15 の結果は、`phase-1-prerequisites-report.md` の「後日の記録」にも書く。計画を `completed/` に移す。
+- **IMPLEMENT**: 見つかった問題の修正と、Q5 の案 A' なら次の後始末（V-13 は、着手までに済ませておく）。
+  1. ほかの手順がすべて済んだ後に、[承認] `revoke`（V-15）。`dev` のアプリのトークンも切れるので、そのまま 1 件承認し、公開も送信もせずに `FAILED` になることを確かめる。
+  2. [人] 認可をやり直し、`gmail-oauth-client` に版 2 を入れる（タスク 19 と同じ形・同じ入れ方）。版を上げる小さい infra の PR をマージし、了承を得て適用する。1 通送れることを確かめてから、版 1 を破棄する（無効にしただけでは料金がかかる）。
+  3. 手元のトークン・クライアント・`phase-1.env` と、`scripts/phase-1/` を消す（Phase 1 の T13）。README の 2・6 の、消したファイルを指す記述も直す。
 - **MIRROR**: `docs/PRPs/reports/phase-4-request-preview-report.md` の「`dev` 実機受入の記録」
 - **IMPORTS**: なし
-- **GOTCHA**: ボタンを押すのはユーザー。使うのは、テスト用の取引先・宛先・PDF だけ。
-- **VALIDATE**: Success signal
+- **GOTCHA**: ボタンを押すのはユーザー。使うのは、テスト用の取引先・宛先・PDF だけ。`revoke` から適用までの間、`dev` では送れない。
+- **VALIDATE**: Success signal。V-13・V-15 の結果が記録されている
 
 ---
 
@@ -824,21 +974,25 @@ cd app && pnpm vitest run tests/receiver tests/app.test.ts tests/services tests/
 docker build -t viva app && docker run --rm viva node src/receiver.ts   # 設定なしでは config.invalid で終わる
 ```
 
-### スライス 4
+### スライス 4・7
 
 ```bash
 terraform fmt -check -recursive infra && terraform -chdir=infra/modules/gcp-app test
+for e in dev prod; do terraform -chdir=infra/envs/$e init -backend=false -input=false && terraform -chdir=infra/envs/$e validate; done   # 適用に使う作業ツリーとは別の worktree で行う（`-backend=false` が手元の初期化に影響しないように）
+grep -rnE 'prepare only|other than prepare' infra/modules/gcp-app   # スライス 4：何も出ない
+grep -rn 'cloudtasks.enqueuer' infra/modules/gcp-app/*.tf            # 2 行だけ（どちらもキューの単位の権限）
+git diff --stat origin/main...HEAD -- app       # 何も出ない（infra だけ）
 ```
 
 EXPECT: 成功。適用後の `plan` に差分がない
 
-### スライス 5〜10
+### スライス 5・6・8〜11
 
 ```bash
 cd app && pnpm vitest run tests/services tests/handlers tests/utils tests/config
 ```
 
-### スライス 11（`dev`。ボタンはユーザーが押す）
+### スライス 12（`dev`。ボタンはユーザーが押す）
 
 - [ ] 許可リストの宛先に 1 通届く。`[DEV]`・差出人・署名・期限・リンクが正しく、ログインなしで開ける（TC-FR-08-05、TC-NFR-02-02）
 - [ ] 2 件をまとめて送ると、`send_logs` が 2 行になる（TC-FR-12-01）
@@ -854,6 +1008,9 @@ cd app && pnpm vitest run tests/services tests/handlers tests/utils tests/config
 - [ ] Slack の管理画面のイベントの購読が `app_mention` だけである
 - [ ] 送信のキューを止めると送信が始まらず、再開すると進む。適用後の `plan` に差分がない
 - [ ] Cloud Logging に、NFR-06 の値と承認コードが出ていない（TC-NFR-06-01）
+- [ ] V-13（2026-12-31 以降、受入の着手まで）：手元のトークンで `refresh` が成功し、取得からの日数が 8 日以上と出る
+- [ ] 片付けの手順を 1 回試す：送信のキューを止めて承認し、`PROCESSING` とロックが残った状態を作る。タスクを消し、`infra/README.md` のとおりに片付けて、同じ請求書をもう一度承認できる（Firestore の変更は、ユーザーの了承の後）
+- [ ] V-15（最後に行う）：`revoke` の後の更新が `invalid_grant`。その状態で承認すると、公開も送信もせず `FAILED` になる（TC-FR-08-06）。認可をやり直して適用した後に、1 通送れる
 
 ---
 
@@ -862,7 +1019,7 @@ cd app && pnpm vitest run tests/services tests/handlers tests/utils tests/config
 - [ ] 「対象のテストケース」がすべて CI で通る
 - [ ] `dev` で、許可リストのアドレスに 1 通届く（PRD の Success signal）
 - [ ] 各段階で失敗を起こすテストが、TC-FR-08 と TC-FR-09-01・02 の結果になる
-- [ ] 待機料金のかかる資源を足していない
+- [ ] 待機料金のかかる資源を足していない（例外は秘密の値の版だけ。タスク 19 の表で了承を得た分）
 
 ## Completion Checklist
 
@@ -875,14 +1032,16 @@ cd app && pnpm vitest run tests/services tests/handlers tests/utils tests/config
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| V-13 が不合格で、7 日ごとに認証が切れる | L | スライス 4 以降が止まる | 2026-12-31 以降、最初に確かめる。それまでスライス 1〜3 を進める |
+| V-13 が不合格で、7 日ごとに認証が切れる | L | 認証情報の取り直しと、8 日以上の再確認。Gmail API をやめる場合は、スライス 8〜11 の作り直し | 2026-12-31 以降、すぐ判定する。手戻りは Q5。スライス 4〜6 は影響を受けない |
+| `revoke` や認可のやり直しを早く実行し、`dev` のアプリのトークンも切れる | L | `dev` の送信が止まり、V-13 の判定が 8 日以上延びる | `infra/README.md` 6-4 に注意を書く（タスク 9）。`revoke` は受入の最後だけ |
+| 片付けの手順が、実装とずれる | M | 手で直すときに、公開やロックを残す | 実装したスライスの PR で書き足し、マージの条件にする。受入で 1 回試す |
 | Phase 8 の測定で、受け口が 3 秒に収まらない | M | スライス 2 以降が遅れる | Phase 8 の「収まらなかったとき」に従う。スライス 1 は影響を受けない |
 | 承認のすり替え（Q1 の案 A で防げないもの） | L | 拒否した請求書が届く | `dev` は許可リストで止まる。`prod` の前に対策を決め直す |
 | Phase 6 が入るまで、途中で止まった送信が自動で直らない | M | `dev` で共有やロックが残る | 警告で気づき、手順書で片付ける。`prod` は Phase 6 の後 |
 | 時間切れの後に送り直し、前の送信も成立する | L | 二重送信 | 同じ下書きだけを、60 秒以上あけて送る。V-14 は 1 回の観測なので、保証ではない |
 | 照合した直後（送信までの間）に PDF が差し替えられる | L | 承認していない内容が届く | 送信の直前に照合する。残りは Phase 6 の警告（FR-14） |
 | Phase 8 のスライス 6 が、要る権限を外す | M | スライス 4 で戻す手間 | Q2 |
-| スライスが 11 に増え、日程の目安（1/8 まで）を超える | M | Phase 6・7 が遅れる | 1〜3 を V-13 の前に進め、4 は 2・3 と並行する |
+| スライスが 12 に増え、日程の目安（1/8 まで）を超える | M | Phase 6・7 が遅れる | V-13 を待たずに進める（Q5） |
 
 ## 計画のレビュー（2026-12-25）
 
@@ -921,8 +1080,38 @@ cd app && pnpm vitest run tests/services tests/handlers tests/utils tests/config
 | P-29（F10） | LOW | 新しい表示と `send_logs` への注入 | 直す | Task 3（スライス 1）・12、D10 |
 | P-30（F11） | LOW | 宛先の検査とメールの組み立てで、値がずれうる | 直す | Task 11・14 |
 
+### 見直し（2026-12-25、待たない進め方）
+
+ユーザーの指示による計画の変更で、レビューの指摘ではない。上の表の指摘と判断は変えていない。
+
+- **変えたこと**：V-13・V-15 を待つのを、必要なところだけにした。前のスライス 4 を、送信のキュー（4）と Gmail の秘密の値（7）に分け、後ろの番号を 1 つずらした（「番号の変更」）。Q5 を足した。
+- **上の表の読み替え**：P-20（適用すると動作が変わる）のうち、承認者はタスク 8、署名はタスク 19 の GOTCHA にある。P-8・P-18 の片付けと緊急停止は、タスク 9・15・16 に分けた。
+- **変えていないこと**：送信の設計（D1〜D16、状態・再試行・戻す順番）、要件、テストケース。
+- **見直しで見つけたこと**：送信のキューが警告の対象から漏れていた（タスク 8 に足した）。`revoke` は、同じプロジェクトのトークンをすべて無効にする（Q5）。
+
+#### 見直しのレビュー（2 回目、2026-12-25）
+
+`architect`（A）と `security-reviewer`（S）。CRITICAL 0・HIGH 2・MEDIUM 9、残りは LOW。
+
+| ID | 重大度 | 指摘 | 判断 | 反映 |
+|---|---|---|---|---|
+| P-31（A-1・A-2・S-M2） | HIGH | 片付けの手順を、実装の前の項目名で書くと、ずれても気づけない。始めてよい条件と、送信済みの場合の扱いも足りない | 直す。起こりうるスライスごとに分けて書く | Task 9・11・15・16・18、「着手の条件」 |
+| P-32（A-1・A-3・S-M4） | MEDIUM | 警告の説明文のとおりに動くと、再試行の途中で依頼し直す | 直す。条件は 1 つのまま | Task 8 |
+| P-33（A-4・S-M4・S-L3） | MEDIUM | 緊急停止の順番、残るタスク、停止中に鳴らない警告、失効の範囲が書かれていない | 直す | Task 9 |
+| P-34（A-5） | MEDIUM | 2 つ目のトークンを取ると、V-13 の判定が延び、失効の危険も増える | 直す。手元のトークンを使う案 A' を推奨にする | Q5、Task 18・19、「着手の条件」 |
+| P-35（A-6） | MEDIUM | V-13 が不合格のときの手戻りが足りない | 直す | Q5 の手戻りの表 |
+| P-36（A-7） | MEDIUM | 中止と「準備中」のログの重大度が決まっていない | 直す | Task 11・12 |
+| P-37（S-M1・S-M3、A-9・A-10・A-12・S-L1・S-L2） | MEDIUM | 秘密の値の入れ方・読む形・手元のファイルの寿命・件数とテスト・戻す順番・料金が足りない | 直す。クライアントとトークンを 1 つの版にまとめる | Task 9・14・18・19 |
+| P-38（A-11） | LOW | 「5 回・約 20 分」が送信のキューに合わない。grep が `alert.tf:11` を見つけない | 直す | Task 8・9、Validation Commands |
+| P-39（A-13・A-14） | LOW | PRD の 1 文が長い。リスクの書き方がそろっていない | 直す | PRD の Parallelism Notes、Risks |
+| P-40（A-15） | LOW | スライス 3〜5 の依頼は `logRecordedAt` が空のまま残る | 直す。除くのを推奨 | 「Phase 6・7 への引き継ぎ」 |
+| P-41（S-L4） | LOW | 受け口が送信のキューに投入できないことの検査が弱い | 直す | Task 8、Validation Commands |
+| P-42（S-L6） | LOW | `prod` で承認者の `*` を断る検査がない | Phase 7 に引き継ぐ | 「Phase 6・7 への引き継ぎ」 |
+| P-43（A-8） | LOW | 前の案 A についての指摘 | 直さない：案 A' では不要になった | - |
+| P-44（S-L5） | LOW | 承認者の Slack のユーザー ID の書き方 | 直さない：レポートには書かず、infra と Q4 には決定として残す。矛盾ではない | - |
+
 ## Notes
 
-- **信頼度**: スライス 1 は 9/10、全体は 7/10。V-13・V-15 の値と、Phase 8 の後のコードが未確定のため。
-- **未確認**: `dev` の `file_states` に古い形の文書がないこと、ボタンの操作のデータに元のメッセージのブロックが入ること、V-13・V-15、Slack の管理画面の購読の実際の値。
+- **信頼度**: スライス 4 は 9/10、全体は 7/10（V-13・V-15 の値が未確定のため）。
+- **未確認**: `dev` の `file_states` に古い形の文書がないこと、ボタンの操作のデータに元のメッセージのブロックが入ること、V-13・V-15、請求先アカウントのほかのプロジェクトに Secret Manager の版があるか、Slack の管理画面の購読の実際の値。
 - PRD の Open Questions の V-13 と、レポートの「後日の記録」は、確かめたセッションが更新する。

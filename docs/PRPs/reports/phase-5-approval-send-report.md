@@ -276,6 +276,15 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 - 本物の Firestore での同時押し（テストは、トランザクションを 1 つずつ動かす代役で、実際の再試行の動きと同じ結果を確かめた。Firestore の実際の競合の処理は確かめていない）。
 - `dev` の `approval_requests` に残る、`notifiedAt` のない `PENDING` の文書への実際の拒否（テストでは、項目のない文書を拒否できることを確かめた。そのような文書は、承認コードのハッシュ値もない場合は「無効」の返事になる）。
 
+### `dev` の実機での確認（2026-12-25）
+
+スライス 3 のマージとデプロイの後に、`dev` で確かめた。
+
+- Slack アプリの Interactivity を有効にした後、テスト用の取引先のプレビューで「拒否」を押した。約 1 秒で要約に替わり、ボタンが 2 つとも消えた。
+- ログは `decision.rejected` で、再試行はない。
+- Firestore には、`REJECTED`・`approvedBy`・`notifiedAt` が保存された。
+- 未確認：2 人の同時押しと、PR #47 より前に作られた依頼の拒否。
+
 ### 次のスライスへの引き継ぎ
 
 - スライス 5 は、`decision-service.ts` の承認の分岐（今は `not_available`）を、`confirmRejection` と同じ形の確定（`examineDecision` を渡す）に置き換える。`PROCESSING` の `send.phase` を足すときも、規則は `decision-examination.ts` の `REPLY_BY_STATUS` だけに足す。
@@ -300,3 +309,79 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 - R1-9：`runTransactionWithTimeout` の JSDoc に、時間切れの後に裏で確定することがあること、再試行で保存済みの状態を読み直す必要があることを書いた。
 - R1-10：上の引き継ぎに足した。
 - R1-11：`ApprovalRequestSchema` の JSDoc に、`approvedBy` は操作を確定した人で、`REJECTED` では拒否した人を指すこと、承認者として読むのは承認が確定した状態のときだけであることを書いた。項目は変えていない。
+
+## スライス 4（2026-12-25、ブランチ `feat/phase-5-s4`）
+
+### 概要
+
+送信のタスクに要る資源と設定を、コードより先に足した（infra と文書だけ。`app/` は変えていない）。
+
+- 送信のキュー `vivastack-invoice-<env>-send`（再試行は 5 回・最長 1,800 秒・間隔 60〜300 秒、同時の実行は 1、すべての試行をログに出す）。
+- 本体（`…-app`）だけに、そのキューへの投入の権限（`roles/cloudtasks.enqueuer`。キューの単位）。
+- 本体の環境変数 `CLOUD_TASKS_SEND_QUEUE`。
+- 警告の条件に、送信のキューを足した（条件は 1 つのまま）。説明文には、送信のキューか `/internal/tasks/decision`・`/internal/tasks/send` の失敗のときは、もう一度メンションしないことと、待つ時間（約 40 分）・`PAUSED` の確認・片付けの手順を足した。
+- 署名 `mail-signature` の入れ物（値と結線はスライス 7）。
+- `dev` の承認者を、Q4 で決めた 1 人にした。
+- 古いコメント 4 か所（`identities.tf`・`receiver.tf`・`service.tf`・`alert.tf`）を、`prepare` と `decision` に直した。
+- 手順書（`infra/README.md`）：件数の訂正、送信のキューでの警告の試し方、`customers` のタブの保護（9-4）、送信の緊急停止（11）、途中で止まった送信の片付け（12）。
+
+### タスク一覧
+
+| # | タスク | 状態 | チェックポイント（tree） |
+|---|---|---|---|
+| 8 | 送信のキュー・警告・承認者 | 完了 | `ed6612f8802d2dc62889e0abbcfb349c280f0cda`（コードとテスト。この後に `main.tf` のコメント 1 か所だけを直した。最終の tree は下の「タスク 9」の行） |
+| 9 | 手順書と、引き継いだ記録 | 完了 | `54c6379dff7ed5d7c5c940f0c885fe2e962ff67d`（この行の記入前の状態。タスク 8・9 のコードと文書、計画のスライスの表の Status を含む） |
+
+### TDD の記録
+
+- テストを先に書き（`module.tftest.hcl`）、`terraform -chdir=infra/modules/gcp-app test` で失敗を確かめた（RED）：45 件のうち 2 件が通り、2 件が失敗し、41 件が飛ばされた。失敗の理由は `google_cloud_tasks_queue.send` と `app_send_enqueuer` が「Reference to undeclared resource」（まだ宣言していない）ことで、書き間違いではない。
+- 実装の後に 45 件すべてが通った（GREEN）。
+- 足したテスト：`dev_send_queue`（名前・場所・再試行の 5 つの値・同時の実行数 1・ログの割合 1・`desired_state` が既定のまま・今のキューの値が変わらないこと）、`dev_send_enqueuer`（送信のキューへの投入は `…-app` だけ。受け口は今のキューだけ。プロジェクトの単位の権限が投入の権限でないこと）。直したテスト：本体の環境変数の一覧（`CLOUD_TASKS_SEND_QUEUE`。受け口の一覧は変えていない）、入れ物 9 件・本体が読めるのは 5 件のまま（`mail-signature` を含まない）、警告の条件（2 つのキューを 1 つの組に）、説明文（片付けの案内・`PAUSED` の確認・約 40 分・2 つの `/internal/tasks/…`）。
+
+### 検証
+
+| 項目 | 結果 |
+|---|---|
+| `terraform fmt -check -recursive infra` | 合格 |
+| `terraform -chdir=infra/modules/gcp-app test` | 合格（45 件・失敗 0） |
+| `terraform validate`（`infra/envs/dev`・`infra/envs/prod`） | どちらも合格（`init -backend=false`。作業ツリーの外のコピーで行い、手元の初期化には触れていない） |
+| `grep -rnE 'prepare only\|other than prepare' infra/modules/gcp-app` | 何も出ない |
+| `grep -rn 'cloudtasks.enqueuer' infra/modules/gcp-app/*.tf` | 2 行だけ（`slack_enqueuer`・`app_send_enqueuer`。どちらもキューの単位） |
+| `git diff --stat origin/main...HEAD -- app`（と、作業ツリーの `app`・`.claude`・`.codex`・`.agents`） | 何も出ない（infra と文書だけ。フックの設定にも触れていない） |
+| `markdownlint-cli2 "**/*.md" "#**/node_modules"` | 0 件（422 ファイル） |
+| `yamllint .` | 警告 2 件だけ（`.yamllint`・`app/pnpm-workspace.yaml` の `document-start`。変更していないファイル） |
+| `pnpm check` | 実行していない（`app/` を変えていないため） |
+
+### 本番コードの大きさ
+
+追加 78 行・削除 16 行、6 ファイル（すべて更新。`infra/modules/gcp-app/{main,identities,service,alert,receiver}.tf` と `infra/envs/dev/main.tf`。テスト・文書を除く。コメントを含む）。見込み（約 80 行・6 ファイル）のとおり。
+
+### 計画からの逸脱
+
+- 送信の緊急停止の手順の「再開」は、`desired_state = "RUNNING"` に書き換えて適用する形にした（計画は、`PAUSED` を反映してから再開も Terraform で行う、まで）。プロバイダーの定義で `desired_state` は、省略可能で、省略したときの値が `RUNNING` と書かれているが、行を消したときに実際に再開されるかは確かめていないため。`main.tf` のコメントにも同じことを書いた。
+- 手順書の新しい節の番号を、11（送信の緊急停止）と 12（途中で止まった送信の片付け）にした（計画に番号の指定はない）。警告の説明文と 8-(f) は、「12」と「`infra/README.md` の『途中で止まった送信の片付け』」で指している。
+- チェックポイントのタスク 8 の tree は、`main.tf` のコメント 1 か所の修正の前に取った（上の表）。
+- レビュー 1 回目の修正で、計画にないファイル `.github/workflows/ci.yml` を変えた：Terraform の検査に、`roles/cloudtasks.`・`cloudtasks.tasks.` の宣言が 2 件（`slack_enqueuer`・`app_send_enqueuer`）だけであることの検査を足した（R1-2。`module.tftest.hcl` では、受け口への余計な投入の権限を見つけられないため）。
+
+### 確かめられなかったこと
+
+- 実際の環境に対する `plan`・`apply`（この PR の範囲外。マージの後に、メインのセッションが行う）。計画の見込みは、追加 3（キュー・投入の権限・`mail-signature` の入れ物）・変更 2（本体のサービス・警告）・削除 0。
+- 実際のキューのログに、本文などが出ないこと（NFR-06）。適用の後に、8-(f) のとおり確かめる。
+- 送信のキューでの警告の発火（適用の後に、8-(f) の 3 つ目の組を `…-send` で試す）。
+- `desired_state` の行を消したときの動き、`PAUSED` のキューを別の適用が再開させること（どちらも見込み）。
+- `customers` のタブの保護（[人]。スライス 6 の着手まで。保護の後に、プレビューが 1 件出ることを確かめる）。
+- 手順書の「途中で止まった送信の片付け」の項目の名前（`send.leaseUntil`・`invoice_locks` の持ち主など）は、スライス 5 を実装した後に、実際の名前と突き合わせて直す。Gmail・公開・送信に関わる部分は、スライス 8 以降の実装と突き合わせる前提で、印を付けてある。
+
+### 次のスライスへの引き継ぎ
+
+- 適用は、計画の「スライス 4 の適用（1 回）」のとおり。適用の後に、`/health` の版が前と同じこと、`plan` に差分がないこと、`dev` のプレビューが 1 件出ること、送信のキューでも警告が届くことを確かめる。
+- スライス 5 は、`env.ts` に `CLOUD_TASKS_SEND_QUEUE` を必須として足す（infra は先に適用済みになる）。
+- スライス 7 は、`mail-signature` の値の投入と、本体が読む権限・環境変数の結線を行う（入れ物は作ってある）。
+
+### レビューの指摘の修正（1 回目。R1-1〜R1-6・R1-8〜R1-13・R1-16・R1-17）
+
+- infra：停止の検査を「`PAUSED` でない」に変え、警告の説明文は禁止の段落を先に置いた（順番もテストで固定）。再試行の回数のコメントを直した（R1-1・R1-4・R1-10・R1-11）。CI に投入の権限の宣言の検査を足した（R1-2。逸脱）。
+- 文書：`infra/README.md` の 11（`PAUSED` の PR でテストも変える・承認も止める方法・失効の遅れと再開の前の手順・`file_states` の探し方・再開後の 45 分）、12（探し方・省ける条件・スレッドへの連絡）、6-4（Phase 5 では先に `revoke` しない。範囲はプロジェクト）、8-(f)（5 回以上）を直した。計画の「スライス 4 の適用」に、応答中のリビジョンの承認者の確認を足し、Task 11 に `/internal/tasks/send` の認証のテストを足した（R1-3・R1-5・R1-6・R1-8・R1-9・R1-12・R1-13・R1-17）。
+- 引き継ぎ（直さない）：R1-7 は計画の Task 16、R1-14・R1-15 は Task 11 に書いた。
+- 2 回目（R2-1〜R2-5）：緊急停止で失効させた後の認可のやり直し、CI の検査の見逃し（`roles/editor`・`roles/owner` など）、テストの検査の変え方、承認者の確認のコマンド、片付けの探し方の位置を直した。最後の検証：モジュールのテスト 45 件、`validate`（dev・prod）、`pnpm check` 1,220 件（行 95.04%）、`actionlint`・`yamllint`・`markdownlint` が通った。
+- 前提（新しい付与ではない）：デプロイ用のアカウントは、`github.tf` の設定で `…-app` としてコードを動かせるので、送信のキューへの投入にも届く。以前からの前提である（R1-16）。
