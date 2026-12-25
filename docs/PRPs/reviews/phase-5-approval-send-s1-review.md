@@ -28,7 +28,7 @@
 | R1-12 | LOW | `app/tests/domain/invoice-email.test.ts` | （ts）通常の文面で複数のファイルを並べる場合と、担当者名が空白だけの場合のテストがない | 足す | 直す | fixed | `invoice-email.test.ts`：複数ファイルの通常の文面と、空白だけの担当者名を足した |
 | R1-13 | LOW | `app/src/domain/invoice-email.ts` | （security）`url: null` や署名の代わりの文言のまま、送信用のメールを作れる | 送信側では、URL と署名を必須にする | 直さない：送信側はまだない。計画の Gmail の下書きを作るタスクに書く | open | 計画に追記 |
 | R1-14 | LOW | `app/src/domain/invoice-email.ts` | （security）本文の社名・担当者名の改行を潰していない（件名には入らない） | 1 行にする | 直さない：値は社内の顧客マスタで、承認者が本文を確かめる。R1-13 と同じタスクに書く | open | 計画に追記 |
-| R1-15 | LOW | `app/src/services/drive.ts` | （code）Drive が大文字などの別の形でハッシュ値を返すと、すべての依頼が止まる（推測） | 小文字にしてから検査し、`dev` で確かめる | 直さない：止まるときは案内が出る。`dev` へのデプロイの後に、実際の PDF で確かめる | open | |
+| R1-15 | LOW | `app/src/services/drive.ts` | （code）Drive が大文字などの別の形でハッシュ値を返すと、すべての依頼が止まる（推測） | 小文字にしてから検査し、`dev` で確かめる | 直さない：止まるときは案内が出る。`dev` へのデプロイの後に、実際の PDF で確かめる | fixed | `dev` で確かめると、Drive が値を返さない PDF だった（形の違いではない）。中身から計算する修正を、別の PR（`fix/drive-hash-fallback`）で行った |
 | R1-16 | LOW | `app/src/domain/invoice-history.ts` | （security）`unknown_result` の警告に、前回の試行と内容が違うかどうかが出ない | 行に足す | 直さない：PRD（TC-FR-06-03・TC-FR-15-07）のとおり | open | |
 | R1-17 | LOW | `app/src/domain/invoice-email.ts` | （ts）`jpYm`・`jpDate` は形を検査しない | JSDoc に書く | 直さない：渡すのは検査済みの値だけ | open | |
 

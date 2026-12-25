@@ -87,6 +87,8 @@ const fileState = (fileId: string, patch: Partial<FileState> = {}): FileState =>
 
 type Setup = {
   files?: DrivePdfFile[];
+  /** PDF の中身から計算できたハッシュ値（ファイル ID → SHA-256）。既定は、どれも計算できない。 */
+  contentHashes?: Record<string, string>;
   states?: FileState[];
   extracted?: ExtractedRequest;
   text?: string;
@@ -132,6 +134,12 @@ function setup(options: Setup = {}) {
       return options.files ?? [F1];
     })
   };
+  const driveContentHasher = {
+    hashPdfContents: vi.fn(async (ids: readonly string[], _eventId: string) => {
+      calls.push('hashPdfContents');
+      return new Map(Object.entries(options.contentHashes ?? {}).filter(([id]) => ids.includes(id)));
+    })
+  };
   const slackPoster = {
     postThreadMessage: vi.fn(async (_params: { text: string; blocks: readonly unknown[] }) => {
       calls.push('post');
@@ -142,6 +150,7 @@ function setup(options: Setup = {}) {
     prepareStore,
     approvalStore: options.approvalStoreOverride ?? approvalStore,
     driveFolderReader,
+    driveContentHasher,
     geminiExtractor: { extract: vi.fn(async () => options.extracted ?? BY_MONTH) },
     customerSheetReader: { fetchCustomers: vi.fn(async () => ROWS) },
     slackPoster,
@@ -155,7 +164,18 @@ function setup(options: Setup = {}) {
   const run = (retryCount = 0) => service.handlePrepareTask({ ...TASK, text: options.text ?? TASK.text }, retryCount);
   const postedText = (index = 0): string => JSON.stringify(slackPoster.postThreadMessage.mock.calls[index]?.[0]);
   const logged = () => lines.map(line => JSON.parse(line) as Record<string, unknown>);
-  return { run, calls, prepareStore, approvalStore, driveFolderReader, slackPoster, postedText, logged, lines };
+  return {
+    run,
+    calls,
+    prepareStore,
+    approvalStore,
+    driveFolderReader,
+    driveContentHasher,
+    slackPoster,
+    postedText,
+    logged,
+    lines
+  };
 }
 
 describe('preview path (happy path)', () => {
@@ -412,14 +432,52 @@ describe('send history on the preview path (FR-06・FR-15)', () => {
     });
   });
 
-  test('TC-FR-06-06: a file without a hash stops the preview with a notice, with no buttons and no approval request', async () => {
+  test('FR-08: hashes only the files that Drive has no hash for, and saves both kinds in the approval request', async () => {
+    const noHash: DrivePdfFile = { id: 'f2', name: 'VS26-1031-02_CLS.pdf' };
+    const s = setup({ files: [F1, noHash, PREV], contentHashes: { f2: SHA_F2 } });
+
+    const result = await s.run();
+
+    expect(result.status).toBe('preview_sent');
+    expect(s.driveContentHasher.hashPdfContents.mock.calls).toEqual([[['f2'], TASK.eventId]]);
+    expect(draftFiles(s)?.map(f => [f.fileId, f.sha256])).toEqual([
+      ['f1', SHA_F1],
+      ['f2', SHA_F2]
+    ]);
+    expect(s.postedText()).toContain('approve_invoice');
+  });
+
+  test('FR-15: a hash made from the content decides between the same content and a correction', async () => {
+    const replaced: DrivePdfFile = { id: 'f1new', name: 'VS26-1031-01_CLS.pdf' };
+    const sent = [fileState('f1', { lastSendStatus: 'SENT', lastSentSha256: SHA_F1, shareStatus: 'PUBLIC' })];
+    const same = setup({ files: [replaced], states: sent, contentHashes: { f1new: SHA_F1 } });
+    const other = setup({ files: [replaced], states: sent, contentHashes: { f1new: SHA_OTHER } });
+
+    await same.run();
+    await other.run();
+
+    expect(draftFiles(same)?.[0]?.sendHistory).toBe('same_content');
+    expect(draftFiles(other)?.[0]?.sendHistory).toBe('correction');
+  });
+
+  test('tries the task again without posting when reading a PDF fails for a moment', async () => {
+    const s = setup({ files: [{ id: 'f2', name: 'VS26-1031-02_CLS.pdf' }] });
+    s.driveContentHasher.hashPdfContents.mockRejectedValueOnce(Object.assign(new Error('x'), { status: 503 }));
+
+    const result = await s.run();
+
+    expect(result).toEqual({ httpStatus: 503, status: 'retryable_error' });
+    expect(s.slackPoster.postThreadMessage).not.toHaveBeenCalled();
+  });
+
+  test('TC-FR-06-06: a file whose hash can be had neither from Drive nor from its content stops the preview with a notice, with no buttons and no approval request', async () => {
     const noHash: DrivePdfFile = { id: 'f2', name: 'VS26-1031-02_CLS.pdf' };
     const s = setup({ files: [F1, noHash] });
 
     const result = await s.run();
 
     expect(result).toEqual({ httpStatus: 200, status: 'clarification_sent' });
-    expect(s.calls).toEqual(['listPdfFiles', 'markPostAttempted', 'post', 'markPrepareDone']);
+    expect(s.calls).toEqual(['listPdfFiles', 'hashPdfContents', 'markPostAttempted', 'post', 'markPrepareDone']);
     expect(s.postedText()).toContain('VS26-1031-02_CLS.pdf');
     expect(s.postedText()).toContain('送信できません');
     expect(s.postedText()).not.toContain('VS26-1031-01_CLS.pdf');

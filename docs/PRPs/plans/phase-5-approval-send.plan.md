@@ -343,7 +343,7 @@ Sheets の権限はファイル単位なので、範囲の固定だけでは顧�
 | 本人だけの投稿 | Slack「chat.postEphemeral」 | `chat:write` で足りる。配信は保証されず、スレッドでは動きのあるスレッドだけに出る |
 | 再試行 | Cloud Tasks「Configure Cloud Tasks queues」 | 再試行が止まるのは、回数と時間の両方の上限に達したとき |
 | キューの一時停止 | Terraform `google_cloud_tasks_queue` | `desired_state`（`RUNNING`・`PAUSED`）で止められる |
-| ハッシュ値 | Drive「files」 | `sha256Checksum` は、Drive に中身があるファイルだけに付く |
+| ハッシュ値 | Drive「files」 | `sha256Checksum` は、Drive に中身があるファイルだけに付く。**普通の PDF でも付かないことがある**（2026-12-25 に `dev` で確認。仕様は「あれば返す」）。ないときは `services/drive-content.ts` で、中身から計算する |
 | 下書きの送信 | Gmail「Drafts」 | 送ると下書きは消え、新しい ID のメッセージになる |
 | Firestore の `in` | Firestore「Queries」 | 1 回に最大 30 個 |
 
@@ -696,7 +696,7 @@ export class FileStateSchemaError extends Error {
 #### Task 12: 送信前の照合
 
 - **ACTION**: 「送信の順番」の 3・4 を作り、違えば中止して知らせる。
-- **IMPLEMENT**: `drive-files.ts`（`files.get` で `id, name, trashed, parents, sha256Checksum, webViewLink`）。中止したら、プレビューのボタンを消し、変わったファイル名と依頼し直すことを、依頼者と承認者へのメンション付きでスレッドに出す。
+- **IMPLEMENT**: `drive-files.ts`（`files.get` で `id, name, trashed, parents, sha256Checksum, webViewLink`。`sha256Checksum` がなければ、プレビューと同じ `createDriveContentHasher` で中身から計算する。2 回目の照合と、Phase 6 の差し替えの警告も同じ）。中止したら、プレビューのボタンを消し、変わったファイル名と依頼し直すことを、依頼者と承認者へのメンション付きでスレッドに出す。
 - **MIRROR**: `createDriveFolderReader`（時間切れ・最小のクライアント型）
 - **IMPORTS**: `sanitizeDriveUrl`・`escapeMrkdwn`（表示するとき）
 - **GOTCHA**: 照合できない一時的な失敗は 503。404・契約に合わない応答は中止。`file_states` は書かない（中止した依頼を送信済みとして扱わない。TC-FR-08-11）。

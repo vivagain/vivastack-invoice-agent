@@ -9,7 +9,8 @@ import { createApp } from './app.ts';
 import { ConfigError, loadConfig } from './config/env.ts';
 import { createInternalPrepareHandler } from './handlers/internal-prepare.ts';
 import { createSlackEventsRouter } from './handlers/slack-events.ts';
-import { createDriveFolderReader } from './services/drive.ts';
+import { createDriveFolderReader, createReadonlyDriveClient } from './services/drive.ts';
+import { createDriveContentHasher } from './services/drive-content.ts';
 import { createApprovalStore, createEventStore, createFirestoreDb, createPrepareStore } from './services/firestore.ts';
 import { createGeminiExtractor } from './services/gemini.ts';
 import { createPrepareService } from './services/prepare-service.ts';
@@ -63,12 +64,14 @@ async function start(): Promise<void> {
     botToken: config.slackBotToken,
     logger: defaultLogger
   });
+  const driveClient = createReadonlyDriveClient();
   const prepareService = createPrepareService({
     prepareStore,
     geminiExtractor,
     customerSheetReader,
     slackPoster,
-    driveFolderReader: createDriveFolderReader({ folderId: config.driveInvoiceFolderId }),
+    driveFolderReader: createDriveFolderReader({ folderId: config.driveInvoiceFolderId, driveClient }),
+    driveContentHasher: createDriveContentHasher({ driveClient, logger: defaultLogger }),
     approvalStore: createApprovalStore(db),
     invoiceFilePrefixes: config.invoiceFilePrefixes,
     appEnv: config.appEnv,

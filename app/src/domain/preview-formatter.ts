@@ -395,7 +395,7 @@ function renderClarificationText(input: ClarificationInput): string {
       ].join('\n');
     case 'checksum_unavailable':
       return [
-        '次のファイルは、Drive から内容の識別値（SHA-256 ハッシュ値）を取得できないため、送信できません（承認のボタンは出していません）。Drive でファイルを確かめ、PDF を置き直してから、もう一度ご依頼ください:',
+        '次のファイルは、Drive から読み込めないか、大きすぎる（20 MB まで）ため、内容を確かめられず、送信できません（承認のボタンは出していません）。Drive でファイルを確かめ、PDF を置き直してから、もう一度ご依頼ください:',
         ...sanitizeList(input.fileNames)
       ].join('\n');
     case 'prev_month_available':
