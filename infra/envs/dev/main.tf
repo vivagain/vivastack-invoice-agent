@@ -36,7 +36,7 @@ module "app" {
   project_id                      = local.project_id
   project_number                  = "1089256227774"
   environment                     = local.environment
-  approver_user_ids               = ["*"]
+  approver_user_ids               = ["U0ACZGLEVHB"]
   allowed_channel_id              = "C0CV1D0H1MY"
   allowed_recipients_version      = "1"
   gemini_api_key_version          = "1"

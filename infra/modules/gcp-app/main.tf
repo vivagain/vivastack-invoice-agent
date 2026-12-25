@@ -23,6 +23,9 @@ locals {
     "gemini-api-key",
     "gmail-oauth-client",
     "gmail-refresh-token",
+    # The mail signature (name and phone number), so it is a secret and not a variable. The container only: the
+    # value and the app's access come with slice 7 of Phase 5.
+    "mail-signature",
     "slack-bot-token",
     "slack-signing-secret",
     "spreadsheet-id",
@@ -117,6 +120,46 @@ resource "google_cloud_tasks_queue" "app" {
 
   # Logs every attempt, so that the alert (alert.tf) sees a task that never reached the app. The documentation
   # does not say what the log holds, so check that no task body (the request text) is in it (NFR-06, infra/README.md 8-(f)).
+  stackdriver_logging_config {
+    sampling_ratio = 1.0
+  }
+
+  depends_on = [google_project_service.this]
+}
+
+# The queue of the send tasks, which the app adds to itself after an approval. Kept apart from the queue above: the
+# receiver cannot add to it, so a stolen receiver cannot start a send.
+#
+# A task stops only after both limits are reached (Cloud Tasks: "Configure Cloud Tasks queues"). Attempts come
+# 60, 120, 240, 300, 300... s apart, so a task that fails at once is tried 5 times or more (it goes on until
+# max_attempts and max_retry_duration are both reached), and the last attempt ends within about 40 minutes of
+# the first (1800 s + 300 s of backoff + 300 s of work). That is under the 45 minutes after which a request
+# counts as stuck, and the 1 hour of the cleanup batch (Phase 6).
+# A request that was left half way lets the next attempt take over after 330 s: the 4th run, which starts 420 s
+# after the first one (the third retry).
+# One task at a time, so that two sends never overlap.
+#
+# No desired_state: the default is RUNNING. Write "PAUSED" only to stop sends in an emergency
+# (infra/README.md 11), and write "RUNNING" to start them again. Do not only delete the line. The PR that writes
+# "PAUSED" must also change the check of desired_state in tests/module.tftest.hcl (it fails on "PAUSED").
+resource "google_cloud_tasks_queue" "send" {
+  name     = "${local.name_prefix}-send"
+  location = var.region
+
+  retry_config {
+    max_attempts       = 5
+    max_retry_duration = "1800s"
+    min_backoff        = "60s"
+    max_backoff        = "300s"
+    max_doublings      = 4
+  }
+
+  rate_limits {
+    max_concurrent_dispatches = 1
+  }
+
+  # Logs every attempt, so that the alert (alert.tf) sees a send task that never reached the app. Without it, nobody
+  # would notice. Check that no task body is in the log (NFR-06, infra/README.md 8-(f)).
   stackdriver_logging_config {
     sampling_ratio = 1.0
   }

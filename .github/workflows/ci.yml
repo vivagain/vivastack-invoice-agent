@@ -128,6 +128,30 @@ jobs:
             0) echo "::error::Do not write a secret value in Terraform. It would be kept in the state."; exit 1 ;;
             *) echo "::error::grep failed (exit status $status)."; exit "$status" ;;
           esac
+      # Only two grants of Cloud Tasks are allowed (modules/gcp-app/identities.tf): the receiver adds to the app queue,
+      # and the app adds to the send queue. A third one (a role on the project, or the receiver on the send queue)
+      # would let a stolen receiver start a send. The module test cannot see a grant that it does not name.
+      # roles/owner and roles/editor would allow it too, so they count. Comment lines do not. A role built from
+      # variables is not found.
+      - name: Cloud Tasks roles are only the two that are allowed
+        run: |
+          status=0
+          matches=$(grep -rnE --exclude-dir=.terraform --include='*.tf' --include='*.tf.json' \
+            '"(roles/(cloudtasks\.|owner"|editor")|cloudtasks\.tasks\.)' bootstrap modules envs) || status=$?
+          case "$status" in
+            0|1) ;;
+            *) echo "::error::grep failed (exit status $status)."; exit "$status" ;;
+          esac
+          matches=$(printf '%s\n' "$matches" | sed -E '/^[^:]+:[0-9]+:[[:space:]]*(#|\/\/)/d')
+          count=0
+          if [ -n "$matches" ]; then count=$(printf '%s\n' "$matches" | wc -l); fi
+          echo "Cloud Tasks roles found: $count (allowed: 2)"
+          printf '%s\n' "$matches"
+          if [ "$count" -ne 2 ]; then
+            echo "::error::Cloud Tasks roles must be exactly the two in modules/gcp-app/identities.tf" \
+              "(receiver to the app queue, app to the send queue)."
+            exit 1
+          fi
 
   tooling:
     name: Hook and script tests

@@ -17,7 +17,8 @@ resource "google_service_account" "slack" {
 }
 
 # Cloud Tasks signs its calls as this account when the receiver adds a task. The app lets it call
-# /internal/tasks/prepare only, so a stolen receiver cannot start a send or a revoke (slice 3 of Phase 8).
+# /internal/tasks/prepare and /internal/tasks/decision only, so a stolen receiver cannot start a send or a
+# revoke (slice 3 of Phase 8).
 resource "google_service_account" "intake" {
   account_id   = "${local.name_prefix}-intake"
   display_name = "Cloud Tasks caller for the Slack receiver"
@@ -29,8 +30,8 @@ resource "google_project_iam_member" "app_firestore" {
   member  = google_service_account.app.member
 }
 
-# Not used today: only the receiver adds tasks. Kept because the app will add the send tasks itself, to a
-# queue of its own (Phase 5).
+# The app adds the send tasks itself (the send queue below), and Cloud Tasks signs them as the tasks account,
+# so the app must be allowed to act as it. The receiver cannot: it acts as the intake account only.
 resource "google_service_account_iam_member" "app_acts_as_tasks" {
   service_account_id = google_service_account.tasks.name
   role               = "roles/iam.serviceAccountUser"
@@ -58,6 +59,15 @@ resource "google_cloud_tasks_queue_iam_member" "slack_enqueuer" {
   location = google_cloud_tasks_queue.app.location
   role     = "roles/cloudtasks.enqueuer"
   member   = google_service_account.slack.member
+}
+
+# The app adds a task to the send queue only. The role is on that queue, not on the project: a project role would
+# reach the queue of the receiver as well.
+resource "google_cloud_tasks_queue_iam_member" "app_send_enqueuer" {
+  name     = google_cloud_tasks_queue.send.name
+  location = google_cloud_tasks_queue.send.location
+  role     = "roles/cloudtasks.enqueuer"
+  member   = google_service_account.app.member
 }
 
 # Adding a task that is signed as the intake account needs the right to act as it. The tasks account is

@@ -94,12 +94,18 @@ resource "google_cloud_run_v2_service" "app" {
         value = google_firestore_database.this.name
       }
 
+      # The queue that the app adds the send tasks to. The app does not require it until slice 5 of Phase 5.
+      env {
+        name  = "CLOUD_TASKS_SEND_QUEUE"
+        value = google_cloud_tasks_queue.send.name
+      }
+
       env {
         name  = "TASKS_INVOKER_SA_EMAIL"
         value = google_service_account.tasks.email
       }
 
-      # The account of the receiver's calls. The app accepts it for /internal/tasks/prepare only.
+      # The account of the receiver's calls. The app accepts it for /internal/tasks/prepare and /internal/tasks/decision only.
       env {
         name  = "TASKS_INTAKE_SA_EMAIL"
         value = google_service_account.intake.email
