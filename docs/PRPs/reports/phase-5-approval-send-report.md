@@ -532,6 +532,135 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 
 2 回目（R2-1・R2-3〜R2-6）：表示の組み立ての同期の例外でも知らせと投入を行う・1 回目の表示の失敗を `decision.display_retry` で残す・`resume` とハンドラの説明・計画の Task 10 の順番・手順書の 1 行・引き継ぎを直した。R2-2 は誤指摘（投入の失敗は 503 で、警告が鳴る）。最後の検証の結果は、PR に書く。
 
+### `dev` の実機での確認（2026-12-26）
+
+スライス 5 のマージの後、main の `316c49b` を `dev` にデプロイし、テスト用の取引先のプレビューで、ユーザーが「承認して送信」を 1 回押した。結果は計画どおり。
+
+- 受け口の応答は 0.24 秒。`/internal/tasks/decision` は 200（0.79 秒）、`/internal/tasks/send` は 200（0.39 秒）。再試行はなかった。
+- ログは `decision.approved` → `send.not_ready`（INFO）。ERROR はなかった。
+- プレビューは「承認されました。送信中です」に替わり、ボタンが消えた。スレッドの知らせは「承認で送信を始めます」→「送信の機能は準備中です」の順に出た。
+- Firestore は `FAILED`・`send_not_ready`・`attempts` 1・`notifiedAt` あり・排他なし。`invoice_locks` は 0 件。送信のキューも空だった。
+- 未確認：本物の Firestore での、同じ請求書の同時の承認。`infra/README.md` 12 のスクリプト 2 つの実行。
+
+## スライス 6（2026-12-26、ブランチ `feat/phase-5-s6`）
+
+### 概要
+
+送信前の照合（送信の順番の 3・4）と、`send_logs` への記録を足した。承認された依頼の送信のタスクは、宛先の確認の後、(1) 送信の履歴（`file_states`。ファイル ID とキー）を読み直し、最後の送信の `lastRequestId` がプレビューのときと違えば `history_changed` で中止する（TC-FR-08-10）。(2) 全ファイルを Drive の `files.get`（`drive.readonly`）で確かめ、名前・ゴミ箱・親フォルダ（請求書のフォルダの直下）・ハッシュ値のどれかが違えば `files_changed` で中止する（TC-FR-08-07・09）。どちらも通っても、これまでどおり `send_not_ready` で `FAILED` にする。中止の知らせは、依頼者と承認者へのメンション付きで、スレッドに出す（`files_changed` は、違いのあったファイルの名前を 1 行ずつ添える）。`file_states` は書かない（TC-FR-08-11）。
+
+`FAILED` と `REJECTED` は、知らせ（と表示）に加えて `send_logs` にファイルごとに 1 行を記録し、`approval_requests` の `logRecordedAt` を保存する。知らせ・表示と記録は、一方が失敗しても、もう一方を行い、判定（`FAILED`・`REJECTED`）は変えない。失敗した分だけを、再試行（503）でやり直す。
+
+### タスク一覧
+
+| # | タスク | 状態 | チェックポイント（tree） |
+|---|---|---|---|
+| 12 | 送信前の照合 | 完了 | `22d560993e598ed8dfa0c39342a49e78cc7556d9`（タスク 13 の先に書いたテストが失敗している状態を含む） |
+| 13 | `send_logs` への記録 | 完了 | `7bd9e2e484a424a97e49f86c7f06e77dd0bf0773`（コードとテスト。この節・`infra/README.md` 12 の 1 行・計画の Status は含まない） |
+
+### TDD の記録
+
+テストを先に書き、失敗（RED）を確かめてから実装した（スライス 5 では守れなかった点）。
+
+- タスク 12：`tests/services/drive-files.test.ts`（19 件）は、モジュールがない状態で失敗（import できない）→ `drive-files.ts` で 19 件が通った。`tests/services/send-reconcile.test.ts`（照合と記録の呼び出し。23 件）は、実装の前に 20 件が失敗（履歴を読まない・Drive を呼ばない・`markLogRecorded` がない、など。期待どおりの理由）。照合の部分（15 件）は、`send-service.ts` で通った。途中で、フィクスチャのファイル ID に `.` が入っていて、実際のファイル ID の形（`getFileStates` が検査する）に合わないことが分かり、フィクスチャを直した（`id-<名前の . を - にしたもの>`。影響は `send-flow`・`decision-approve-flow` の 3 か所）。
+- タスク 13：`tests/services/send-log.test.ts`（20 件）はモジュールがない状態で失敗 → `send-log.ts` で通った。`decision-reject-flow`（6 件）・`decision-store`（4 件）・`decision-examination`（1 件）・`firestore`（2 件）のテストを先に書いて失敗（12 件）を確かめた後、`logRecordedAt`・`markLogRecorded`・`recordRejection` を実装した。
+- 意図的な誤りの確認（6 通り。どれもテストが落ちることを確かめ、元に戻した）：
+
+  | 入れた誤り | 落ちたテスト |
+  |---|---|
+  | 履歴の読み直しの結果を使わない | 4 件 |
+  | `lastRequestId` を比べない | 4 件 |
+  | 追記の前に、組が既にあるかを確かめない | 3 件 |
+  | `RAW` を `USER_ENTERED` にする | 2 件 |
+  | ゴミ箱のファイルを違いとしない | 2 件 |
+  | 記録の失敗で、知らせを行わない | 1 件 |
+
+### 実装した内容
+
+- `services/drive-files.ts`（新規）：`createDriveFileChecker`。`files.get`（`fields: 'id, name, trashed, parents, sha256Checksum'`）だけを呼ぶ。違いは、`unreadable`（404・契約に合わない応答・別のファイルの応答）・`trashed`・`moved`・`renamed`・`content_changed`。違いのあるものをすべて返す。`sha256Checksum` を返さないファイルは、プレビューと同じ `createDriveContentHasher` で、まとめて 1 回で計算する（計算できなければ、同じと言えないので `content_changed`）。404 以外の失敗・時間切れ（1 件 15 秒）は例外にして、再試行に任せる。
+- `services/send-log.ts`（新規）：`createSendLogWriter`。1 行目の見出し（`send_logs!1:1`）から列を決め、17 の見出しが 1 つずつなければ、書かずに `send_log.header_invalid`（ERROR）で止める。`request_id`・`drive_file_id` の列だけを `batchGet` で読み、ない組だけを、1 回の `append`（`RAW`・`INSERT_ROWS`・範囲 `send_logs!A1`）で書く。範囲はすべて `send_logs!` で始まる。スコープは `spreadsheets`。見出しにない余分な列は空で書く。
+- `services/send-service.ts`：`failureReasonOf`（45 分 → 承認者 → 宛先。通れば `undefined`）の後に、`reconcile`（履歴 → Drive）を足した。`FAILED` にする道は `fail(stop)` の 1 つのまま。`SendFailureReason` に `history_changed`・`files_changed`（どちらも WARNING。`send.history_changed`・`send.files_changed`）を足した。`concludeFailure` が、済んでいない分（`notifiedAt` が空なら知らせ、`logRecordedAt` が空なら記録）をそれぞれ行い、片方が失敗しても、もう片方は行う。`settle` は、`FAILED` で `notifiedAt` か `logRecordedAt` が空なら、その分だけをやり直す。
+- `services/send-store.ts`：`failAndUnlock` が `changedFileIds` を `send` に残す（知らせの再試行でも、ファイル名を出すため）。`markLogRecorded` を足した（`markNotified` と同じ形。2 つを 1 つの関数にまとめた）。
+- `services/firestore.ts`：`approval_requests` に `logRecordedAt`（なければ `null`。スライス 3〜5 で終わった既存の文書も契約を通る）、`send` に `changedFileIds`（なければ空）を足した。新しい文書は `logRecordedAt: null` で作る。
+- `services/decision-service.ts`・`decision-store.ts`・`decision-examination.ts`：拒否の確定の後、表示と記録をそれぞれ行う（`finishRejection`）。`redisplay`（再試行）の条件を、「`notifiedAt` か `logRecordedAt` が空」にした。`markLogRecorded` を足した。記録の呼び出しは、`recordRejection`（関数）として渡す（`decision-service.ts` は、記録の部品を import しない）。
+- `domain/preview-formatter.ts`：`bulletOf`（知らせの箇条書きの 1 行。ファイル名を 1 行にして、`mrkdwn` 用にエスケープする）。
+- `index.ts`：照合・記録の部品の組み立て（Drive のクライアント・ハッシュ値の計算・履歴のストアは、プレビューのものと共有）。
+- `infra/README.md` 12：手で片付けた依頼（`manual_cleanup`）に、記録も補われること（`logRecordedAt` が空のため）を 1 行足した。
+
+### 判断した点
+
+- **拒否の行の `approved_by` は空にした。**`approval_requests` の `approvedBy` は「拒否した人」だが、列の名前が `approved_by` なので、承認した人と取り違えないように、拒否の行では空にした。拒否した人は、Slack のスレッドで分かる。変えるなら、`toRecords`（`send-log.ts`）の 1 行。
+- **中止したときのプレビューの表示は、替えない。**承認の時点で、プレビューは「承認されました。送信中です」に替わり、ボタンはすでにない（スライス 5）。計画の「ボタンを消し」は、これで満たされている。中止の知らせは、スレッドに出す。表示を「中止」に替えるかは、送信が実際に動くスライスで決める（送信のタスクに、表示を替える部品を渡すことになる）。
+- **履歴の契約に合わない文書は、中止にせず、再試行（最後は `retries_exhausted`、ERROR）にした。**直らない異常なので、人が調べるのがよい。理由コードを増やさなかった。
+- **`share_status` は、以前から公開が残るファイル（`PUBLIC`・`REVOKE_FAILED`）だけ、その状態と期限を出す。**ほかは `PRIVATE`・空。このスライスでは、公開も解除もしていないため。
+- **`files.get` の `fields` に `webViewLink` を入れていない**（計画は入れる）。今は使わず、メール本文の URL は公開の後に作るため。スライス 8 以降で必要なら足す。
+- **`send_logs` の `to_emails`・`cc_emails` は、コンマ（空白なし）でつなぐ。**
+- 記録の失敗は WARNING（`send.log_failed`・`decision.log_failed`）。見出しの不足だけは ERROR（`send_log.header_invalid`。書き込み側が出す）。ERROR は警告が鳴るので、台帳の見出しが壊れたことに人が気づける。
+
+### 検証
+
+| 項目 | 結果 |
+|---|---|
+| `cd app && pnpm check` | 合格（2 回目のレビューの修正の後。48 ファイル・1,458 件。行カバレッジ 95.60%、分岐 94.16%。`drive-files.ts`・`send-log.ts`（分岐 83.78%）・`send-service.ts`（行 98.97%）・`send-store.ts`・`decision-service.ts`・`decision-store.ts`・`decision-examination.ts` は行 98% 以上） |
+| `markdownlint-cli2 "**/*.md" "#**/node_modules"` | 0 件（426 ファイル） |
+| 本体を CI と同じ環境変数で起動（`node src/index.ts`。外部には接続しない） | `/health` が 200。`/internal/tasks/send` は、トークンなしで 401 |
+| `yamllint .` | 警告 2 件だけ（変更していないファイルの `document-start`） |
+
+### 本番コードの大きさ
+
+追加 714 行・削除 110 行、13 ファイル（新規 3・更新 10。`app/src` だけ。テスト・文書を除く。レビューの修正の後。修正の前は、追加 644 行・削除 63 行、10 ファイル）。見込み（約 500 行・8 ファイル）と上限（600 行）を、114 行（追加の行数）超えた。修正で、`runWithTimeout` を `utils/timeout.ts` に移した（`drive.ts` から 25 行減り、新規 33 行）。純増は 22 行（照合の上限・`pairKey`・`isHeader`・コメント）で、機能は足していない。ドキュメントコメントと空行を除いた実質のコードは、追加で約 472 行（新規 2 ファイルで約 242 行）。ファイル数は上限（15）の内。超えた分は、`send-log.ts`（219 行。見出しの検査・組の読み直し・行の組み立て・時間切れ）と `send-service.ts`（記録と知らせを別々に行う分）。削った抽象化はなく、`markNotified` と `markLogRecorded` は、1 つの関数にまとめて重複を避けた。
+
+### 計画からの逸脱
+
+- チェックポイントは、計画どおり、タスク 12 と 13 で別々に取った。タスク 12 の tree には、先に書いたタスク 13 のテスト（失敗している）が入っている。
+- Files to Change にないファイルを変えた：`services/decision-store.ts`・`decision-examination.ts`・`decision-service.ts`・`services/send-store.ts`・`domain/preview-formatter.ts`・`index.ts`（拒否の記録・`logRecordedAt`・知らせの箇条書き・組み立て）。計画の Task 13 が、`decision-service.ts` の拒否と `send-service.ts` の終わりの状態の両方から呼ぶと決めているため、必要な変更。
+- `files.get` の `fields` に `webViewLink` を入れていない（上の「判断した点」）。
+- `send` に `changedFileIds` を足した（計画にない項目）。知らせの再試行でファイル名を出すため。
+- テストの部品：`tests/services/send-flow-setup.ts`（`send-flow.test.ts` の組み立てを移して共有）を足した。フィクスチャのファイル ID の形を、実際の形（`.` を含まない）に直した。`decision-approve-flow.test.ts` の「`send-service.ts` は Drive・Sheets などを import しない」の検査は、照合と記録の部品の**型だけ**の import（`import type`）を許すように変えた（Google のライブラリは読まないまま）。
+- 本番コードの行数が、上限を超えた（上の「本番コードの大きさ」）。
+
+### 確かめられなかったこと
+
+- 本物の Drive・Sheets・Firestore への接続（このスライスは、外部のサービスに接続しない決まり）。次を `dev` で確かめる：(1) 承認の後に PDF を差し替える・名前を変える・ゴミ箱に入れると、`files_changed` で中止して、スレッドに違いのあったファイル名が出る。(2) 拒否と中止で、`send_logs` に行が 1 ファイル 1 行で増え、`=` で始まる値が文字のまま入る。同じ依頼の再実行で行が増えない。(3) `customers` のタブの保護（`infra/README.md` 9-4）の後でも、`send_logs` への追記だけが成功する。(4) `drive.readonly` のスコープで、`files.get` がテスト用の PDF のメタデータを読める（`parents` が返ること）。
+- Drive の `files.get` が `parents` を返すこと（公式の資料で確かめた形で作ったが、実機では未確認。返らなければ、全ファイルが `moved` で中止する。安全な側に倒れる）。
+- Sheets の `append` で、`send_logs` の表の先頭（`A1`）から表の終わりを正しく見つけること（見出しの下に追記されること）。
+- 同じ依頼の拒否・中止の記録が、同時に 2 つ動いたときの行の重複（読み直しと追記の間に、別の実行が追記する場合）。送信のキューは同時の実行が 1 なので、中止の記録は起きにくい。一方、`decision` のキューは同時の実行を 1 に絞っていないので、拒否を素早く 2 回押すと、拒否の確定は 1 回でも、記録が同時に 2 つ走り、同じ行が 2 つ入りうる。排他は足していない（`send_logs` は判定に使わない台帳なので、まれに重なった行は 1 件として読む。`infra/README.md` 9-2 と `send-log.ts` のコメントに書いた）。
+
+### 次のスライスへの引き継ぎ
+
+- スライス 8 以降が `send.phase` を増やすときも、照合（`reconcile`）は `CHECKING` の入口と、`DRAFTED`・`PUBLISHING` の再開（順番の 2〜4 をもう一度）で使う。2 回目の照合（公開の後）は、`driveFileChecker.checkFiles` をそのまま使える。
+- `send_logs` の成功の行（`APPROVED_SENT`・`SEND_UNKNOWN`）は、`SendLogEntry`（`send-log.ts`）の `status` と、`toRecords` の `sent_at`・`gmail_message_id`・共有の列を広げる。`send_status` を増やすときは、`approved_by` の扱い（拒否では空）を、状態ごとに決める。
+- 中止したときのプレビューの表示（「承認されました。送信中です」のまま）を替えるかを、スライス 8 で決める。
+- Phase 6：**スライス 3〜5 の間に終わった依頼は、`logRecordedAt` が空のままである**（記録する処理がなかった）。補わずに除くことを勧める（スライス 6 を `dev` にデプロイした日時より前のもの。`dev` のテストの依頼だけ）。`logRecordedAt` が空の `FAILED` の依頼に送信のタスクが来ると、記録（と、知らせが空なら知らせ）を補う。
+- 見出しの `send_logs` が壊れたとき（`send_log.header_invalid` の ERROR）は、台帳の 1 行目を `infra/README.md` 9 の見出しに戻せば、次の再試行で記録される。尽きた分は Phase 6 が補う。
+- Phase 6：記録の再試行が尽きた依頼は、`FAILED` だけでなく `REJECTED` も補う。拒否のタスクが尽きるともう来ないため、`logRecordedAt` が空のまま残る（見出しの崩れや権限切れが長く続いたときも同じ）。
+
+### レビューの指摘の修正（1 回目。R1-1・R1-2・R1-3・R1-4・R1-6〜R1-10）
+
+動きが変わる R1-1・R1-7・R1-8 は、テストを先に書いて、失敗を確かめてから直した。
+
+| 指摘 | 対応 |
+|---|---|
+| R1-1 | `send-service.ts`：`reconcile` の全体を、200 秒の上限（`RECONCILE_LIMIT_MS`。処理の期限 240 秒より短くする理由をコメントに書いた）で包み、過ぎたら例外にして既存の `catch` の道に乗せた。偽のタイマーのテスト 2 件（照合が終わらないとき、1 回目は `retryable_error` で排他を外し、知らせも記録も出さない／4 回目は `retries_exhausted` の `FAILED` で、ロックが外れ、知らせと記録が出る）は、直す前は 5 秒で時間切れ（RED）だった。 |
+| R1-2 | `utils/timeout.ts`（新規）に `runWithTimeout(timeoutMs, 文言, run)` を移した。`drive.ts`・`drive-content.ts`・`drive-files.ts`・`send-log.ts`・`send-service.ts` で使う。エラーの文言は変えていない（Drive は `drive.ts` の `DRIVE_TIMEOUT_MESSAGE`）。`sheets.ts`・`gemini.ts` は変えていない。 |
+| R1-3 | `send-log.test.ts`：鍵の列が Z と AA・AA と AB・AZ と BA にあるときの `batchGet` の範囲と、重複の判定のテスト 3 件。テストの代役の列の文字の読み方が、1 文字だけに対応していたので直した（本番コードの誤りではない）。`columnLetter` は export していない。 |
+| R1-4 | 文書だけ：「確かめられなかったこと」を正しい説明にし、`infra/README.md` 9-2 と `send-log.ts` のコメントに、まれに同じ行が重なること・1 件として読むことを書いた。排他は足していない。 |
+| R1-6 | 「次のスライスへの引き継ぎ」に、記録の再試行が尽きた `REJECTED` も Phase 6 が補うことを足した。 |
+| R1-7 | `files_changed` の文を「PDF が変わっていたか、確かめられなかったため、…」にした（`send-reconcile.test.ts` の期待を先に変え、失敗を確かめた）。 |
+| R1-8 | `firestore.ts`：`files` を `.min(1)`。`send-flow.test.ts` に、`files` が空の依頼は照合（Drive）に進まず、`abandoned`（ERROR `send.invalid_request`）になるテストを足した（直す前は失敗）。フィクスチャ `approvalRequest` の既定の `files` が空だったため、1 件にし、`decision-store.test.ts` の空のファイルの 2 件（ロックを取らない前提のもの）を、1 件の依頼の前提（ロック 2 件）に直した。 |
+| R1-9 | `send-log.ts`：`pairKey` に切り出し、`as Header` を型ガード `isHeader` にした。 |
+| R1-10 | `send-log.test.ts`：見出しの行に `values` がない → 書かずに `SendLogSchemaError`（ERROR）、組の列に `values` がない → 全行を書く、の 2 件。 |
+
+検証（最後に 1 回）：`pnpm check` 合格（biome ci・tsc・47 ファイル 1,454 件。行 95.60%・分岐 94.16%）、`markdownlint-cli2` 0 件、`yamllint .` は警告 2 件だけ（変更していないファイルの `document-start`）。
+
+### レビューの指摘の修正（2 回目。R2-1〜R2-6）
+
+メインのセッションが直した。テストと文の補強だけで、動きは変えていない。
+
+- R2-1・R2-2：照合の上限（200 秒）を、処理の期限（240 秒）から計算する形にした。テストは、上限の 1 ミリ秒前までは結果が出ないことと、時計を進めても 4 回目の `FAILED` が期限に間に合うことを確かめる。上限を 250 秒に変えると 2 件とも落ちることを確かめ、元に戻した。
+- R2-3：上限を過ぎても、始めた読み取りは裏で続く（結果は捨てる）ことを、コメントに書いた。スライス 8 以降で照合に書き込みを足すときは、signal で止める。
+- R2-4・R2-5：`utils/timeout.ts` のテスト 3 件と、空の `files` を契約が断るテスト 1 件を足した。
+- R2-6：`send_logs` の行が重なる条件を、「拒否・中止の記録が同時に 2 つ走ったとき」に直した。
+
 ## スライス 7（2026-12-26、ブランチ `feat/phase-5-s7`。スライス 5・6 と並行）
 
 ### 概要

@@ -355,6 +355,7 @@ export const SEND_PHASES = ['CHECKING', 'DRAFTED', 'PUBLISHING', 'SENDING', 'SEN
  * - `attempts`: 排他を**取れた**回数（Cloud Tasks のヘッダの回数は使わない）。
  * - `startedAt`: 承認を確定して `PROCESSING` にした日時。45 分の規則の起点。
  * - `failureReason`: 中止の固定の理由コード（`FAILED` のとき）。
+ * - `changedFileIds`: 送信前の照合（Drive）で、プレビューのときと違っていたファイルの ID。中止の知らせを出し直すときに、ファイル名を示すために残す。なければ空。
  */
 export const SendStateSchema = z.object({
   phase: z.enum(SEND_PHASES),
@@ -362,7 +363,8 @@ export const SendStateSchema = z.object({
   leaseUntil: timestampSchema.nullable(),
   attempts: z.number().int().nonnegative(),
   startedAt: timestampSchema,
-  failureReason: z.string().nullable().default(null)
+  failureReason: z.string().nullable().default(null),
+  changedFileIds: z.array(z.string()).default([])
 });
 
 /** 検証済みの `send`。 */
@@ -383,6 +385,9 @@ export type SendState = z.infer<typeof SendStateSchema>;
  * `notifiedAt`: 結果の表示（拒否では、プレビューを「拒否しました」に替えること）が済んだ日時。済んでいなければ `null`。
  *   この項目ができる前に作られた文書（`dev` の `PENDING`）にはないので、なくても契約に合い、`null` として読む。新しい文書は `null` で作る。
  *
+ * `logRecordedAt`: `send_logs` に記録できた日時（拒否・失敗などの終わりの状態のとき）。記録できていなければ `null`。
+ *   この項目ができる前に作られた文書（スライス 3〜5 で終わった依頼）にはないので、なくても契約に合い、`null` として読む（記録は補われていない）。新しい文書は `null` で作る。
+ *
  * `files[]` は、対象のファイル自身の値と、その請求書の最後の送信の値を分けて持つ（最後の送信は別のファイルのことがある）：
  * - 対象のファイル自身: `fileId`・`fileName`・`webViewLink`・`invoiceKey`・`sha256`（プレビューのときの PDF のハッシュ値）・
  *   `shareStatus`・`shareExpiresAt`（このファイル自身の共有の状態。記録がなければ `PRIVATE`・`null`）。
@@ -400,6 +405,7 @@ export const ApprovalRequestSchema = z.object({
   requestedBy: z.string(),
   approvedBy: z.string().nullable(),
   notifiedAt: timestampSchema.nullable().default(null),
+  logRecordedAt: timestampSchema.nullable().default(null),
   send: SendStateSchema.nullable().default(null),
   status: z.enum(['POSTING', 'PENDING', 'PROCESSING', 'SENT', 'REJECTED', 'FAILED', 'EXPIRED', 'SEND_UNKNOWN']),
   customer: z.object({
@@ -412,26 +418,28 @@ export const ApprovalRequestSchema = z.object({
   targetMonth: yearMonthString,
   approveCodeHash: sha256Schema,
   rejectCodeHash: sha256Schema,
-  files: z.array(
-    z.object({
-      fileId: z.string(),
-      fileName: z.string(),
-      webViewLink: z.string().nullable(),
-      invoiceKey: invoiceKeySchema,
-      sha256: sha256Schema,
-      sendHistory: z.enum(SEND_HISTORIES),
-      alreadySent: z.boolean(),
-      lastSentAt: timestampSchema.nullable(),
-      lastSendStatus: sendStatusSchema.nullable(),
-      lastFileId: z.string().nullable(),
-      lastRequestId: z.string().nullable(),
-      lastShareStatus: shareStatusSchema.nullable(),
-      lastShareExpiresAt: jstDateString.nullable(),
-      shareStatus: shareStatusSchema,
-      shareExpiresAt: jstDateString.nullable(),
-      otherRevokeFailed: z.boolean()
-    })
-  ),
+  files: z
+    .array(
+      z.object({
+        fileId: z.string(),
+        fileName: z.string(),
+        webViewLink: z.string().nullable(),
+        invoiceKey: invoiceKeySchema,
+        sha256: sha256Schema,
+        sendHistory: z.enum(SEND_HISTORIES),
+        alreadySent: z.boolean(),
+        lastSentAt: timestampSchema.nullable(),
+        lastSendStatus: sendStatusSchema.nullable(),
+        lastFileId: z.string().nullable(),
+        lastRequestId: z.string().nullable(),
+        lastShareStatus: shareStatusSchema.nullable(),
+        lastShareExpiresAt: jstDateString.nullable(),
+        shareStatus: shareStatusSchema,
+        shareExpiresAt: jstDateString.nullable(),
+        otherRevokeFailed: z.boolean()
+      })
+    )
+    .min(1), // 空の依頼は、送信前の照合を素通りする（照合する対象がない）ので、契約に合わないものとして扱う
   previewEstimatedExpiresAt: jstDateString,
   createdAt: timestampSchema,
   expiresAt: timestampSchema,
@@ -444,7 +452,15 @@ export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 /** {@link ApprovalStore.beginApprovalPosting} に渡す、ストアが状態・時刻を補う前の承認依頼。 */
 export type ApprovalRequestDraft = Omit<
   ApprovalRequest,
-  'status' | 'previewMessageTs' | 'approvedBy' | 'notifiedAt' | 'send' | 'createdAt' | 'expiresAt' | 'updatedAt'
+  | 'status'
+  | 'previewMessageTs'
+  | 'approvedBy'
+  | 'notifiedAt'
+  | 'logRecordedAt'
+  | 'send'
+  | 'createdAt'
+  | 'expiresAt'
+  | 'updatedAt'
 >;
 
 /** 送信履歴の参照と、承認依頼の投稿前後の保存を行うストア。更新はすべて `prepare` 実行リースを検証する。 */
@@ -588,6 +604,7 @@ export function createApprovalStore(
           previewMessageTs: null,
           approvedBy: null,
           notifiedAt: null,
+          logRecordedAt: null,
           send: null,
           createdAt: nowTs,
           expiresAt: Timestamp.fromMillis(now.getTime() + APPROVAL_TTL_MS),

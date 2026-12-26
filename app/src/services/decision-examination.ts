@@ -52,7 +52,7 @@ type ProceedExamination<Action extends DecisionTaskPayload['action']> = Readonly
 
 /**
  * 拒否の判定の結果。`reply`（本人だけに返事を出す。状態は変えない）・`proceed`（確定してよい）・
- * `redisplay`（①②を通り、`REJECTED` で、押した人が拒否した人と同じで、結果の表示（`notifiedAt`）がまだ済んでいない。表示だけをやり直す）。
+ * `redisplay`（①②を通り、`REJECTED` で、押した人が拒否した人と同じで、結果の表示（`notifiedAt`）か `send_logs` への記録（`logRecordedAt`）がまだ済んでいない。済んでいない分だけをやり直す）。
  */
 export type RejectionExamination =
   ReplyExamination | ProceedExamination<'reject'> | Readonly<{ kind: 'redisplay'; request: ApprovalRequest }>;
@@ -181,14 +181,14 @@ function checkStatus(
 }
 
 /**
- * 結果の表示だけをやり直す場合か。条件は、`REJECTED`・押したのが拒否・拒否した人と押した人が同じ・`notifiedAt` が空、のすべて。
- * 承認者の設定や 72 時間の期限は見ない（拒否はすでに確定している）。
+ * 結果の表示と `send_logs` への記録の、済んでいない分だけをやり直す場合か。条件は、`REJECTED`・押したのが拒否・拒否した人と押した人が同じ・
+ * `notifiedAt` か `logRecordedAt` が空、のすべて。承認者の設定や 72 時間の期限は見ない（拒否はすでに確定している）。
  */
 const isRedisplayOfRejection = (request: ApprovalRequest, payload: DecisionTaskPayload): boolean =>
   request.status === 'REJECTED' &&
   payload.action === 'reject' &&
   request.approvedBy === payload.userId &&
-  request.notifiedAt === null;
+  (request.notifiedAt === null || request.logRecordedAt === null);
 
 /**
  * 承認の確定の後、送信のタスクの投入をやり直す場合か。条件は、`PROCESSING`・押したのが承認・承認した人と押した人が同じ・

@@ -77,15 +77,23 @@ function setup(
     await options.markNotified?.();
     current = { ...current, notifiedAt: Timestamp.fromDate(BEFORE_EXPIRY) };
   });
+  const markLogRecorded = vi.fn(async () => {
+    events.push('markLogRecorded');
+    current = { ...current, logRecordedAt: Timestamp.fromDate(BEFORE_EXPIRY) };
+  });
+  const recordRejection = vi.fn(async (_request: ApprovalRequest) => {
+    events.push('record');
+  });
   const updateMessage = vi.fn(async (params: UpdateMessageParams) => {
     events.push('updateMessage');
     await options.updateMessage?.(params);
   });
   const postEphemeral = vi.fn(async (_params: PostEphemeralParams) => {});
   const service = createDecisionService({
-    decisionStore: { getApprovalRequest, confirmRejection, confirmApproval: unexpected, markNotified },
+    decisionStore: { getApprovalRequest, confirmRejection, confirmApproval: unexpected, markNotified, markLogRecorded },
     slackPoster: { postEphemeral, updateMessage, postThreadMessage: unexpected },
     enqueueSendTask: unexpected,
+    recordRejection,
     approvers: options.approvers ?? { kind: 'users', userIds: [APPROVER, OTHER_APPROVER] },
     logger,
     clock: () => (typeof options.now === 'function' ? options.now() : (options.now ?? BEFORE_EXPIRY))
@@ -99,6 +107,8 @@ function setup(
     service,
     confirmRejection,
     markNotified,
+    markLogRecorded,
+    recordRejection,
     updateMessage,
     postEphemeral,
     events,
@@ -111,7 +121,7 @@ function setup(
 }
 
 describe('a rejection by an approver (TC-FR-07-04: the status changes and nothing else is touched)', () => {
-  test('confirms the rejection once, then replaces the preview and saves the notice, in this order', async () => {
+  test('confirms the rejection once, then replaces the preview, saves the notice, records it in the log and saves that, in this order', async () => {
     const s = setup();
 
     const result = await s.service.handleDecision(reject());
@@ -123,7 +133,7 @@ describe('a rejection by an approver (TC-FR-07-04: the status changes and nothin
       examine: expect.any(Function)
     });
     expect(s.confirmed).toEqual([APPROVER]);
-    expect(s.events).toEqual(['updateMessage', 'markNotified']);
+    expect(s.events).toEqual(['updateMessage', 'markNotified', 'record', 'markLogRecorded']);
     expect(s.markNotified).toHaveBeenCalledExactlyOnceWith(REQUEST_ID);
     expect(s.stored()).toMatchObject({ status: 'REJECTED', approvedBy: APPROVER });
   });
@@ -374,7 +384,8 @@ describe('a second press after the rejection ("already rejected")', () => {
       pending({
         status: 'REJECTED',
         approvedBy: APPROVER,
-        notifiedAt: notifiedAt === null ? null : Timestamp.fromDate(notifiedAt)
+        notifiedAt: notifiedAt === null ? null : Timestamp.fromDate(notifiedAt),
+        logRecordedAt: notifiedAt === null ? null : Timestamp.fromDate(notifiedAt)
       })
     );
 

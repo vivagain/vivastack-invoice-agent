@@ -103,6 +103,20 @@ describe('examineDecision: types of the outcomes by the action', () => {
     expect(examineDecision(rejected, reject(), context).kind).toBe('redisplay');
   });
 
+  test('redisplays a rejection while either the notice or the record in the log is still missing, and not when both are done', () => {
+    const done = Timestamp.fromDate(NOW);
+    const base = { status: 'REJECTED', approvedBy: APPROVER } as const;
+
+    const kinds = [
+      { notifiedAt: null, logRecordedAt: null },
+      { notifiedAt: done, logRecordedAt: null },
+      { notifiedAt: null, logRecordedAt: done },
+      { notifiedAt: done, logRecordedAt: done }
+    ].map(patch => examineDecision(found({ ...base, ...patch }), reject(), context).kind);
+
+    expect(kinds).toEqual(['redisplay', 'redisplay', 'redisplay', 'reply']);
+  });
+
   test('leaves the status alone when nothing but the approver differs', () => {
     expect(
       examineDecision(found({ notifiedAt: Timestamp.fromDate(NOW) }), approve({ userId: 'U0000003' }), context)

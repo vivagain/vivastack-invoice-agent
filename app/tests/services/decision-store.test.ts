@@ -341,6 +341,47 @@ describe('createDecisionStore.markNotified', () => {
   });
 });
 
+describe('createDecisionStore.markLogRecorded', () => {
+  const rejected = (patch: Record<string, unknown> = {}) => ({
+    ...approvalRequest({ status: 'REJECTED', approvedBy: USER }),
+    ...patch
+  });
+
+  test('saves the time of the record, and keeps the notice as it was', async () => {
+    const { db, docs } = createFakeFirestore({ [PATH]: rejected() });
+
+    await createDecisionStore(db, () => NOW).markLogRecorded(REQUEST_ID);
+
+    expect(docs.get(PATH)).toMatchObject({
+      status: 'REJECTED',
+      logRecordedAt: Timestamp.fromDate(NOW),
+      notifiedAt: null
+    });
+  });
+
+  test('keeps the first time when it is saved again', async () => {
+    const first = Timestamp.fromDate(new Date('2026-10-15T01:30:00.000Z'));
+    const { db, docs } = createFakeFirestore({ [PATH]: rejected({ logRecordedAt: first }) });
+
+    await createDecisionStore(db, () => NOW).markLogRecorded(REQUEST_ID);
+
+    expect(docs.get(PATH)?.logRecordedAt).toEqual(first);
+  });
+
+  test.each([
+    ['a missing document', undefined],
+    ['a request that is not rejected', approvalRequest()]
+  ])('throws on %s, writing nothing', async (_name, doc) => {
+    const { db, docs } = createFakeFirestore(doc ? { [PATH]: doc } : {});
+    const before = new Map(docs);
+
+    await expect(createDecisionStore(db, () => NOW).markLogRecorded(REQUEST_ID)).rejects.toThrow(
+      'approval request is not rejected'
+    );
+    expect(docs).toEqual(before);
+  });
+});
+
 describe('createDecisionStore.confirmApproval', () => {
   const REPLY: ApprovalExamination = {
     kind: 'reply',
@@ -366,7 +407,7 @@ describe('createDecisionStore.confirmApproval', () => {
   });
 
   test('writes nothing and throws when the judgement lets a rejection proceed (it is not an approval)', async () => {
-    const { db, docs } = createFakeFirestore({ [PATH]: approvalRequest({ files: [] }) });
+    const { db, docs } = createFakeFirestore({ [PATH]: approvalRequest() });
 
     await expect(
       createDecisionStore(db, () => NOW).confirmApproval({
@@ -382,8 +423,8 @@ describe('createDecisionStore.confirmApproval', () => {
     expect([...docs.keys()]).toEqual([PATH]);
   });
 
-  test('re-reads the document in the transaction, and approves a request with no file without any lock', async () => {
-    const { db, docs } = createFakeFirestore({ [PATH]: approvalRequest({ files: [] }) });
+  test('re-reads the document in the transaction, and approves a request and takes the locks of its file', async () => {
+    const { db, docs } = createFakeFirestore({ [PATH]: approvalRequest() });
     const examine = vi.fn(
       (lookup: DecisionLookup): ApprovalExamination =>
         lookup.kind === 'found' ? { kind: 'proceed', action: 'approve', request: lookup.request } : REPLY
@@ -396,9 +437,13 @@ describe('createDecisionStore.confirmApproval', () => {
     });
 
     expect(result.kind).toBe('proceed');
-    expect(examine).toHaveBeenCalledExactlyOnceWith({ kind: 'found', request: approvalRequest({ files: [] }) });
+    expect(examine).toHaveBeenCalledExactlyOnceWith({ kind: 'found', request: approvalRequest() });
     expect(docs.get(PATH)).toMatchObject({ status: 'PROCESSING', approvedBy: USER });
-    expect([...docs.keys()]).toEqual([PATH]);
+    expect([...docs.keys()].sort()).toEqual([
+      PATH,
+      'invoice_locks/file_id-VS26-1031-01_CLS-pdf',
+      'invoice_locks/key_26-1031-1_cls'
+    ]);
   });
 
   test('refuses a request id that cannot be a document id, and lets a timeout out', async () => {

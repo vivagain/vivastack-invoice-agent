@@ -5,9 +5,13 @@
 import { auth, drive, type drive_v3 } from '@googleapis/drive';
 import type { DrivePdfFile } from '../domain/drive-matcher.ts';
 import { SHA256_HEX_PATTERN } from '../domain/invoice-history.ts';
+import { runWithTimeout } from '../utils/timeout.ts';
 
 /** Google Drive 読み取り専用 OAuth スコープ。 */
 export const DRIVE_READONLY_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+
+/** Drive への要求が上限を過ぎたときのエラーの文言。 */
+export const DRIVE_TIMEOUT_MESSAGE = 'Google Drive request timeout';
 
 const FOLDER_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const PAGE_SIZE = 1000;
@@ -54,30 +58,6 @@ export type DriveListClient = Readonly<{
  */
 export const createReadonlyDriveClient = (): drive_v3.Drive =>
   drive({ version: 'v3', auth: new auth.GoogleAuth({ scopes: [DRIVE_READONLY_SCOPE] }) });
-
-/**
- * 時間の上限を付けて Drive への要求を行う。認証の待ちや、応答の中身の読み込みにも効く。
- *
- * @param timeoutMs - 上限（ミリ秒）。
- * @param run - 要求。上限を過ぎると、渡した signal が中止になる。
- * @returns `run` の結果。
- * @throws {Error} 上限を過ぎた場合（値は含めない）、または `run` が失敗した場合。
- */
-export async function runWithTimeout<T>(timeoutMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error('Google Drive request timeout'));
-      controller.abort();
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([run(controller.signal), timeoutPromise]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 /** {@link createDriveFolderReader} の設定。`folderId` 以外は既定値（15s/ページ・全体 40s・20 ページ）とテスト用の差し替え。 */
 export type DriveFolderReaderOptions = Readonly<{
@@ -139,7 +119,7 @@ export function createDriveFolderReader(options: DriveFolderReaderOptions): Driv
   const query = `'${options.folderId}' in parents and mimeType = 'application/pdf' and trashed = false`;
 
   const fetchPage = (pageToken: string | undefined, timeoutMs: number) =>
-    runWithTimeout(timeoutMs, signal =>
+    runWithTimeout(timeoutMs, DRIVE_TIMEOUT_MESSAGE, signal =>
       client.files.list(
         {
           q: query,

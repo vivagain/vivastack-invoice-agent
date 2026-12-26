@@ -6,7 +6,8 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { Logger } from '../utils/logger.ts';
-import { DriveLimitError, runWithTimeout } from './drive.ts';
+import { runWithTimeout } from '../utils/timeout.ts';
+import { DRIVE_TIMEOUT_MESSAGE, DriveLimitError } from './drive.ts';
 
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
 const DEFAULT_FILE_TIMEOUT_MS = 30_000;
@@ -130,7 +131,9 @@ export function createDriveContentHasher(options: DriveContentHasherOptions): Dr
   /** 1 件のハッシュ値。やり直しても得られないときは、理由をログに残して `undefined` を返す。 */
   async function hashOrExplain(fileId: string, eventId: string, timeoutMs: number): Promise<string | undefined> {
     try {
-      const sha256 = await runWithTimeout(timeoutMs, signal => hashContent(fileId, timeoutMs, signal));
+      const sha256 = await runWithTimeout(timeoutMs, DRIVE_TIMEOUT_MESSAGE, signal =>
+        hashContent(fileId, timeoutMs, signal)
+      );
       if (sha256 === undefined) logger.warn('drive.hash_file_too_large', { eventId, component: 'drive' });
       return sha256;
     } catch (error) {

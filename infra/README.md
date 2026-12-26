@@ -730,6 +730,7 @@ rm -f app.tfplan
      `customer_id`, `company_name`, `aliases`, `contact_name`, `to_emails`, `cc_emails`, `is_active`
    - `send_logs` タブの 1 行目ヘッダー:
      `request_id`, `target_month`, `customer_id`, `company_name`, `drive_file_id`, `file_name`, `to_emails`, `cc_emails`, `requested_by`, `approved_by`, `send_status`, `sent_at`, `share_status`, `share_expires_at`, `revoked_at`, `gmail_message_id`, `note`
+   - `send_logs` は人が読むための台帳で、判定には使わない。まれに、同じ `request_id`・`drive_file_id` の行が重なることがある（拒否・中止の記録が同時に 2 つ走ったとき）。1 件として読む。
    - フォルダ ID・スプレッドシート ID・テスト顧客のメールアドレスは git・ドキュメント・レポートに書かない。
 
 #### ステップ 3: Phase 4 の 5 件の秘密の値を投入する（[人]）
@@ -1051,7 +1052,7 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
    EOF
    ```
 
-   `failureReason` の `manual_cleanup` は、手で片付けた印である。`notifiedAt` は空のままなので、送信のタスクが残っていれば、知らせを出して終わる（先にタスクを消してあれば、何も起きない）。
+   `failureReason` の `manual_cleanup` は、手で片付けた印である。`notifiedAt` と `logRecordedAt` は空のままなので、送信のタスクが残っていれば、知らせを出し、`send_logs` に記録（`note` は `manual_cleanup`）して終わる（先にタスクを消してあれば、何も起きない。`send_logs` には、必要なら手で 1 行足す）。
 
 **原則：** 下書き → 共有 → Firestore の順に片付ける。Firestore を手で直すのは、`dev` でも、先にユーザーの了承を得てから行う。直した後は、その依頼のスレッドに「送信されずに終わった」と書く（プレビューの表示は変わらないため）。同じ請求書は、もう一度メンションして、新しい依頼として始める。
 

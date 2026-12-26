@@ -24,7 +24,13 @@ export const SEND_LEASE_MS = 330_000;
 
 /** `FAILED` にした理由（`send.failureReason`。`send_logs` の `note` にも使う）。 */
 export type SendFailureReason =
-  'send_not_ready' | 'recipient_not_allowed' | 'approver_removed' | 'retries_exhausted' | 'stale_request';
+  | 'send_not_ready'
+  | 'recipient_not_allowed'
+  | 'approver_removed'
+  | 'history_changed'
+  | 'files_changed'
+  | 'retries_exhausted'
+  | 'stale_request';
 
 /** 排他を取った結果。 */
 export type SendClaim =
@@ -44,6 +50,8 @@ export type FailAndUnlockParams = Readonly<{
   leaseToken: string;
   /** 中止の固定の理由コード（`send.failureReason`）。 */
   reason: SendFailureReason;
+  /** 照合で違いが見つかったファイルの ID（`files_changed` のとき）。`send.changedFileIds` に保存する。 */
+  changedFileIds?: readonly string[];
   /** 処理の期限（排他を取ってから 240 秒）。過ぎていれば何も書かない。 */
   deadline: Date;
 }>;
@@ -82,6 +90,13 @@ export type SendStore = Readonly<{
    * @throws {Error} 文書がない・`FAILED` でない、または Firestore の時間切れ・通信失敗のとき。
    */
   markNotified: (requestId: string) => Promise<void>;
+  /**
+   * `FAILED` の依頼に、`send_logs` に記録できた日時（`logRecordedAt`）を保存する。すでにあれば何もしない（最初の日時を残す）。
+   *
+   * @param requestId - 承認依頼の ID。
+   * @throws {Error} 文書がない・`FAILED` でない、または Firestore の時間切れ・通信失敗のとき。
+   */
+  markLogRecorded: (requestId: string) => Promise<void>;
 }>;
 
 /**
@@ -156,7 +171,13 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
       const locks = await Promise.all(lockRefs.map(lockRef => tx.get(lockRef)));
       tx.update(ref, {
         status: 'FAILED',
-        send: { ...snap.data()?.send, leaseToken: null, leaseUntil: null, failureReason: params.reason },
+        send: {
+          ...snap.data()?.send,
+          leaseToken: null,
+          leaseUntil: null,
+          failureReason: params.reason,
+          ...(params.changedFileIds !== undefined && { changedFileIds: [...params.changedFileIds] })
+        },
         updatedAt: Timestamp.fromDate(now)
       });
       locks.forEach((lock, index) => {
@@ -166,16 +187,25 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
       return 'failed';
     });
 
-  const markNotified = (requestId: string): Promise<void> =>
-    transaction(async tx => {
-      const ref = requestRef(requestId);
-      const snap = await tx.get(ref);
-      const data = snap.data();
-      if (!snap.exists || data?.status !== 'FAILED') throw new Error('approval request is not failed');
-      if (data.notifiedAt instanceof Timestamp) return;
-      const now = Timestamp.fromDate(clock());
-      tx.update(ref, { notifiedAt: now, updatedAt: now });
-    });
+  /** `FAILED` の依頼に、日時の項目（`notifiedAt`・`logRecordedAt`）を 1 度だけ保存する。すでにあれば最初の日時を残す。 */
+  const markFailed =
+    (field: 'notifiedAt' | 'logRecordedAt') =>
+    (requestId: string): Promise<void> =>
+      transaction(async tx => {
+        const ref = requestRef(requestId);
+        const snap = await tx.get(ref);
+        const data = snap.data();
+        if (!snap.exists || data?.status !== 'FAILED') throw new Error('approval request is not failed');
+        if (data[field] instanceof Timestamp) return;
+        const now = Timestamp.fromDate(clock());
+        tx.update(ref, { [field]: now, updatedAt: now });
+      });
 
-  return { claim, release, failAndUnlock, markNotified };
+  return {
+    claim,
+    release,
+    failAndUnlock,
+    markNotified: markFailed('notifiedAt'),
+    markLogRecorded: markFailed('logRecordedAt')
+  };
 }

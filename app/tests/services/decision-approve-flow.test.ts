@@ -36,7 +36,7 @@ const FILE_A = approvalFile('VS26-1031-01_CLS.pdf');
 const FILE_B = approvalFile('VS26-1031-02_CLS.pdf');
 /** 請求書のキーが別（ファイルも別）の請求書。 */
 const FILE_C = { ...approvalFile('VS26-1031-03_CLS.pdf'), invoiceKey: '26-1031-3_cls' };
-const LOCK_IDS = ['key_26-1031-1_cls', 'file_id-VS26-1031-01_CLS.pdf', 'file_id-VS26-1031-02_CLS.pdf'];
+const LOCK_IDS = ['key_26-1031-1_cls', 'file_id-VS26-1031-01_CLS-pdf', 'file_id-VS26-1031-02_CLS-pdf'];
 
 const approve = (patch: Partial<DecisionTaskPayload> = {}): DecisionTaskPayload => ({
   requestId: REQUEST_ID,
@@ -88,6 +88,7 @@ function setup(
     decisionStore: createDecisionStore(fake.db, () => NOW),
     slackPoster: { postEphemeral, updateMessage, postThreadMessage },
     enqueueSendTask,
+    recordRejection: async () => {},
     approvers: { kind: 'users', userIds: [APPROVER, OTHER_APPROVER] },
     logger,
     clock: () => NOW
@@ -171,7 +172,7 @@ describe('TC-FR-07-03: an approval makes the request PROCESSING, takes the locks
 
     await s.service.handleDecision(approve());
 
-    expect(s.lockIds().sort()).toEqual([...LOCK_IDS, 'key_26-1031-3_cls', 'file_id-VS26-1031-03_CLS.pdf'].sort());
+    expect(s.lockIds().sort()).toEqual([...LOCK_IDS, 'key_26-1031-3_cls', 'file_id-VS26-1031-03_CLS-pdf'].sort());
   });
 
   test('does not touch Drive, Sheets or the history: it reads and writes only the request and the locks', async () => {
@@ -194,7 +195,10 @@ describe('TC-FR-07-03: an approval makes the request PROCESSING, takes the locks
     'src/handlers/internal-send.ts'
   ])('%s imports nothing of Drive, Gmail, Sheets, the Google libraries or the mail', file => {
     const source = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
-    const imports = [...source.matchAll(/^import[^;]*?from '([^']+)'/gms)].map(match => match[1] ?? '');
+    // 照合と記録の部品は、型だけを import する（実体は `index.ts` が渡す。Google のライブラリは、サービスからは読まない）
+    const imports = [...source.matchAll(/^import (type )?[^;]*?from '([^']+)'/gms)]
+      .filter(match => !(match[1] !== undefined && /\/(drive-files|send-log)\.ts$/.test(match[2] ?? '')))
+      .map(match => match[2] ?? '');
 
     expect(imports.length).toBeGreaterThan(0);
     for (const specifier of imports) {

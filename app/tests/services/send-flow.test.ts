@@ -4,12 +4,8 @@
  * テストする。排他・再試行・45 分・宛先の確認・中止の知らせ・ログの重大度を、保存された文書で確かめる。
  */
 import { Timestamp } from '@google-cloud/firestore';
-import { describe, expect, test, vi } from 'vitest';
-import type { ApproverPolicy, RecipientPolicy } from '../../src/config/env.ts';
-import type { ApprovalRequest } from '../../src/services/firestore.ts';
-import { createSendService } from '../../src/services/send-service.ts';
-import { createSendStore, SEND_LEASE_MS, type SendStore } from '../../src/services/send-store.ts';
-import type { PostThreadMessageParams } from '../../src/services/slack-poster.ts';
+import { describe, expect, test } from 'vitest';
+import { createSendStore, SEND_LEASE_MS } from '../../src/services/send-store.ts';
 import {
   approvalFile,
   approvalRequest,
@@ -17,57 +13,8 @@ import {
   REQUEST_ID,
   sendState
 } from '../approval-request-fixture.ts';
-import { createFakeFirestore, type StoredDoc } from '../fake-firestore.ts';
-import { createCapturingLogger } from '../helpers.ts';
-
-const PATH = `approval_requests/${REQUEST_ID}`;
-const STARTED = new Date('2026-10-15T02:00:00.000Z');
-const NOW = new Date(STARTED.getTime() + 60_000);
-const ALLOWED: RecipientPolicy = { kind: 'allowlist', emails: ['cls@example.com', 'cc@example.com'] };
-const LOCK_IDS = ['key_26-1031-1_cls', 'file_id-VS26-1031-01_CLS.pdf', 'file_id-VS26-1031-02_CLS.pdf'];
-const lockOf = (requestId: string): StoredDoc => ({ requestId, lockedAt: Timestamp.fromDate(STARTED) });
-const initialLocks = (requestId = REQUEST_ID): Record<string, StoredDoc> =>
-  Object.fromEntries(LOCK_IDS.map(id => [`invoice_locks/${id}`, lockOf(requestId)]));
-
-type Wrap = (store: SendStore) => SendStore;
-
-function setup(
-  request: ApprovalRequest | StoredDoc | undefined = processingRequest(),
-  options: {
-    now?: Date | (() => Date);
-    approvers?: ApproverPolicy;
-    recipients?: RecipientPolicy;
-    extraDocs?: Record<string, StoredDoc>;
-    fake?: Parameters<typeof createFakeFirestore>[1];
-    wrap?: Wrap;
-    post?: (params: PostThreadMessageParams) => Promise<void>;
-  } = {}
-) {
-  const fake = createFakeFirestore(
-    { ...(request === undefined ? {} : { [PATH]: request as StoredDoc }), ...initialLocks(), ...options.extraDocs },
-    options.fake
-  );
-  const { logger, lines } = createCapturingLogger();
-  const clock = () => (typeof options.now === 'function' ? options.now() : (options.now ?? NOW));
-  const realStore = createSendStore(fake.db, clock);
-  const postThreadMessage = vi.fn(async (params: PostThreadMessageParams) => {
-    await options.post?.(params);
-    return { ok: true, ts: '1700000009.000100' } as const;
-  });
-  const service = createSendService({
-    sendStore: options.wrap?.(realStore) ?? realStore,
-    slackPoster: { postThreadMessage },
-    approvers: options.approvers ?? { kind: 'users', userIds: ['U0000001'] },
-    recipients: options.recipients ?? ALLOWED,
-    logger,
-    clock
-  });
-  const logged = () => lines.map(line => JSON.parse(line) as Record<string, unknown>);
-  const lockIds = () =>
-    [...fake.docs.keys()].filter(path => path.startsWith('invoice_locks/')).map(path => path.slice(14));
-  const noticeText = () => postThreadMessage.mock.calls[0]?.[0].text;
-  return { ...fake, realStore, service, postThreadMessage, logged, lines, lockIds, noticeText };
-}
+import type { StoredDoc } from '../fake-firestore.ts';
+import { LOCK_IDS, lockOf, NOW, PATH, STARTED, setup, type Wrap } from './send-flow-setup.ts';
 
 describe('the send task for an approved request (only the skeleton: nothing is sent yet)', () => {
   test('stops with send_not_ready: FAILED, the lease and the locks released, and the thread told', async () => {
@@ -108,23 +55,28 @@ describe('the send task for an approved request (only the skeleton: nothing is s
     const s = setup(undefined, {
       extraDocs: {
         'invoice_locks/key_26-1031-1_cls': lockOf('EvOther01'),
-        'invoice_locks/file_id-VS26-1031-01_CLS.pdf': {}
+        'invoice_locks/file_id-VS26-1031-01_CLS-pdf': {}
       }
     });
 
     await s.service.handleSend(REQUEST_ID);
 
-    expect(s.lockIds().sort()).toEqual(['file_id-VS26-1031-01_CLS.pdf', 'key_26-1031-1_cls']);
+    expect(s.lockIds().sort()).toEqual(['file_id-VS26-1031-01_CLS-pdf', 'key_26-1031-1_cls']);
   });
 
-  test('does not read or write anything of Drive, Sheets, the history or the logs of sending', async () => {
+  test('reads the history and checks Drive, but writes no file_states and reads no customers', async () => {
     const s = setup(undefined, { extraDocs: { 'file_states/file-1': { fileId: 'file-1' } } });
 
     await s.service.handleSend(REQUEST_ID);
 
     expect(s.docs.get('file_states/file-1')).toEqual({ fileId: 'file-1' });
-    expect(s.getAllCalls).toEqual([]);
-    expect(s.queryCalls).toEqual([]);
+    expect([...s.docs.keys()].filter(path => path.startsWith('customers'))).toEqual([]);
+    // 履歴の読み直し：ファイル ID とキーの 2 回（どちらも読み取り）
+    expect(s.getAllCalls).toHaveLength(1);
+    expect(s.queryCalls).toEqual([
+      expect.objectContaining({ collection: 'file_states', field: 'invoiceKey', op: 'in' })
+    ]);
+    expect(s.checkFiles).toHaveBeenCalledOnce();
   });
 });
 
@@ -474,8 +426,9 @@ describe('after FAILED is saved, a failure to tell (the retry only posts and sav
     expect(s.postThreadMessage).toHaveBeenCalledTimes(2);
   });
 
-  test('does nothing for a failed request that was told already', async () => {
-    const s = setup(processingRequest({ status: 'FAILED', notifiedAt: Timestamp.fromDate(NOW) }));
+  test('does nothing for a failed request that was told and recorded already', async () => {
+    const done = Timestamp.fromDate(NOW);
+    const s = setup(processingRequest({ status: 'FAILED', notifiedAt: done, logRecordedAt: done }));
     const before = structuredClone(s.docs.get(PATH));
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('ignored');
@@ -549,6 +502,16 @@ describe('a request that the task has nothing to do with', () => {
     expect(s.logged()).toContainEqual(
       expect.objectContaining({ message: 'send.invalid_request', severity: 'ERROR', ...(problems && { problems }) })
     );
+    expect(s.postThreadMessage).not.toHaveBeenCalled();
+  });
+
+  test('does not go on to the check when the request has no files (an empty list would pass any check)', async () => {
+    const s = setup(processingRequest({ files: [] }));
+
+    expect(await s.service.handleSend(REQUEST_ID)).toBe('abandoned');
+
+    expect(s.checkFiles).not.toHaveBeenCalled();
+    expect(s.logged()).toContainEqual(expect.objectContaining({ message: 'send.invalid_request', severity: 'ERROR' }));
     expect(s.postThreadMessage).not.toHaveBeenCalled();
   });
 

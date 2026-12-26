@@ -1,7 +1,7 @@
 /**
  * @module services/decision-service
  * 承認・拒否のボタンの操作を確かめ、結果に応じて本人だけに返事を出す。
- * 拒否は確定する（`REJECTED` にして、プレビューを「拒否しました」に替える。スライス 3）。
+ * 拒否は確定する（`REJECTED` にして、プレビューを「拒否しました」に替え、`send_logs` に記録する。スライス 3・6）。
  * 承認は確定し（`PROCESSING` にして、請求書のロックを取る）、プレビューを「承認されました」に替えて、スレッドに知らせてから、送信のタスクを投入する（スライス 5）。
  */
 
@@ -23,6 +23,9 @@ import type { ApprovalRequest } from './firestore.ts';
 import type { SlackEphemeralPoster, SlackMessageUpdater, SlackPoster } from './slack-poster.ts';
 import type { EnqueueSendTask } from './tasks-rest.ts';
 
+/** 拒否を `send_logs` に記録する（`REJECTED`。ファイルごとに 1 行。同じ依頼を 2 回記録しても、行は増えない）。 */
+export type RecordRejection = (request: ApprovalRequest) => Promise<void>;
+
 export type { DecisionReply } from './decision-examination.ts';
 
 /**
@@ -41,8 +44,9 @@ export type DecisionService = Readonly<{
    * ③依頼の状態 ④承認者 ⑤72 時間の期限。
    *
    * - 確かめた結果が返事なら、本人だけに返す。
-   * - 拒否が通れば、①〜⑤をトランザクションの中でやり直して確定し、プレビューを「拒否しました」に替えて、`notifiedAt` を保存する。
-   *   再試行では、コードの検査の後に、`REJECTED` で同じ人の拒否で `notifiedAt` が空のときだけ、表示のやり直しに進む。
+   * - 拒否が通れば、①〜⑤をトランザクションの中でやり直して確定し、プレビューを「拒否しました」に替えて `notifiedAt` を保存し、
+   *   `send_logs` に記録して `logRecordedAt` を保存する（表示と記録は、一方が失敗しても、もう一方を行う）。
+   *   再試行では、コードの検査の後に、`REJECTED` で同じ人の拒否で `notifiedAt` か `logRecordedAt` が空のときだけ、その分のやり直しに進む。
    * - 承認が通れば、同じように確定し（`PROCESSING`・請求書のロック）、プレビューを替え、スレッドに知らせ、`send-<requestId>` のタスクを投入する（この順）。
    *   再試行では、コードの検査の後に、`PROCESSING` で同じ人の承認で送信がまだ始まっていなければ、同じ順に全部をやり直す
    *   （投入は、同じ名前なら重複で成功。知らせは 2 回出てよい）。表示の更新・知らせの失敗では、投入を止めない
@@ -62,6 +66,8 @@ export type DecisionServiceOptions = Readonly<{
   slackPoster: SlackEphemeralPoster & SlackMessageUpdater & Pick<SlackPoster, 'postThreadMessage'>;
   /** 送信のタスクを投入する（`…-send` のキュー）。 */
   enqueueSendTask: EnqueueSendTask;
+  /** 拒否の `send_logs` への記録。 */
+  recordRejection: RecordRejection;
   /** 承認・拒否を許す人。 */
   approvers: ApproverPolicy;
   logger: Logger;
@@ -89,7 +95,15 @@ const REPLY_TEXTS: Readonly<Record<DecisionReply, string>> = {
  * @returns {@link DecisionService} 実装オブジェクト。
  */
 export function createDecisionService(options: DecisionServiceOptions): DecisionService {
-  const { decisionStore, slackPoster, enqueueSendTask, approvers, logger, clock = () => new Date() } = options;
+  const {
+    decisionStore,
+    slackPoster,
+    enqueueSendTask,
+    recordRejection,
+    approvers,
+    logger,
+    clock = () => new Date()
+  } = options;
 
   /** 確かめる規則に渡す条件。呼ぶたびに今の時刻を取る（確定のトランザクションの中でも、同じ規則で判定する）。 */
   const context = (): ExaminationContext => ({ approvers, now: clock() });
@@ -160,7 +174,27 @@ export function createDecisionService(options: DecisionServiceOptions): Decision
     return 'reject_confirmed';
   }
 
-  /** 拒否の操作。確定（まだなら）→ 表示の更新 → `notifiedAt` の保存。 */
+  /** 拒否を `send_logs` に記録し、`logRecordedAt` を保存する。失敗しても、拒否の判定は変えない（再試行で、この分だけをやり直す）。 */
+  async function recordLog(request: ApprovalRequest): Promise<DecisionOutcome> {
+    const { requestId } = request;
+    try {
+      await recordRejection(request);
+      await decisionStore.markLogRecorded(requestId);
+    } catch (error) {
+      logger.warn('decision.log_failed', { requestId, outcome: 'retryable_error', component: 'sheets', error });
+      return 'retryable_error';
+    }
+    return 'reject_confirmed';
+  }
+
+  /** 拒否の結果の、済んでいない分（表示・記録）をそれぞれ行う。一方の失敗で、もう一方を止めない。 */
+  async function finishRejection(payload: DecisionTaskPayload, request: ApprovalRequest): Promise<DecisionOutcome> {
+    const shown = request.notifiedAt === null ? await showRejection(payload, request) : 'reject_confirmed';
+    const recorded = request.logRecordedAt === null ? await recordLog(request) : 'reject_confirmed';
+    return shown === 'reject_confirmed' && recorded === 'reject_confirmed' ? 'reject_confirmed' : 'retryable_error';
+  }
+
+  /** 拒否の操作。確定（まだなら）→ 表示の更新と `notifiedAt` の保存 → `send_logs` への記録と `logRecordedAt` の保存。 */
   async function handleRejection(payload: RejectionPayload, lookup: DecisionLookup): Promise<DecisionOutcome> {
     const examination = examineDecision(lookup, payload, context());
     if (examination.kind === 'reply') return answer(payload, examination);
@@ -170,7 +204,7 @@ export function createDecisionService(options: DecisionServiceOptions): Decision
         outcome: 'in_progress',
         component: 'decision'
       });
-      return showRejection(payload, examination.request);
+      return finishRejection(payload, examination.request);
     }
     // 読み取りの後に、ほかの操作が状態を変えたかもしれないので、確定のトランザクションの中で同じ規則をやり直す
     const confirmed = await decisionStore.confirmRejection({
@@ -182,7 +216,7 @@ export function createDecisionService(options: DecisionServiceOptions): Decision
     if (confirmed.kind === 'proceed') {
       logger.info('decision.rejected', { requestId: payload.requestId, outcome: 'rejected', component: 'decision' });
     }
-    return showRejection(payload, confirmed.request);
+    return finishRejection(payload, confirmed.request);
   }
 
   /**

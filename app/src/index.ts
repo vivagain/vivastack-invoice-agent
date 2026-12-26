@@ -14,9 +14,11 @@ import { createDecisionService } from './services/decision-service.ts';
 import { createDecisionStore } from './services/decision-store.ts';
 import { createDriveFolderReader, createReadonlyDriveClient } from './services/drive.ts';
 import { createDriveContentHasher } from './services/drive-content.ts';
+import { createDriveFileChecker } from './services/drive-files.ts';
 import { createApprovalStore, createFirestoreDb, createPrepareStore } from './services/firestore.ts';
 import { createGeminiExtractor } from './services/gemini.ts';
 import { createPrepareService } from './services/prepare-service.ts';
+import { createSendLogWriter } from './services/send-log.ts';
 import { createSendService } from './services/send-service.ts';
 import { createSendStore } from './services/send-store.ts';
 import { createCustomerSheetReader } from './services/sheets.ts';
@@ -71,15 +73,18 @@ async function start(): Promise<void> {
     botToken: config.slackBotToken,
     logger: defaultLogger
   });
+  const sendLogWriter = createSendLogWriter({ spreadsheetId: config.spreadsheetId, logger: defaultLogger });
   const driveClient = createReadonlyDriveClient();
+  const driveContentHasher = createDriveContentHasher({ driveClient, logger: defaultLogger });
+  const approvalStore = createApprovalStore(db);
   const prepareService = createPrepareService({
     prepareStore,
     geminiExtractor,
     customerSheetReader,
     slackPoster,
     driveFolderReader: createDriveFolderReader({ folderId: config.driveInvoiceFolderId, driveClient }),
-    driveContentHasher: createDriveContentHasher({ driveClient, logger: defaultLogger }),
-    approvalStore: createApprovalStore(db),
+    driveContentHasher,
+    approvalStore,
     invoiceFilePrefixes: config.invoiceFilePrefixes,
     appEnv: config.appEnv,
     shareTtlDays: config.shareTtlDays,
@@ -97,12 +102,20 @@ async function start(): Promise<void> {
       serviceAccountEmail: config.tasksInvokerSaEmail,
       timeoutMs: SEND_ENQUEUE_TIMEOUT_MS
     }).enqueueSendTask,
+    recordRejection: request => sendLogWriter.record(request, { status: 'REJECTED', note: '' }),
     approvers: config.approvers,
     logger: defaultLogger
   });
   const sendHandler = createInternalSendHandler({
     sendService: createSendService({
       sendStore: createSendStore(db),
+      approvalStore,
+      driveFileChecker: createDriveFileChecker({
+        folderId: config.driveInvoiceFolderId,
+        driveClient,
+        contentHasher: driveContentHasher
+      }),
+      sendLog: sendLogWriter,
       slackPoster,
       approvers: config.approvers,
       recipients: config.recipients,
