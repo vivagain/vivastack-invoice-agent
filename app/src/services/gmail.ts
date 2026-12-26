@@ -1,11 +1,10 @@
 /**
  * @module services/gmail
- * Gmail の API（`@googleapis/gmail`。権限は `gmail.compose` だけ）の最小の部品。差出人のアドレス（`getProfile`）・下書きの作成・下書きの削除を行う。
- * このスライスでは、下書きの送信（`drafts.send`）と有無の確認（`drafts.get`）は作らない（スライス 10）。
+ * Gmail の API（`@googleapis/gmail`。権限は `gmail.compose` だけ）の部品。差出人のアドレス（`getProfile`）・下書きの作成・取得・送信・削除を行う。
  *
  * - 認証は、Secret Manager の OAuth の認証情報（クライアントとリフレッシュトークン）。アクセストークンの更新は、ライブラリが API の呼び出しの前に行う。
  * - 1 回の呼び出しに 15 秒の上限を付ける（{@link GMAIL_CALL_TIMEOUT_MS}）。ライブラリの自動の再試行は使わない（`retry: false`）。使うと、`drafts.delete`
- *   （DELETE は、既定で 3 回まで再試行される）が成功した後の再試行で 404 になり、自分で消した下書きを「人が送った」と見分けられなくなる。
+ *   （DELETE は、既定で 3 回まで再試行される）や `drafts.get`（GET も既定で再試行される）が成功/一時失敗後に再試行される。
  *   トークンの更新の再試行はライブラリの中で行われ、上限（15 秒）の内に収まる。
  * - 失敗は {@link GmailError} に写し直す。ライブラリのエラー（Gaxios）はリクエストのヘッダ（トークン）と本文（宛先・本文）を持つので、メッセージも `cause` も引き継がない。
  */
@@ -13,13 +12,19 @@ import { auth, gmail, type gmail_v1 } from '@googleapis/gmail';
 import type { GmailCredentials } from '../config/env.ts';
 import { isPlainAddress } from '../utils/mime.ts';
 import { runWithTimeout } from '../utils/timeout.ts';
-import { GMAIL_CALL_TIMEOUT_MS, type GmailClient, GmailError } from './gmail-contract.ts';
+import {
+  classifyGmailSendFailure,
+  GMAIL_CALL_TIMEOUT_MS,
+  type GmailClient,
+  GmailError,
+  type GmailSendFailureClass
+} from './gmail-contract.ts';
 
-export { GMAIL_CALL_TIMEOUT_MS, type GmailClient, GmailError };
+export { classifyGmailSendFailure, GMAIL_CALL_TIMEOUT_MS, type GmailClient, GmailError, type GmailSendFailureClass };
 
 const TIMEOUT_MESSAGE = 'Gmail request timeout';
-/** Gmail の下書き ID の形。URL のパスに入るので、素のトークンだけを通す（`.`・`..` はパスを変える）。 */
-const DRAFT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+/** Gmail の下書き ID・メッセージ ID の形。URL のパスに入るので、素のトークンだけを通す（`.`・`..` はパスを変える）。 */
+const GMAIL_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** API の各呼び出しに渡す設定。 */
 export type GmailCallOptions = Readonly<{ retry: false; timeout: number; signal: AbortSignal }>;
@@ -34,6 +39,14 @@ export type GmailApiClient = Readonly<{
     drafts: Readonly<{
       create: (
         params: { userId: 'me'; requestBody: { message: { raw: string } } },
+        options: GmailCallOptions
+      ) => Promise<{ data: { id?: string | null | undefined } }>;
+      get: (
+        params: { userId: 'me'; id: string; format: 'minimal' },
+        options: GmailCallOptions
+      ) => Promise<{ data: { id?: string | null | undefined } }>;
+      send: (
+        params: { userId: 'me'; requestBody: { id: string } },
         options: GmailCallOptions
       ) => Promise<{ data: { id?: string | null | undefined } }>;
       delete: (params: { userId: 'me'; id: string }, options: GmailCallOptions) => Promise<unknown>;
@@ -51,7 +64,13 @@ export type GmailClientOptions = Readonly<{
 }>;
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-  typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : undefined;
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+
+const dataRecord = (response: { data?: unknown } | null | undefined): Record<string, unknown> => {
+  const data = asRecord(response?.data);
+  if (data === undefined) throw new GmailError('failed');
+  return data;
+};
 
 /** ライブラリのエラーから、HTTP の状態とトークンのエラーコードだけを読む（ほかは読まない）。 */
 function toGmailError(error: unknown): GmailError {
@@ -87,26 +106,42 @@ export function createGmailClient(options: GmailClientOptions): GmailClient {
     }
   };
 
-  const assertDraftId = (id: unknown): string => {
-    if (typeof id !== 'string' || !DRAFT_ID_PATTERN.test(id)) throw new GmailError('failed');
+  const assertGmailId = (id: unknown): string => {
+    if (typeof id !== 'string' || !GMAIL_ID_PATTERN.test(id)) throw new GmailError('failed');
     return id;
   };
 
   return {
     async getSenderAddress() {
-      const { data } = await call(callOptions => api.users.getProfile({ userId: 'me' }, callOptions));
-      const address = data.emailAddress;
+      const response = await call(callOptions => api.users.getProfile({ userId: 'me' }, callOptions));
+      const address = dataRecord(response).emailAddress;
       if (typeof address !== 'string' || !isPlainAddress(address)) throw new GmailError('failed');
       return address;
     },
     async createDraft(raw) {
-      const { data } = await call(callOptions =>
+      const response = await call(callOptions =>
         api.users.drafts.create({ userId: 'me', requestBody: { message: { raw } } }, callOptions)
       );
-      return assertDraftId(data.id);
+      return assertGmailId(dataRecord(response).id);
+    },
+    async getDraft(draftId) {
+      const id = assertGmailId(draftId);
+      const response = await call(callOptions =>
+        api.users.drafts.get({ userId: 'me', id, format: 'minimal' }, callOptions)
+      );
+      const fetchedId = assertGmailId(dataRecord(response).id);
+      if (fetchedId !== id) throw new GmailError('failed');
+      return fetchedId;
+    },
+    async sendDraft(draftId) {
+      const id = assertGmailId(draftId);
+      const response = await call(callOptions =>
+        api.users.drafts.send({ userId: 'me', requestBody: { id } }, callOptions)
+      );
+      return assertGmailId(dataRecord(response).id);
     },
     async deleteDraft(draftId) {
-      const id = assertDraftId(draftId);
+      const id = assertGmailId(draftId);
       await call(callOptions => api.users.drafts.delete({ userId: 'me', id }, callOptions));
     }
   };
@@ -117,13 +152,15 @@ export function createGmailClient(options: GmailClientOptions): GmailClient {
  * （キャストしない）。実体の組み立てと、`gmail-library.test.ts`（偽のサーバーに向けた実ライブラリ）が、同じこの関数を通る。
  *
  * @param api - `gmail({ version: 'v1', ... })` が返すクライアント。
- * @returns 3 つの呼び出し（`getProfile`・`drafts.create`・`drafts.delete`）だけを持つクライアント。
+ * @returns 5 つの呼び出し（`getProfile`・`drafts.create`・`drafts.get`・`drafts.send`・`drafts.delete`）だけを持つクライアント。
  */
 export const wrapGmailApi = (api: gmail_v1.Gmail): GmailApiClient => ({
   users: {
     getProfile: (params, options) => api.users.getProfile(params, options),
     drafts: {
       create: (params, options) => api.users.drafts.create(params, options),
+      get: (params, options) => api.users.drafts.get(params, options),
+      send: (params, options) => api.users.drafts.send(params, options),
       delete: (params, options) => api.users.drafts.delete(params, options)
     }
   }

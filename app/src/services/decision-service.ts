@@ -265,7 +265,15 @@ export function createDecisionService(options: DecisionServiceOptions): Decision
     }
     if (!displayed) {
       try {
-        await showApproval();
+        const latest = await decisionStore.getApprovalRequest(requestId);
+        // すでに終了状態または SENT_SAVED に進んでいる場合は、「承認されました。送信中です」で上書きしない
+        if (
+          latest.kind === 'found' &&
+          latest.request.status === 'PROCESSING' &&
+          latest.request.send?.phase !== 'SENT_SAVED'
+        ) {
+          await showApproval();
+        }
       } catch (error) {
         logger.warn('decision.display_failed', { requestId, outcome: 'error', component: 'slack', error });
       }

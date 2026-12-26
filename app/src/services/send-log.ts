@@ -1,6 +1,7 @@
 /**
  * @module services/send-log
- * `send_logs` タブへの記録（FR-12。Phase 5 のスライス 6）。拒否と失敗を、ファイルごとに 1 行で追記する。
+ * `send_logs` タブへの記録（FR-12。Phase 5 のスライス 6・10）。送信成功（`APPROVED_SENT`）・結果不明（`SEND_UNKNOWN`）・
+ * 拒否（`REJECTED`）・失敗（`FAILED`）を、ファイルごとに 1 行で追記する。
  * `send_logs` は人が読むための監査用の台帳で、判定の正本は Firestore である（書き換えても動作は変わらない）。
  * まれに、同じ `request_id`・`drive_file_id` の行が重なることがある（拒否・中止の記録が同時に 2 つ走ったとき）。1 件として読み、判定には使わない。
  *
@@ -10,6 +11,7 @@
  * - 書き込みは `RAW`（`=` で始まる会社名などを数式にしない）。
  */
 import { auth, sheets } from '@googleapis/sheets';
+import { jstIsoDateTime, laterShareExpiresAt } from '../utils/jst-date.ts';
 import type { Logger } from '../utils/logger.ts';
 import { runWithTimeout } from '../utils/timeout.ts';
 import type { ApprovalRequest } from './firestore.ts';
@@ -40,8 +42,13 @@ export const SEND_LOG_HEADERS = [
 
 type Header = (typeof SEND_LOG_HEADERS)[number];
 
-/** 記録する結果。`note` は固定の理由（`send.failureReason`）。拒否では空。`SEND_UNKNOWN` は、送られたかが分からない（共有の列はスライス 10 が広げる）。 */
-export type SendLogEntry = Readonly<{ status: 'REJECTED' | 'FAILED' | 'SEND_UNKNOWN'; note: string }>;
+/**
+ * 記録する結果。`APPROVED_SENT` は送信成功、`REJECTED` は拒否、`FAILED` は中止、`SEND_UNKNOWN` は結果不明。
+ * `note` は固定の理由（`send.failureReason`）。成功・拒否では空。
+ */
+export type SendLogEntry =
+  | Readonly<{ status: 'APPROVED_SENT'; note?: string }>
+  | Readonly<{ status: 'REJECTED' | 'FAILED' | 'SEND_UNKNOWN'; note: string }>;
 
 const TAB = 'send_logs!';
 const TIMEOUT_MESSAGE = 'Google Sheets request timeout';
@@ -99,7 +106,7 @@ export type SendLogWriter = Readonly<{
    * 依頼の結果を、ファイルごとに 1 行で追記する。すでに同じ `request_id`・`drive_file_id` の行があれば、その組は書かない。
    *
    * @param request - 承認依頼（宛先・ファイル・依頼者・承認者を読む）。
-   * @param entry - 結果（`REJECTED`・`FAILED`）と固定の理由。
+   * @param entry - 結果（`APPROVED_SENT`・`REJECTED`・`FAILED`・`SEND_UNKNOWN`）と固定の理由（`APPROVED_SENT` は省略可）。
    * @throws {SendLogSchemaError} 見出しが足りない・重複している（何も書かない。ERROR を残す）。
    * @throws {Error} 時間切れ・Sheets の通信失敗（書けたかは不明。もう一度呼べば、組を読み直して、足りない分だけを書く）。
    */
@@ -118,7 +125,8 @@ const isHeader = (name: string): name is Header => (SEND_LOG_HEADERS as readonly
 /**
  * `send_logs` の `share_status` と `share_expires_at` を決める。
  * 公開に進んでいない（`REJECTED`・`send.files` がない）ときはプレビューのときの状態をそのまま使う。
- * 公開に進んで `SEND_UNKNOWN` になったときは共有を維持するため `PUBLIC`（今回公開した分は `send.shareExpiresAt`、元から公開分は `file.shareExpiresAt`）とする。
+ * `APPROVED_SENT` および公開後に `SEND_UNKNOWN` になったときは共有を維持するため `PUBLIC` とし、
+ * 期限はプレビュー時点の有効な期限（`PUBLIC`・`REVOKE_FAILED` のみ）と `send.shareExpiresAt` の遅い方を使う。
  * 公開に進んで戻した（`FAILED` かつ `send.files` がある）ときは、解除に失敗したものは `REVOKE_FAILED`、
  * 以前からの公開が残るもの（`wasPublic: true`）は `PUBLIC`、それ以外（この回で解除したもの）は `PRIVATE` とする。
  */
@@ -127,6 +135,14 @@ function shareOf(
   request: ApprovalRequest,
   entry: SendLogEntry
 ): Pick<Record<Header, string>, 'share_status' | 'share_expires_at'> {
+  const activePreviewExpiry =
+    file.shareStatus === 'PUBLIC' || file.shareStatus === 'REVOKE_FAILED' ? file.shareExpiresAt : null;
+  if (entry.status === 'APPROVED_SENT') {
+    return {
+      share_status: 'PUBLIC',
+      share_expires_at: laterShareExpiresAt(activePreviewExpiry, request.send?.shareExpiresAt ?? null) ?? ''
+    };
+  }
   if (
     (entry.status === 'FAILED' || entry.status === 'SEND_UNKNOWN') &&
     request.send?.files !== null &&
@@ -137,7 +153,7 @@ function shareOf(
       if (sendFile !== undefined) {
         return {
           share_status: 'PUBLIC',
-          share_expires_at: sendFile.wasPublic ? (file.shareExpiresAt ?? '') : (request.send.shareExpiresAt ?? '')
+          share_expires_at: laterShareExpiresAt(activePreviewExpiry, request.send.shareExpiresAt) ?? ''
         };
       }
     } else {
@@ -159,6 +175,9 @@ function shareOf(
 
 /** 記録する行（見出し → 値）。拒否では、承認者の列は空にする（`approvedBy` は拒否した人で、承認した人ではない）。 */
 function toRecords(request: ApprovalRequest, entry: SendLogEntry): Record<Header, string>[] {
+  const sentAt =
+    entry.status === 'APPROVED_SENT' && request.send?.sentAt ? jstIsoDateTime(request.send.sentAt.toDate()) : '';
+  const messageId = entry.status === 'APPROVED_SENT' ? (request.send?.gmailMessageId ?? '') : '';
   return request.files.map(file => ({
     request_id: request.requestId,
     target_month: request.targetMonth,
@@ -171,11 +190,11 @@ function toRecords(request: ApprovalRequest, entry: SendLogEntry): Record<Header
     requested_by: request.requestedBy,
     approved_by: entry.status === 'REJECTED' ? '' : (request.approvedBy ?? ''),
     send_status: entry.status,
-    sent_at: '',
+    sent_at: sentAt,
     ...shareOf(file, request, entry),
     revoked_at: '',
-    gmail_message_id: '',
-    note: entry.note
+    gmail_message_id: messageId,
+    note: entry.note ?? ''
   }));
 }
 

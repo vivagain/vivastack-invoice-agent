@@ -420,6 +420,32 @@ export const buildApprovedMessage = (input: DecisionSummaryInput): SlackMessageP
   buildDecisionSummary(input, '*承認されました。送信中です*', '承認した人', '請求書の送信を始めました');
 
 /**
+ * 送信完了後に、プレビューの投稿を書き換える内容（要約）を生成する。ボタンは含めない。
+ * @param input 承認した人・会社名・対象月・ファイル名 @returns Slack の書き換えペイロード
+ */
+export const buildSentMessage = (input: DecisionSummaryInput): SlackMessagePayload =>
+  buildDecisionSummary(input, '*送信完了：請求書を送信しました*', '承認した人', '請求書を送信しました');
+
+/**
+ * 送信中止後に、プレビューの投稿を書き換える内容（要約）を生成する。ボタンは含めない。
+ * @param input 承認した人・会社名・対象月・ファイル名 @returns Slack の書き換えペイロード
+ */
+export const buildFailedMessage = (input: DecisionSummaryInput): SlackMessagePayload =>
+  buildDecisionSummary(input, '*中止：請求書の送信を中止しました*', '承認した人', '請求書の送信を中止しました');
+
+/**
+ * 送信結果不明時に、プレビューの投稿を書き換える内容（要約）を生成する。ボタンは含めない。
+ * @param input 承認した人・会社名・対象月・ファイル名 @returns Slack の書き換えペイロード
+ */
+export const buildSendUnknownMessage = (input: DecisionSummaryInput): SlackMessagePayload =>
+  buildDecisionSummary(
+    input,
+    '*送信結果不明：送信元の Gmail を確認してください*',
+    '承認した人',
+    '請求書の送信結果が不明です'
+  );
+
+/**
  * スレッドに出す短い知らせ（先頭に、指定した人へのメンションを付ける）。本文は呼び出し側の固定の文で、依頼の値は含めない。
  * @param mentions 知らせる人の Slack ユーザー ID（重複は 1 回にする） @param text 本文 @returns Slack の投稿ペイロード
  */

@@ -587,6 +587,31 @@ describe('a failure after the approval is saved (503 and the retry)', () => {
 
     expect(await s.service.handleDecision(approve({ userId: OTHER_APPROVER }))).toBe('processing');
   });
+
+  test.each([
+    ['SENT', { status: 'SENT' }],
+    ['FAILED', { status: 'FAILED' }],
+    ['SEND_UNKNOWN', { status: 'SEND_UNKNOWN' }],
+    ['PROCESSING with SENT_SAVED', { status: 'PROCESSING', send: sendState({ phase: 'SENT_SAVED', attempts: 1 }) }]
+  ] as const)(
+    'does not overwrite the preview on the second try when the request has already reached %s',
+    async (_name, patch) => {
+      let calls = 0;
+      const s = setup(undefined, {
+        updateMessage: async () => {
+          if (++calls === 1) throw new Error('Slack is down');
+        }
+      });
+      s.enqueueSendTask.mockImplementationOnce(async () => {
+        const cur = s.docs.get(PATH);
+        if (cur) s.docs.set(PATH, { ...cur, ...patch });
+        return 'created';
+      });
+
+      expect(await s.service.handleDecision(approve())).toBe('approve_confirmed');
+      expect(s.updateMessage).toHaveBeenCalledOnce();
+    }
+  );
 });
 
 describe('logs (NFR-06)', () => {

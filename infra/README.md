@@ -943,7 +943,7 @@ gh workflow run deploy-prod.yml --ref v1.0.0 -f confirm=prod
 
 誤った宛先に送りそうなとき、公開したままのリンクが見つかったとき、トークンが漏れたかもしれないときの手順。**①〜④の順に行い、再開（④）は最後にする。**
 
-Gmail と公開は実装済み（Phase 5 のスライス 8・9）で、送信は未実装（スライス 10）である。「スライス 10 以降」に当たる部分はない。下の②・③は実装した項目名（Secret Manager の入れ物、`permissions.list`・`delete`、`approval_requests` の `send.files`、`file_states`）に合わせて書いている。
+Gmail（下書きの作成・取得・送信・削除）と Drive 公開・送信は実装済み（Phase 5 のスライス 8〜10）であり、下の②・③は実装した項目名（Secret Manager の入れ物、`permissions.list`・`delete`、`approval_requests` の `send.files`、`file_states`）に合わせて書いている。
 
 `P` と `Q` は、手順のたびに入れる。`dev` の値は次のとおり。
 
@@ -999,13 +999,13 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 
 ## 12. 途中で止まった送信の片付け
 
-**Phase 5 のスライス 5〜9 の間に起こる場合を書いている。**この間は、送信そのもの（`SENDING`・`SENT_SAVED`）は起きないので、残るのは `PROCESSING` の依頼・ロック・Gmail の下書き（スライス 8 以降）・Drive の公開（スライス 9 以降）である。送信が絡む場合はスライス 10 が、実装した名前で書き足す。項目の名前（`send.startedAt`・`send.leaseUntil`・`invoice_locks` の持ち主（文書の `requestId`）・タスク名 `send-<依頼の ID>`）は、スライス 5 の実装と突き合わせて確かめた（2026-12-26）。下書きの項目（`send.draftId`・`send.draftDeleteAttemptedAt`・`send.draftDeletedAt`・`send.phase` の `DRAFTED`・`ROLLING_BACK`）はスライス 8 の実装の名前、公開の項目（`send.phase` の `PUBLISHING`・`send.files`（`{ fileId, wasPublic }`）・`send.revokeFailedFileIds`・`file_states/{driveFileId}` の `shareStatus`）はスライス 9 の実装の名前である。
+**送信（`SENDING`・`SENT_SAVED`）を含む全段階（スライス 5〜10）の片付け手順である。** 項目の名前（`send.startedAt`・`send.leaseUntil`・`invoice_locks` の持ち主（文書の `requestId`）・タスク名 `send-<依頼の ID>`）はスライス 5、下書きの項目（`send.draftId`・`send.draftCreateAttempts`・`send.draftDeleteAttemptedAt`・`send.draftDeletedAt`・`send.phase` の `DRAFTED`・`ROLLING_BACK`）はスライス 8、公開の項目（`send.phase` の `PUBLISHING`・`send.files`（`{ fileId, wasPublic }`）・`send.revokeFailedFileIds`・`file_states/{driveFileId}` の `shareStatus`）はスライス 9、送信の項目（`send.phase` の `SENDING`・`SENT_SAVED`、`send.sendAttemptedAt`・`send.outcomeUnclear`・`send.gmailMessageId`・`send.sentAt`、理由コード `gmail_rejected`・`send_unconfirmed`）はスライス 10 の実装の名前である。
 
 **探し方：** `approval_requests` で、`status` が `PROCESSING` で、`send.startedAt` が 45 分より前の依頼。
 
 **始めてよい条件（すべて満たすとき）：**
 
-- `approval_requests/<依頼の ID>` の `send.phase` が `CHECKING`・`DRAFTED`・`PUBLISHING`・`ROLLING_BACK` のどれかである（`SENDING`・`SENT_SAVED` は、スライス 10 が手順と一緒に広げる。それまでは、下のスクリプトが必ず断る）。
+- `approval_requests/<依頼の ID>` の `send.phase` が `CHECKING`・`DRAFTED`・`PUBLISHING`・`SENDING`・`ROLLING_BACK` のどれかである。**`SENT_SAVED` は送信成功の保存とロック解除まで終わっているため、共有もロックも触らず、送信タスクの再試行または Phase 6 の日次バッチに任せる**（下のスクリプトも `SENT_SAVED` は必ず断る）。
 - `approval_requests/<依頼の ID>` の `send.startedAt` から 45 分以上たっている。
 - `send.leaseUntil` が過ぎている。
 - 送信のキューに、`send-<依頼の ID>` のタスクがない。
@@ -1014,40 +1014,164 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
   gcloud tasks list --queue vivastack-invoice-dev-send --location asia-northeast1 --project vivastack-invoice-dev-518512 --format='value(name)'
   ```
 
-急ぐときに省けるのは、45 分だけである（環境変数 `SKIP_AGE_CHECK=1` を明示したときだけ、スクリプトが 45 分を確かめない）。`send.phase` が上の 4 つのどれかであること、タスクがないこと、`send.leaseUntil` が過ぎていることは省けない。タスクがあれば先に消し（11 の④の 1）、`leaseUntil` が過ぎるのを待つ。
+急ぐときに省けるのは、45 分だけである（環境変数 `SKIP_AGE_CHECK=1` を明示したときだけ、スクリプトが 45 分を確かめない）。`send.phase` が `SENT_SAVED` でないこと、タスクがないこと、`send.leaseUntil` が過ぎていることは省けない。タスクがあれば先に消し（11 の④の 1）、`leaseUntil` が過ぎるのを待つ。
 
-**直し方：**
+**直し方（`SENT_SAVED` 以外のとき）：**
 
-1. （スライス 8 以降）その依頼の下書きを、送信元の Gmail で消す。まず、送られていないことを「送信済み」で確かめる（スライス 9 までは、送るコードがないので、人が送らない限り送られない）。
-   - `send.draftId` がある（`send.phase` が `DRAFTED`・`PUBLISHING`・`ROLLING_BACK`）ときは、その下書きである。Gmail の下書きの一覧から、その ID の下書きを開いて消す（ID は、画面・ログ・レポートに貼らない）。`send.draftDeletedAt` があれば、消えているはずなので、一覧に残っていないことだけを確かめる。
-   - `send.draftId` がない（`send.phase` が `CHECKING`）ときも、下書きを作った直後に落ちて、ID を保存できていないものが残っていることがある。下書きの一覧に、この依頼の件名（`請求書送付・VivaStack（<対象月>）`。`dev` は先頭に `[DEV]`）の下書きがあれば、送られていないことを確かめて消す。
-   - 下書きを作る呼び出しが時間切れになった、または ID を保存できなかったときは、`send.draftId` がなくても（あっても別の下書きが）残っていることがある。`send.draftCreateAttempts` が、保存できた ID の数（`send.draftId` があれば 1、なければ 0）より多ければ、その可能性がある。このとき、終わりの知らせ（スレッド）に「下書きが残っている可能性があります」と出て、ログに `send.draft_unconfirmed`（WARNING）が出る。知らせが出たら、上と同じく件名で探して、送られていないことを確かめて消す。
+まず **送信元の Gmail の「送信済み」で、この請求書のメールがすでに送られていないかを確かめる**（特に `send.phase` が `SENDING`、`send.outcomeUnclear` が `true`、`send.sendAttemptedAt` が入っている、または `send.failureReason` が `draft_missing`・`send_unconfirmed` の場合）。
+
+- **すでに「送信済み」に入っていた場合（送信成功済み）：**
+  **下書きを消さず、Drive の共有も解除しない。** ロックを外し、この依頼のアプリコードが書くのと同じ `file_states` と `approval_requests` を 1 つのトランザクションで更新する：
+  - 各対象ファイルの `file_states/{driveFileId}` に `FileStateSchema` 必須 10 項目（`fileId`, `fileName`, `invoiceKey`, `lastSentAt`: `send.sendAttemptedAt` があればその日時・なければ現在日時, `lastSendStatus: 'SEND_UNKNOWN'`, `lastSentSha256`: 対象ファイルの `sha256`, `lastRequestId`: 依頼 ID, `shareStatus` / `shareExpiresAt` / `revokedAt`: 公開後 `send.files` に対象ファイルが含まれるなら `shareStatus: 'PUBLIC'`, `revokedAt: null`, `shareExpiresAt` は既存の有効な期限（`shareStatus` が `PUBLIC` または `REVOKE_FAILED` のもののみ）と `send.shareExpiresAt` の遅い方（`laterShareExpiresAt`）。公開前 `send.files === null`（または `send.files` に含まれない不整合時）なら既存の `shareStatus`・`shareExpiresAt`・`revokedAt` を維持し、新規文書なら `'PRIVATE'`・`null`・`null`）を書き込む。
+  - `approval_requests/{requestId}` を `status: 'SEND_UNKNOWN'`, `send.leaseToken: null`, `send.leaseUntil: null`, `send.failureReason: 'manual_cleanup'`（または既存の `draft_missing` / `send_unconfirmed`）へ更新し、同じトランザクションで持ち主がこの依頼の `invoice_locks` を消す。
+  - 次を 1 つのトランザクションで実行する（`validId`・`SENT_SAVED` 拒否・`leaseUntil` 確認・45 分確認付き）：
+
+    ```bash
+    cd app && REQ=<依頼の ID> node --input-type=module <<'EOF'
+    import { Firestore, Timestamp } from '@google-cloud/firestore';
+    const db = new Firestore({ projectId: 'vivastack-invoice-dev-518512', databaseId: 'vivastack-invoice-dev-db' });
+    const id = process.env.REQ;
+    const validId = v => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v) && !/^__.*__$/.test(v);
+    if (!validId(id)) throw new Error('invalid request id');
+    const laterShareExpiresAt = (existing, current) => {
+      if (existing == null) return current ?? null;
+      if (current == null) return existing;
+      return existing >= current ? existing : current;
+    };
+    const ref = db.collection('approval_requests').doc(id);
+    const released = await db.runTransaction(async tx => {
+      const request = await tx.get(ref);
+      const { status, send, files = [] } = request.data() ?? {};
+      if (status !== 'PROCESSING' || !send) throw new Error('not a PROCESSING request');
+      if (send.phase === 'SENT_SAVED') throw new Error('send.phase is SENT_SAVED (do not touch shares or locks; leave to Phase 6)');
+      if (send.sentAt != null || send.gmailMessageId != null) {
+        throw new Error('send.sentAt or send.gmailMessageId is already set');
+      }
+      if (!['CHECKING', 'DRAFTED', 'PUBLISHING', 'SENDING', 'ROLLING_BACK'].includes(send.phase)) {
+        throw new Error('send.phase is not a cleanable phase');
+      }
+      if (send.leaseUntil && send.leaseUntil.toMillis() > Date.now()) throw new Error('the lease has not expired');
+      const skipAgeCheck = process.env.SKIP_AGE_CHECK === '1';
+      if (!skipAgeCheck && !(send.startedAt && Date.now() - send.startedAt.toMillis() >= 45 * 60_000)) {
+        throw new Error('less than 45 minutes since send.startedAt');
+      }
+      const validKey = v => typeof v === 'string' && /^\d{2}-\d{4}-\d{1,15}_[a-z0-9_-]+$/.test(v);
+      if (!Array.isArray(files) || files.length === 0) throw new Error('request.files is empty');
+      if (!files.every(f => validId(f.fileId) && validKey(f.invoiceKey))) {
+        throw new Error('invalid fileId or invoiceKey in request.files');
+      }
+      const lockNames = [...new Set(files.flatMap(f => [`key_${f.invoiceKey}`, `file_${f.fileId}`]))];
+      const lockRefs = lockNames.map(name => db.collection('invoice_locks').doc(name));
+      const fileIds = [...new Set(files.map(f => f.fileId))];
+      const fileRefs = fileIds.map(fileId => db.collection('file_states').doc(fileId));
+      const [locks, fileSnaps] = await Promise.all([
+        Promise.all(lockRefs.map(r => tx.get(r))),
+        Promise.all(fileRefs.map(r => tx.get(r)))
+      ]);
+      const fileMap = new Map(fileIds.map((fileId, i) => [fileId, fileSnaps[i]]));
+      const nowTs = Timestamp.now();
+      const lastSentAt = send.sendAttemptedAt ?? nowTs;
+      const publishedFiles = Array.isArray(send.files) ? send.files : null;
+      const shareExpiresAtCurrent = send.shareExpiresAt ?? null;
+      for (const f of files) {
+        const snap = fileMap.get(f.fileId);
+        const existing = snap?.exists ? snap.data() : undefined;
+        if (existing && existing.fileId !== f.fileId) throw new Error('file_states fileId mismatch');
+        const publishedEntry = publishedFiles?.find(item => item.fileId === f.fileId);
+        const activeExpiry =
+          existing && (existing.shareStatus === 'PUBLIC' || existing.shareStatus === 'REVOKE_FAILED')
+            ? (existing.shareExpiresAt ?? null)
+            : null;
+        const nextShare =
+          publishedEntry !== undefined
+            ? { shareStatus: 'PUBLIC', shareExpiresAt: laterShareExpiresAt(activeExpiry, shareExpiresAtCurrent), revokedAt: null }
+            : {
+                shareStatus: existing?.shareStatus ?? 'PRIVATE',
+                shareExpiresAt: existing?.shareExpiresAt ?? null,
+                revokedAt: existing?.revokedAt ?? null
+              };
+        tx.set(db.collection('file_states').doc(f.fileId), {
+          fileId: f.fileId,
+          fileName: f.fileName,
+          invoiceKey: f.invoiceKey,
+          lastSentAt,
+          lastSendStatus: 'SEND_UNKNOWN',
+          lastSentSha256: f.sha256,
+          lastRequestId: id,
+          ...nextShare
+        });
+      }
+      const keepReason =
+        send.failureReason === 'draft_missing' || send.failureReason === 'send_unconfirmed'
+          ? send.failureReason
+          : 'manual_cleanup';
+      const mine = lockRefs.filter((_, i) => locks[i].data()?.requestId === id);
+      tx.update(ref, {
+        status: 'SEND_UNKNOWN',
+        send: { ...send, leaseToken: null, leaseUntil: null, failureReason: keepReason },
+        updatedAt: nowTs
+      });
+      for (const r of mine) tx.delete(r);
+      return mine.length;
+    });
+    console.log(`SEND_UNKNOWN; released ${released} lock(s)`);
+    process.exit(0);
+    EOF
+    ```
+
+  - 続けて下の「`send_logs` の補い方」のとおり、`SEND_UNKNOWN`（公開済みなら `share_status: 'PUBLIC'`）の行を `send_logs` に補う。
+- **「送信済み」になく、未送信であった場合：**
+  下書き → 共有 → Firestore の順に戻す：
+
+1. その依頼の下書きを、送信元の Gmail で消す。
+   - `send.draftId` がある（`send.phase` が `DRAFTED`・`PUBLISHING`・`SENDING`・`ROLLING_BACK`）ときは、その下書きである。Gmail の下書きの一覧から、その ID の下書きを開いて消す（ID は、画面・ログ・レポートに貼らない）。`send.draftDeletedAt` があれば、消えているはずなので、一覧に残っていないことだけを確かめる。
+   - `send.draftId` がない（`send.phase` が `CHECKING`）ときも、下書きを作った直後に落ちて、ID を保存できていないものが残っていることがある。下書きの一覧に、この依頼の件名（`請求書送付・VivaStack（<対象月>）`。`dev` は先頭に `[DEV]`）の下書きがあれば、未送信であることを確かめて消す。
+   - 下書きを作る呼び出しが時間切れになった、または ID を保存できなかったときは、`send.draftId` がなくても（あっても別の下書きが）残っていることがある。`send.draftCreateAttempts` が、保存できた ID の数（`send.draftId` があれば 1、なければ 0）より多ければ、その可能性がある。このとき、終わりの知らせ（スレッド）に「下書きが残っている可能性があります」と出て、ログに `send.draft_unconfirmed`（WARNING）が出る。知らせが出たら、上と同じく件名で探して、未送信であることを確かめて消す。
    - 下書きを消せずに終わった依頼（認可が切れているとき）は、スレッドに「下書きが残っています」と出る。認可をやり直してから（9-5）、同じように消す。
-2. （スライス 9 以降）`send.phase` が `PUBLISHING` または `ROLLING_BACK` で `send.files` があるときは、公開したファイルの共有を戻す。**ただし、`send.failureReason` が `draft_missing` の場合は、下の「送られたかが分からない依頼（`SEND_UNKNOWN`）」の手順どおり、送信元の Gmail の「送信済み」で未送信を確認できるまで共有を解除しない**（すでに送信済みなら、相手がリンクを開くため）。
+2. `send.phase` が `PUBLISHING`・`SENDING`・`ROLLING_BACK` で `send.files` があるときは、公開したファイルの共有を戻す。**ただし、`send.phase === 'SENDING'`・`send.outcomeUnclear === true`・`send.sendAttemptedAt` が入っている・`send.failureReason` が `draft_missing`・`send_unconfirmed` の場合は、送信元の Gmail の「送信済み」で未送信を確認できるまで共有を解除しない**（すでに送信済みなら、相手がリンクを開くため）。
    - 対象は `send.files` のうち `wasPublic` が `false` のファイルだけである。**`wasPublic` が `true` のファイル（以前の送信で `PUBLIC` だったもの、人が共有したもの、親フォルダから継承したもの）は消さずに残す。**
    - 対象ファイルごとに Drive API の `permissions.list`（`pageSize=100`、`nextPageToken` がある間はページ送りして全件読む）で `type=anyone` の権限 ID を調べ、`type=anyone` だけを `permissions.delete` で消して、削除後にもう一度 `permissions.list`（同じく全ページ）を呼んで `anyone` がないことを確かめる。
    - あわせて、Drive の請求書のフォルダ全体（`旧版` フォルダを含む）に意図しない `anyone` が残っていないかを総点検する。
    - 最後に `file_states/{driveFileId}` の `shareStatus`（および `revokedAt`）を実際の Drive の状態に合わせる（`send.revokeFailedFileIds` にあったものなどを解除できたら `REVOKED`・`revokedAt`、解除できなければ `REVOKE_FAILED`。`lastSentAt` などの送信履歴の項目は変えない。一度も送信されておらず公開も残っていないファイルには文書を作らない。未送信ファイルの文書を `REVOKE_FAILED` で新規作成するときは、`FileStateSchema` の必須 10 項目 `fileId`・`fileName`・`invoiceKey`・`lastSentAt: null`・`lastSendStatus: null`・`lastSentSha256: null`・`shareStatus: 'REVOKE_FAILED'`・`shareExpiresAt: null`・`revokedAt: null`・`lastRequestId: null` をすべて揃える）。なお、手動で共有解除に失敗したまま手順 3 へ進み、かつ送信のタスクがキューに残っている場合、`approval_requests` の `send.revokeFailedFileIds` を更新していないと、残タスクが `send_logs` を書く際に `PRIVATE` として記録し得るため、必要に応じて `send.revokeFailedFileIds`（または `send_logs` の行）も合わせる。
-3. 依頼を `FAILED` にし、その依頼が持つロックを消す。**1 つのトランザクションで行う。**ロックを確かめてから消すまでの間に、別の依頼が引き継ぐ（終わった依頼のロックは引き継げる）ことがあるため、Console で 1 件ずつ消さない。次を実行すると、トランザクションの中で、依頼が `PROCESSING` で `send.phase` が `CHECKING`・`DRAFTED`・`PUBLISHING`・`ROLLING_BACK` のどれかで、排他が切れていて、`send.startedAt` から 45 分以上たっている（`SKIP_AGE_CHECK=1` のときだけ、この 45 分は確かめない）ことと、各ロックの持ち主がその依頼であることを確かめ、そうでなければ何も書かずに例外で止まる。ほかの依頼のロックは消さない。実行するには、`gcloud auth application-default login` の済んだ手元の環境が要る。
+3. 依頼を `FAILED` にし、その依頼が持つロックを消す。**1 つのトランザクションで行う。** ロックを確かめてから消すまでの間に、別の依頼が引き継ぐ（終わった依頼のロックは引き継げる）ことがあるため、Console で 1 件ずつ消さない。次を実行すると、トランザクションの中で、依頼が `PROCESSING` で `send.phase` が `CHECKING`・`DRAFTED`・`PUBLISHING`・`SENDING`・`ROLLING_BACK` のどれか（`SENT_SAVED` および `send.sentAt` / `send.gmailMessageId` 設定済みは拒否）で、排他が切れていて、`send.startedAt` から 45 分以上たっている（`SKIP_AGE_CHECK=1` のときだけ、この 45 分は確かめない）こと、および `SENDING`・`outcomeUnclear: true`・`send.sendAttemptedAt` 設定済み・`draft_missing`・`send_unconfirmed` では `ALLOW_UNCLEAR_SEND=1`（または `ALLOW_DRAFT_MISSING=1`）が明示されていることと、各ロックの持ち主がその依頼であることを確かめ、そうでなければ何も書かずに例外で止まる。ほかの依頼のロックは消さない。実行するには、`gcloud auth application-default login` の済んだ手元の環境が要る。
 
    ```bash
    cd app && REQ=<依頼の ID> node --input-type=module <<'EOF'
    import { Firestore, Timestamp } from '@google-cloud/firestore';
    const db = new Firestore({ projectId: 'vivastack-invoice-dev-518512', databaseId: 'vivastack-invoice-dev-db' });
    const id = process.env.REQ;
+   const validId = v => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v) && !/^__.*__$/.test(v);
+   if (!validId(id)) throw new Error('invalid request id');
    const ref = db.collection('approval_requests').doc(id);
    const released = await db.runTransaction(async tx => {
      const request = await tx.get(ref);
      const { status, send, files = [] } = request.data() ?? {};
      if (status !== 'PROCESSING' || !send) throw new Error('not a PROCESSING request');
-     if (!['CHECKING', 'DRAFTED', 'PUBLISHING', 'ROLLING_BACK'].includes(send.phase)) throw new Error('send.phase is not CHECKING, DRAFTED, PUBLISHING or ROLLING_BACK (a later slice handles the other phases)');
-     if (send.failureReason === 'draft_missing' && process.env.ALLOW_DRAFT_MISSING !== '1') {
-       throw new Error('send.failureReason is draft_missing (check Gmail Sent first, then set ALLOW_DRAFT_MISSING=1)');
+     if (send.phase === 'SENT_SAVED') throw new Error('send.phase is SENT_SAVED (do not touch shares or locks; leave to Phase 6)');
+     if (send.sentAt != null || send.gmailMessageId != null) {
+       throw new Error('send.sentAt or send.gmailMessageId is already set');
+     }
+     if (!['CHECKING', 'DRAFTED', 'PUBLISHING', 'SENDING', 'ROLLING_BACK'].includes(send.phase)) {
+       throw new Error('send.phase is not a cleanable phase');
+     }
+     const unclear =
+       send.phase === 'SENDING' ||
+       send.outcomeUnclear === true ||
+       send.sendAttemptedAt != null ||
+       send.failureReason === 'draft_missing' ||
+       send.failureReason === 'send_unconfirmed';
+     if (unclear && process.env.ALLOW_UNCLEAR_SEND !== '1' && process.env.ALLOW_DRAFT_MISSING !== '1') {
+       throw new Error('unclear send state: check Gmail Sent first, then set ALLOW_UNCLEAR_SEND=1');
      }
      if (send.leaseUntil && send.leaseUntil.toMillis() > Date.now()) throw new Error('the lease has not expired');
      const skipAgeCheck = process.env.SKIP_AGE_CHECK === '1';
      if (!skipAgeCheck && !(send.startedAt && Date.now() - send.startedAt.toMillis() >= 45 * 60_000)) {
        throw new Error('less than 45 minutes since send.startedAt');
+     }
+     const validKey = v => typeof v === 'string' && /^\d{2}-\d{4}-\d{1,15}_[a-z0-9_-]+$/.test(v);
+     if (!Array.isArray(files) || files.length === 0) throw new Error('request.files is empty');
+     if (!files.every(f => validId(f.fileId) && validKey(f.invoiceKey))) {
+       throw new Error('invalid fileId or invoiceKey in request.files');
      }
      const names = new Set(files.flatMap(f => [`key_${f.invoiceKey}`, `file_${f.fileId}`]));
      const refs = [...names].map(name => db.collection('invoice_locks').doc(name));
@@ -1066,11 +1190,19 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
    EOF
    ```
 
-   `failureReason` の `manual_cleanup` は、手で片付けた印である。`notifiedAt` と `logRecordedAt` は空のままなので、送信のタスクが残っていれば、知らせを出し、`send_logs` に記録（`note` は `manual_cleanup`）して終わる（先にタスクを消してあれば、何も起きない。`send_logs` には、必要なら手で 1 行足す）。
+   `failureReason` の `manual_cleanup` は、手で片付けた印である。`notifiedAt` と `logRecordedAt` は空のままなので、送信のタスクが残っていれば、知らせを出し、`send_logs` に記録（`note` は `manual_cleanup`）して終わる（先にタスクを消してあれば、何も起きない）。
 
-**送られたかが分からない依頼（`SEND_UNKNOWN`）：** 戻す途中で下書きが見つからず、人が送った可能性があるときの終わりである（スレッドに知らせが出る。ロックは外れている）。送信元の Gmail の「送信済み」で、この請求書のメールがないかを確かめる。届いていなければ、もう一度メンションして依頼し直す。届いていれば、依頼し直さない。`file_states` への記録はスライス 10 から行うので、それまでは、依頼し直してもプレビューに警告が出ず、二重に送ることになる。`send.failureReason` が `draft_missing` のまま `PROCESSING` で残った依頼も、上の手順で `FAILED` にする前に、同じように「送信済み」を確かめる（確認後に `ALLOW_DRAFT_MISSING=1` を付けて実行する。手順は `failureReason` を `manual_cleanup` で上書きするので、この印は消える）。
+**`send_logs` の補い方：**
 
-**原則：** 下書き → 共有 → Firestore の順に片付ける。Firestore を手で直すのは、`dev` でも、先にユーザーの了承を得てから行う。直した後は、その依頼のスレッドに「送信されずに終わった」と書く（プレビューの表示は変わらないため）。同じ請求書は、もう一度メンションして、新しい依頼として始める。
+タスクを消して手で片付けた後（または `SENT_SAVED` で `send_logs` 記録が 7 回失敗して残った後）に `send_logs` を補うときは、先に `request_id` と `drive_file_id` の組がすでに書かれていないかを確かめ、書かれていないファイル分だけを 1 ファイル＝1 行で末尾に追記する（値入力はテキストのまま `RAW` 相当、数式にしない）。
+
+- `SENT_SAVED`（送信済み）の補完：`send_status` = `APPROVED_SENT`、`sent_at` = `send.sentAt`（ISO 8601 JST、例 `2026-10-15T11:05:09+09:00`）、`share_status` = `PUBLIC`、`share_expires_at` = プレビュー時点の有効な期限（`PUBLIC`・`REVOKE_FAILED`）と `send.shareExpiresAt` の遅い方（`laterShareExpiresAt`）、`gmail_message_id` = `send.gmailMessageId`、`approved_by` = `approvedBy`、`note` = 空。補った後、`approval_requests` の `logRecordedAt` を入れ、全補完が済んでいれば `status: 'SENT'`・`send.leaseToken: null`・`send.leaseUntil: null` に更新する。
+- `SEND_UNKNOWN` の補完：`send_status` = `SEND_UNKNOWN`、`sent_at` / `gmail_message_id` = 空、`share_status` = 公開後（`send.files !== null` かつ対象ファイルを含む）なら `PUBLIC`（`share_expires_at` はプレビュー時点の有効な期限（`PUBLIC`・`REVOKE_FAILED`）と `send.shareExpiresAt` の遅い方（`laterShareExpiresAt`））、公開前（または対象ファイルを含まない場合）なら既存の公開状態、`note` = `draft_missing` や `send_unconfirmed` などの `send.failureReason`。
+- `FAILED` の補完：`send_status` = `FAILED`、`sent_at` / `gmail_message_id` = 空、`share_status` = 解除失敗は `REVOKE_FAILED`・元から公開は `PUBLIC`・解除済みは `PRIVATE`、`note` = `manual_cleanup` などの `send.failureReason`。
+
+**送られたかが分からない依頼（`SEND_UNKNOWN`）：** 送信や戻す途中で下書きが見つからないか結果を確認できず、人が送った可能性があるときの終わりである（スレッドに知らせが出る。ロックは外れ、`file_states` にも `SEND_UNKNOWN` が記録される）。送信元の Gmail の「送信済み」で、この請求書のメールがないかを確かめる。届いていなければ、もう一度メンションして依頼し直す（次のプレビューには `SEND_UNKNOWN` の警告が出る）。届いていれば、依頼し直さない。`send.failureReason` が `draft_missing`・`send_unconfirmed` のまま `PROCESSING` で残った依頼も、上の手順で `FAILED` にする前に、同じように「送信済み」を確かめる（未送信の確認後に `ALLOW_UNCLEAR_SEND=1` を付けて実行する）。
+
+**原則：** 下書き → 共有 → Firestore の順に片付ける（`SENT_SAVED` は共有もロックも触らない）。Firestore を手で直すのは、`dev` でも、先にユーザーの了承を得てから行う。直した後は、その依頼のスレッドに「送信されずに終わった」（または送信済みの確認結果）を書く（`FAILED` のときはプレビューの表示が変わらないため）。同じ請求書を送り直すときは、もう一度メンションして、新しい依頼として始める。
 
 ### 持ち主の分からないロックの片付け
 

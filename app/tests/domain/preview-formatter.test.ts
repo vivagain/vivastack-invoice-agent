@@ -7,8 +7,11 @@ import {
   buildApprovedMessage,
   buildClarificationMessage,
   buildEmailPreview,
+  buildFailedMessage,
   buildPreviewMessage,
   buildRejectedMessage,
+  buildSendUnknownMessage,
+  buildSentMessage,
   buildSystemErrorMessage,
   buildThreadNotice,
   escapeMrkdwn,
@@ -709,6 +712,34 @@ describe('buildApprovedMessage (the preview after an approval)', () => {
 
     expect(text).toContain('承認した人: &lt;!channel&gt;');
     expect(text).toContain('取引先: A &lt;!here&gt;');
+  });
+});
+
+describe('buildSentMessage / buildFailedMessage / buildSendUnknownMessage', () => {
+  const input = {
+    decidedBy: 'U0000001',
+    companyName: 'Example CLS Co',
+    targetMonth: '2026-10',
+    fileNames: ['VS26-1031-01_CLS.pdf']
+  };
+  const textOf = (message: ReturnType<typeof buildSentMessage>): string =>
+    message.blocks.map(block => (block.type === 'section' ? block.text.text : '')).join('\n');
+
+  it.each([
+    ['sent', buildSentMessage, '送信完了', '承認した人: <@U0000001>'],
+    ['failed', buildFailedMessage, '中止', '承認した人: <@U0000001>'],
+    ['send_unknown', buildSendUnknownMessage, '送信結果不明', '承認した人: <@U0000001>']
+  ] as const)('%s summary shows %s with company, month, files and no buttons', (_name, builder, heading, byLine) => {
+    const message = builder(input);
+
+    expect(JSON.stringify(message.blocks)).not.toContain('"actions"');
+    const text = textOf(message);
+    expect(text).toContain(heading);
+    expect(text).toContain(byLine);
+    expect(text).toContain('取引先: Example CLS Co');
+    expect(text).toContain('対象月: 2026年10月');
+    expect(text).toContain('• VS26-1031-01_CLS.pdf');
+    expect(text).not.toContain('@example.com');
   });
 });
 

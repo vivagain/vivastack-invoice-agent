@@ -978,3 +978,101 @@ Drive の公開（`PUBLISHING`）・2 回目の照合（`driveFileChecker`）・
 - **R1-8**：`drive-share.ts` で `listAnyone`・`publish` の応答 `data` の object/null 検査、`listAnyone` の `nextPageToken` 型検査・循環検出・`timeoutMs` 全体の残時間上限、`publish` の `PERMISSION_ID_PATTERN` 検査を追加した（`drive-share.test.ts` にテスト 5 件追加）。
 - **R1-9**：`firestore.ts` の `DRIVE_FILE_ID_PATTERN` を export し、`send-store.ts` の `failAndUnlock` で `trackedFileIds` を検証（不正時は `FileStateSchemaError`）し、`send.revokeFailedFileIds` に重複除去済みの `revokeFailedIds` を保存するよう直した（`send-store.test.ts` にテスト追加）。
 - **R1-10**：`drive-share.test.ts` に複数 `anyone` 削除で `forbidden` と `failed` が混在したとき `failed` が優先されるテストを追加した。
+
+## スライス 10（2026-12-26、ブランチ `feat/phase-5-s10`）
+
+### 概要
+
+Gmail による下書き送信（`SENDING`）・成功の原子的保存（`SENT_SAVED`）・プレビュー表示更新・完了通知・`send_logs`（`APPROVED_SENT`）記録・`SENT` 遷移・結果不明（`SEND_UNKNOWN`）時の `file_states` 更新・再開と戻す順番の全 3 分類を実装し、これまでの「準備中（`send_not_ready`）」の仮終端を置き換えた（Task 16）。あわせて `infra/README.md` 12 に `SENDING`・`SENT_SAVED` の片付け手順を追記した。
+
+- **Gmail クライアント（`gmail-contract.ts`・`gmail.ts`）**：`getDraft`（`format: 'minimal'`・ID 一致検証）と `sendDraft`（`gmailMessageId` 検証）を `retry: false`・15 秒タイムアウトで追加し、`classifyGmailSendFailure` により 401/`invalid_grant`（`auth_expired`）・429（`rate_limited`・再試行可能確定拒否）・400/403（`definitive_rejection`・非再試行確定拒否）・404（`not_found`）・408/5xx/時間切れ/通信断（`unclear_failure`）を区別できるようにした。実ライブラリテスト（`gmail-library.test.ts`）で `drafts.get`（GET）および `drafts.send`（POST）が自動リトライしないことを確認した。
+- **Firestore 契約・ストア（`firestore.ts`・`decision-store.ts`・`send-store.ts`）**：
+  - `SendStateSchema` に `sendAttemptedAt`（`null`）・`outcomeUnclear`（`false`）・`gmailMessageId`（`null`）・`sentAt`（`null`）を追加し、`confirmApproval` の初期値に反映した。
+  - `saveSent`：1 つのトランザクションで `approval_requests` を `SENT_SAVED`（`gmailMessageId`・`sentAt`・`outcomeUnclear: false`・`leaseToken` 維持）に更新し、全対象ファイルの `file_states`（`lastSendStatus: 'SENT'`・`lastSentAt`・`lastSentSha256`・`lastRequestId`・`shareStatus: 'PUBLIC'`・`shareExpiresAt` は既存期限と `send.shareExpiresAt` の遅い方）を書き込み、`invoice_locks` を解除する（同一 `leaseToken`・`gmailMessageId`・`SENT_SAVED` は冪等、別状態・他リースは `lease_lost`）。
+  - `markSent`：`SENT_SAVED` 完了後に `status = 'SENT'` へ遷移し排他を解放する。`markNotified`・`markLogRecorded` も `SENT_SAVED`・`SENT` を許可した。
+  - `failAndUnlock` の `SEND_UNKNOWN`（GATE 1 承認済み方針 (b)）：公開後（`send.files !== null`）は全対象ファイルの `file_states` に `lastSendStatus: 'SEND_UNKNOWN'`・`lastSentAt`（`sendAttemptedAt ?? nowTs`）・`shareStatus: 'PUBLIC'`・`shareExpiresAt`（`wasPublic: false` は `send.shareExpiresAt`、`wasPublic: true` は既存と `send.shareExpiresAt` の遅い方）を書き、公開前（`send.files === null`）は既存の `shareStatus`・`shareExpiresAt`・`revokedAt` を維持（新規は `PRIVATE`・`null`）しつつ送信履歴を書き、ロックを外す。全書き込みで `DRIVE_FILE_ID_PATTERN` と `FileStateSchema` 必須 10 項目を検証する。
+- **送信の実行・再開・戻す順番（`send-messages.ts`・`send-runner.ts`・`send-service.ts`）**：
+  - `send-runner.ts` から通知文面・プレビュー更新ペイロード・`Ending` 構築を `send-messages.ts` に分離した。
+  - 送信直前に `ensureLease`（55 秒余裕）と `save({ phase: 'SENDING', sendAttempted: true, outcomeUnclear: true })` を行い、この保存に失敗したら送らない。
+  - 送信応答：200 → `saveSent`（失敗時同一処理内で 1 回リトライ、だめなら 503 で次回の `drafts.get` 404 → `SEND_UNKNOWN`）；400/401/403/429 → `outcomeUnclear` をこの回の前の値に戻し（429 は 503 再試行、401 は `gmail_auth_expired` でロールバック、400/403 は `gmail_rejected` でロールバック）；404 → `SEND_UNKNOWN`；408/5xx/時間切れ/通信断 → `outcomeUnclear: true` のまま 503。
+  - 再開：`SENDING`（`outcomeUnclear: false`）→ 2 回目照合 → 送信；`SENDING`（`outcomeUnclear: true`）→ 他の確認より先に `drafts.get`（404 なら `SEND_UNKNOWN`、確かめられなければ 503、4 回目上限で消せれば `FAILED`、消せなければ `ROLLING_BACK` 7 回目で `SEND_UNKNOWN`）；`SENT_SAVED` → 45 分超過でも通知・記録のみ実行して `SENT`（7 回目上限でも記録・通知が失敗したら ERROR `send.sent_record_exhausted` を残し「送信は完了、記録だけ失敗」を通知して `PROCESSING` のまま 200）。
+  - 戻す順番の全 3 分類を実装し、不明な試行あり（`outcomeUnclear: true`）では 404 を前の記録の有無によらず `SEND_UNKNOWN`、401 などで消せない場合は 503 再試行し 7 回目上限で `SEND_UNKNOWN`（`send_unconfirmed`、共有維持）とした。
+  - スライス 8 R2-3：送信成功時も `draftCreateAttempts > 1` なら完了通知に案内文を添え、最初の通知のみ WARNING `send.draft_unconfirmed` を 1 件出す。
+  - スライス 8 R1-3：`draft_missing` の案内文に「（次のプレビューに警告が出ます）」を戻し、`file_states` 更新と整合させた。
+- **プレビュー更新・`send_logs`・手順書**：
+  - `preview-formatter.ts` に `buildSentMessage`・`buildFailedMessage`・`buildSendUnknownMessage` を追加し、完了・中止・結果不明時に `previewMessageTs` をボタンなし要約へ更新するようにした。
+  - `decision-service.ts` の `startSending` 2 回目表示リトライ前に最新状態を再読込し、既に終了状態または `SENT_SAVED` へ進んでいれば「承認されました。送信中です」で上書きしないようにした（`decision-examination.ts` の `SENT_SAVED` → `sent` も既存テストで確認済み）。
+  - `send-log.ts` に `APPROVED_SENT`（`sent_at` は `jstIsoDateTime` による ISO 8601 JST、`gmail_message_id`、`share_status: 'PUBLIC'`、`share_expires_at`）を追加した。
+  - `infra/README.md` 12 に `SENDING`・`SENT_SAVED` の片付け手順、片付けスクリプトの `SENT_SAVED` 拒否と `ALLOW_UNCLEAR_SEND=1` ガード、`send_logs` の補い方を追記した。
+
+### タスク一覧
+
+| # | タスク | 状態 | チェックポイント（tree） |
+|---|---|---|---|
+| 16 | 送信・結果不明・成功の記録 | 完了 | `dd36c69ef56101228f203a460476910b02466c1a`（親セッションで記録） |
+
+### TDD の記録
+
+| 対象 | RED コマンドと失敗要約 | GREEN 結果 |
+|---|---|---|
+| Step 1: `gmail`・実ライブラリ | `cd app && pnpm vitest run tests/services/gmail.test.ts tests/services/gmail-library.test.ts`：`getDraft`・`sendDraft`・`classifyGmailSendFailure` 未実装のため 2 ファイル 39 件失敗（27 件通過） | `gmail-contract.ts`・`gmail.ts` 実装後に 2 ファイル 66 件すべて通過 |
+| Step 2: `jst-date`・`firestore`・`decision-store`・`send-store`・`send-log` | `cd app && pnpm vitest run tests/utils/jst-date.test.ts tests/services/firestore.test.ts tests/services/decision-store.test.ts tests/services/send-store.test.ts tests/services/send-log.test.ts`：`jstIsoDateTime`・新 4 項目・`saveSent`・`markSent`・`SEND_UNKNOWN` の `file_states`・`APPROVED_SENT` 未実装のため 5 ファイル 13 件失敗（200 件通過） | `jst-date.ts`・`firestore.ts`・`decision-store.ts`・`send-store.ts`・`send-log.ts`・`approval-request-fixture.ts` 実装後に 5 ファイル 213 件すべて通過 |
+| Step 3: `preview-formatter`・`decision-service` | `cd app && pnpm vitest run tests/domain/preview-formatter.test.ts tests/services/decision-approve-flow.test.ts tests/services/decision-examination.test.ts`：要約ビルダー未定義・`startSending` 上書き防止未実装のため 2 ファイル 7 件失敗（116 件通過） | `preview-formatter.ts`・`decision-service.ts` 実装後に 3 ファイル 123 件すべて通過 |
+| Step 4: `send-runner`・`send-service`・`send-messages` | `cd app && pnpm vitest run tests/services/send-send.test.ts`：仮終端 `send_not_ready` および `unsupported_phase` により 25 件中 25 件失敗 | `send-messages.ts`・`send-runner.ts`・`send-service.ts` 実装および仮終端依存の既存テスト更新後、`send-send.test.ts` 29 件を含む `pnpm check` 全 58 ファイル 1,786 件通過 |
+
+### スライス 4 レビュー R1-7（送信キュー `PAUSED` 放置の検知手段）の決定記録
+
+- 計画 Task 16 で「このスライスのマージの前に決める」と引き継いでいた R1-7 について、以下のとおり決定した：
+  1. **本 PR（スライス 10）では `infra/modules/gcp-app/alert.tf` を変更しない。** `AGENTS.md` の「infra の変更は、コードと分けた小さい PR で先にマージし、main から適用する」に従い、アプリ側の送信 PR とは分離する。
+  2. **運用・検査での当面の担保**：`PAUSED` への変更は `infra/README.md` 11 に従った手動・Terraform 操作に限られ、同手順の「停止中は警告が鳴らないため再開を最後の項目にする」および `module.tftest.hcl` の `desired_state != "PAUSED"` 検査・`alert.tf` の確認項目 3 で担保する。また、Phase 6 の日次バッチが 45 分超過の `PROCESSING` 依頼を検知・通知するため、停止中の滞留も翌日には可視化される。
+  3. **恒久検知の追加方針**：監査ログベースの即時検知が必要と判断する場合も、Phase 7（`prod` 適用前）または独立した小さい infra PR として、`alert.tf` の既存 `failure_filter`（同一ログ条件内・追加課金なし）に Cloud Tasks の `PauseQueue` 監査ログ（`protoPayload.methodName="google.cloud.tasks.v2.CloudTasks.PauseQueue"`）を OR で足す形を採用する（新規条件は増やさない）。
+
+### 検証
+
+| 項目 | 結果 |
+|---|---|
+| `cd app && pnpm check` | 合格（biome ci 120 ファイル 0 件・tsc 0 件・vitest 58 ファイル 1,786 件すべて通過。全体行カバレッジ 96.03%、Statements 95.28%、Branches 93.26%、Functions 96.57%。`gmail-contract.ts` 行 100%、`gmail.ts` 行 94.11%、`send-store.ts` 行 99.39%、`send-messages.ts` 行 100%、`send-runner.ts` 行 96.77%、`send-service.ts` 行 96.15%、`send-log.ts` 行 100%、`decision-service.ts` 行 100%、`jst-date.ts` 行 100%） |
+| `cd app && pnpm vitest run tests/services tests/handlers tests/utils tests/config` | 合格（40 ファイル・1,355 件すべて通過） |
+| `markdownlint-cli2 "**/*.md" "#**/node_modules"` | 合格（0 件） |
+| `yamllint .` | 合格（エラー 0 件。変更していない `.yamllint`・`app/pnpm-workspace.yaml` の既存警告 `document-start` 2 件のみ） |
+
+### 本番コードの大きさ
+
+`slices.md` の計測方法（`git diff --numstat HEAD` + 未追跡本番ファイル、テスト・文書を除く）：
+
+- 更新 11 ファイル（`preview-formatter.ts` +26/-0、`decision-service.ts` +9/-1、`decision-store.ts` +5/-1、`firestore.ts` +10/-2、`gmail-contract.ts` +42/-1、`gmail.ts` +43/-12、`send-log.ts` +20/-5、`send-runner.ts` +172/-214、`send-service.ts` +114/-33、`send-store.ts` +260/-47、`jst-date.ts` +12/-0）：追加 713 行・削除 316 行
+- 新規 1 ファイル（`send-messages.ts`）：追加 256 行
+- 合計：**12 ファイル・追加 969 行・削除 316 行（純増 +653 行）**。計画の見込み（約 450 行・7 ファイル）および上限（600 行）は超えているが、GATE 1 で 600 行超えの承認済み（`send-runner.ts` から `send-messages.ts` への切り出し移動 -214 行分を除いた純増は +653 行、各ファイル最大 687 行で責務分離を維持）。
+
+### 計画からの逸脱
+
+- Files to Change に、責務分離のための新規モジュール `app/src/services/send-messages.ts` と、スライス 8・9 からの引き継ぎ対応ファイル（`app/src/services/gmail-contract.ts`・`decision-store.ts`・`decision-service.ts`・`send-log.ts`・`app/src/domain/preview-formatter.ts`・`app/src/utils/jst-date.ts`）を追加・更新した。
+- チェックポイントの tree は、サブエージェントのサンドボックス環境で `.git` が読み取り専用のため、親セッションで取得・記録した。
+
+### 次のスライス・Phase 6 への引き継ぎ
+
+- **スライス 11（Task 17: 訂正版の旧ファイル共有解除）**：`send_logs` に `APPROVED_SENT` が記録され、`file_states` に `SENT` と `PUBLIC` が書かれる前提が揃った。訂正版（`sendHistory === 'correction'`）の送信成功後、`concludeSent`（`SENT_SAVED` → `SENT` の流れ）の中で、今送ったファイル ID を除いた旧ファイルの共有解除・`file_states` の `REVOKED` 更新・`send_logs` 行の更新を行う。
+- **Phase 6（日次バッチ・後始末）**：`SENT_SAVED` で 7 回目上限に達し `PROCESSING`（`send.sent_record_exhausted`）のまま残った依頼は、通知・`send_logs`（`APPROVED_SENT`）の未済分を補って `status: 'SENT'`・`leaseToken: null`・`leaseUntil: null` に遷移させる（共有は維持、ロックはすでに解除済み）。`SENDING` で 45 分超過（`send.stale_abandoned`）になった依頼は、手作業と同様に「送信済み」の有無に応じた後始末対象になる。
+- **スライス 12（受入）**：`dev` 環境で実際の Gmail 送信・`SENT_SAVED`・プレビュー更新・`send_logs` `APPROVED_SENT`・V-15 を確認する。
+
+### レビューの指摘の修正（1 回目）
+
+1 回目レビュー（`docs/PRPs/reviews/phase-5-approval-send-s10-review.md`、修正前 tree `eb3bea6bbb4c87f36e7838dc2cd788691e4885ef`）の修正対象 R1-1〜R1-10 をテスト先行（RED → GREEN）で修正した（R1-11・R1-12 は「直さない」判断のため未変更）。
+
+- **TDD（RED → GREEN）の記録**：
+  - **RED**：`cd app && pnpm vitest run tests/utils/jst-date.test.ts tests/services/gmail.test.ts tests/services/send-store.test.ts tests/services/send-log.test.ts tests/services/send-send.test.ts tests/services/send-share.test.ts tests/services/send-draft-recovery.test.ts` を実行し、新規追加テスト（`laterShareExpiresAt`・`data` 非オブジェクト検証・`SENDING` 再開時再検証・`draft_missing` 後の `<45m`/`>=45m` 短絡収束・`activeExistingExpiry` 限定と不整合維持・`send_logs` 期限一致・7 回目上限 `retry_count: 7` と `markSent` 例外・`rollback` の `draftId: null && outcomeUnclear`・`fileId` 不一致検証・`sendAttemptedAt` 初回保持）が意図どおり失敗することを確認（5 ファイル 26 件失敗 / 204 件通過）。
+  - **GREEN**：R1-1〜R1-10 の実装後、同 7 ファイル（231 件）すべて通過。
+- **R1-1〜R1-10 の対応要約**：
+  - **R1-1**：`app/src/services/send-runner.ts` の `SENDING` 分岐で（`outcomeUnclear: true` 時は `gmail.getDraft` 通過直後に）`failureReasonOf(request)` と残時間上限付き `reconcile(request)`（履歴＋Drive 照合）を実行し、中止事由があれば `rollback` へ進むよう修正。計画「再開する場所」表の `SENDING` 2 行も更新（`send-send.test.ts` +3 件）。
+  - **R1-2**：`send-runner.ts` の短絡条件を `(state.phase === 'ROLLING_BACK' || state.phase === 'SENDING') && (state.failureReason === 'draft_missing' || state.failureReason === 'send_unconfirmed')` に拡張し、45 分未満・超過とも `getDraft` を呼ばず `SEND_UNKNOWN` へ収束させた（`send-send.test.ts` +2 件）。
+  - **R1-3**：`app/src/services/send-store.ts` に `activeExistingExpiry`（`PUBLIC` / `REVOKE_FAILED` のみ）を導入し、`saveSent` と公開後 `SEND_UNKNOWN`（`publishedEntry !== undefined`）で `laterShareExpiresAt` を適用、不整合時（`publishedEntry === undefined`）は既存共有状態を維持（`send-store.test.ts` +2 件）。
+  - **R1-4**：`laterShareExpiresAt` を `app/src/utils/jst-date.ts` に export し、`send-store.ts` と `app/src/services/send-log.ts` で共有。`APPROVED_SENT` と公開後 `SEND_UNKNOWN` の `share_expires_at` を `file_states` と一致させ、`infra/README.md` 1025・1093〜1094 行を統一（`jst-date.test.ts` +6 件、`send-log.test.ts` +2 件更新）。
+  - **R1-5**：`app/src/services/gmail.ts` の `asRecord` で配列・非オブジェクトを除外し、`dataRecord(response)` で `response?.data` を検証して不正時は `GmailError('failed')` を投げるよう修正（`gmail.test.ts` +13 件）。
+  - **R1-6**：`send-runner.ts` の `SENT_SAVED` 再開で `{ ...request, send }` を `concludeSent` へ渡し、`app/src/services/send-service.ts` の `concludeSent` 引数 `leaseToken` を `string` に狭め、`retry_count: 7` を検証（`send-send.test.ts` 更新）。
+  - **R1-7**：`infra/README.md` 946 行を更新し、「すでに『送信済み』に入っていた場合」の `SEND_UNKNOWN` 遷移＋`file_states` 必須 10 項目更新＋`invoice_locks` 削除の 1 トランザクション・スクリプトを追記、`FAILED` 用スクリプトに `validId`・`sentAt != null || gmailMessageId != null` 拒否・`sendAttemptedAt != null` 条件を追加。
+  - **R1-8**：`send-service.ts` の `concludeSent` でフォールバック投稿 `.catch` に `logger.warn('send.notice_failed', ...)` を追加し、通知・記録完了後の `markSent` 例外時に `opts.finalAttempt` なら ERROR `send.sent_record_exhausted` を残して `'abandoned'` を返すよう修正（`send-send.test.ts` +2 件）。
+  - **R1-9**：`send-runner.ts` の `rollback` 先頭に `state.outcomeUnclear && state.draftId === null` の `endUnknown('draft_missing')` 分岐を追加し、`send-store.ts` の `parseExistingFileState(snap, expectedFileId)` で `fileId` 一致検証、`patchSend` で既存 `sendAttemptedAt`（`Timestamp`）の保持を実装（`send-send.test.ts` +1 件、`send-store.test.ts` +1 件）。
+  - **R1-10**：`send-store.ts` の `canRecordPostOutcome` を型ガード＋明示 `DocumentSnapshot` import へ変更、`send-log.ts`・`send-messages.ts` の JSDoc と戻り値型（`: SlackMessagePayload`）を補完、`send-send.test.ts` の `as never` と `createApprovalStoreShim` を削除し実 `createApprovalStore` に接続。
+- **最終確認結果**：
+  - `cd app && pnpm check`：合格（biome ci 120 ファイル 0 件・tsc 0 件・vitest 58 ファイル 1,816 件すべて通過。全体行カバレッジ 96.05%、Statements 95.41%、Branches 93.52%、Functions 96.75%）。
+  - **最新の本番コードの大きさ**：更新 11 ファイル（+771/-330 行）＋新規 1 ファイル `send-messages.ts`（+262 行）＝ **12 ファイル・追加 1,033 行・削除 330 行（純増 +703 行）**。

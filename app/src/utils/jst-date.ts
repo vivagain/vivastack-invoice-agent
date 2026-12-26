@@ -36,6 +36,18 @@ export function jstDateTime(instant: Date): string {
 }
 
 /**
+ * 指定された時刻を日本標準時（Asia/Tokyo）の ISO 8601 形式（`YYYY-MM-DDTHH:mm:ss+09:00`、秒単位）へ変換する。
+ *
+ * @param instant - 変換対象の Date インスタンス。
+ * @returns ISO 8601 JST 文字列。
+ * @throws {RangeError} `instant` が無効な日付（NaN）の場合。
+ */
+export function jstIsoDateTime(instant: Date): string {
+  const zoned = Temporal.Instant.fromEpochMilliseconds(instant.getTime()).toZonedDateTimeISO(TIME_ZONE);
+  return `${zoned.toPlainDateTime().toString({ smallestUnit: 'second' })}+09:00`;
+}
+
+/**
  * 指定された時刻の日本標準時（Asia/Tokyo）における年月を返す。
  *
  * @param instant - 変換対象の Date インスタンス。
@@ -57,3 +69,17 @@ export function jstYearMonth(instant: Date): YearMonth {
  */
 export const addDays = (date: IsoDate, days: number): IsoDate =>
   Temporal.PlainDate.from(date, { overflow: 'reject' }).add({ days }).toString();
+
+/**
+ * 2 つの JST 日付文字列（`YYYY-MM-DD`）のうち遅い方を返す。
+ * いずれかが `null` の場合はもう一方を返す。
+ *
+ * @param existing - 既存の共有期限日（`YYYY-MM-DD` または `null`）。
+ * @param current - 今回の共有期限日（`YYYY-MM-DD` または `null`）。
+ * @returns 遅い方の日付文字列、または両方 `null` の場合は `null`。
+ */
+export function laterShareExpiresAt(existing: string | null, current: string | null): string | null {
+  if (existing === null) return current;
+  if (current === null) return existing;
+  return existing >= current ? existing : current;
+}
