@@ -3,7 +3,16 @@
  * メールの件名・本文の組み立て（通常・訂正版・訂正版の混在）と、日付の和文表記をテストする。
  */
 import { describe, expect, it } from 'vitest';
-import { buildInvoiceEmail, type InvoiceEmailInput, jpDate, jpYm } from '../../src/domain/invoice-email.ts';
+import {
+  allRecipients,
+  buildInvoiceEmail,
+  buildSendableEmail,
+  collectRecipients,
+  IncompleteEmailError,
+  type InvoiceEmailInput,
+  jpDate,
+  jpYm
+} from '../../src/domain/invoice-email.ts';
 
 const base: InvoiceEmailInput = {
   appEnv: 'dev',
@@ -103,5 +112,74 @@ describe('buildInvoiceEmail (correction, TC-FR-15-01・02)', () => {
     expect(buildInvoiceEmail({ ...base, appEnv: 'prod', files }).subject).toBe(
       '【訂正版】請求書送付・VivaStack（202607）'
     );
+  });
+});
+
+describe('line breaks in the names (the preview and the sent mail read the same)', () => {
+  it('turns a line break in the company name, the contact name and a file name into a space', () => {
+    const { body } = buildInvoiceEmail({
+      ...base,
+      customer: { companyName: '株式会社CLS\r\n偽の行', contactName: '山田\n太郎\u2028様' },
+      files: [{ fileName: 'a\nb.pdf', url: 'https://example.test/x', isCorrection: false }]
+    });
+
+    expect(body.startsWith('株式会社CLS  偽の行\n山田 太郎 様 様\n')).toBe(true);
+    expect(body).toContain('・a b.pdf\n  https://example.test/x');
+  });
+});
+
+describe('buildSendableEmail (the mail that is really sent)', () => {
+  const sendable: InvoiceEmailInput = {
+    ...base,
+    files: [
+      { fileName: 'a.pdf', url: 'https://example.test/a', isCorrection: false },
+      { fileName: 'b.pdf', url: 'https://example.test/b', isCorrection: true }
+    ]
+  };
+
+  it('builds the same mail as buildInvoiceEmail when every URL and the signature are there', () => {
+    expect(buildSendableEmail(sendable)).toEqual(buildInvoiceEmail(sendable));
+  });
+
+  it.each([
+    [
+      'a missing URL',
+      { files: [...sendable.files.slice(0, 1), { fileName: 'b.pdf', url: null, isCorrection: false }] }
+    ],
+    ['an empty URL', { files: [{ fileName: 'b.pdf', url: '', isCorrection: false }] }],
+    ['a blank signature', { signature: ' \n ' }],
+    ['no file at all', { files: [] }]
+  ])('refuses %s, so that the placeholder never reaches a customer', (_name, patch) => {
+    expect(() => buildSendableEmail({ ...sendable, ...patch })).toThrow(IncompleteEmailError);
+  });
+});
+
+describe('collectRecipients', () => {
+  const customer = (toEmails: string[], ccEmails: string[] = []) => ({ toEmails, ccEmails });
+
+  it('lower-cases, trims and removes repeated addresses in To and in CC', () => {
+    expect(
+      collectRecipients(
+        customer([' A@Example.com', 'a@example.com', 'b@example.com'], ['C@example.com', 'c@example.com'])
+      )
+    ).toEqual({
+      to: ['a@example.com', 'b@example.com'],
+      cc: ['c@example.com']
+    });
+  });
+
+  it('keeps an address that is in both To and CC in To only', () => {
+    expect(collectRecipients(customer(['a@example.com'], ['A@example.com', 'b@example.com']))).toEqual({
+      to: ['a@example.com'],
+      cc: ['b@example.com']
+    });
+  });
+
+  it('has an empty To when there is none (a CC alone does not make a recipient)', () => {
+    expect(collectRecipients(customer([], ['b@example.com']))).toEqual({ to: [], cc: ['b@example.com'] });
+  });
+
+  it('allRecipients is To followed by CC, which is what the allowlist checks and the headers carry', () => {
+    expect(allRecipients({ to: ['a@example.com'], cc: ['b@example.com'] })).toEqual(['a@example.com', 'b@example.com']);
   });
 });

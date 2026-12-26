@@ -53,7 +53,7 @@ const basePreviewInput: PreviewMessageInput = {
   files: [fileOf({ webViewLink: 'https://drive.google.com/file/d/file-1/view' })],
   previewEstimatedExpiresAt: '2026-11-14',
   shareTtlDays: 30,
-  mailSignature: undefined
+  mailSignature: '株式会社VivaStack\n担当: 経理'
 };
 
 describe('escapeMrkdwn & sanitizeDriveUrl', () => {
@@ -82,14 +82,15 @@ describe('escapeMrkdwn & sanitizeDriveUrl', () => {
 });
 
 describe('buildEmailPreview', () => {
-  it('formats dev subject prefix, empty contact fallback, URL placeholder, and signature placeholder', () => {
+  it('formats dev subject prefix, empty contact fallback, URL placeholder, and the configured signature', () => {
     const email = buildEmailPreview(basePreviewInput);
     expect(email.subject).toBe('[DEV] 請求書送付・VivaStack（202607）');
     expect(email.body).toContain('株式会社CLS\nご担当者様');
     expect(email.body).toContain('2026年7月分の請求書をご案内いたします。');
     expect(email.body).toContain('・VS26-0731-01_CLS.pdf\n  （承認・公開後に発行）');
     expect(email.body).toContain('※有効期限：2026年11月14日まで（期限を過ぎた場合は再送をご依頼ください）');
-    expect(email.body).toContain('（署名は送信時に環境設定から挿入）');
+    expect(email.body.endsWith('株式会社VivaStack\n担当: 経理')).toBe(true);
+    expect(email.body).not.toContain('環境設定から挿入');
   });
 
   it('omits [DEV] prefix in prod and formats contact name + custom signature', () => {

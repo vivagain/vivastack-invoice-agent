@@ -193,18 +193,22 @@ describe('TC-FR-07-03: an approval makes the request PROCESSING, takes the locks
     'src/services/send-service.ts',
     'src/services/send-store.ts',
     'src/handlers/internal-send.ts'
-  ])('%s imports nothing of Drive, Gmail, Sheets, the Google libraries or the mail', file => {
-    const source = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
-    // 照合と記録の部品は、型だけを import する（実体は `index.ts` が渡す。Google のライブラリは、サービスからは読まない）
-    const imports = [...source.matchAll(/^import (type )?[^;]*?from '([^']+)'/gms)]
-      .filter(match => !(match[1] !== undefined && /\/(drive-files|send-log)\.ts$/.test(match[2] ?? '')))
-      .map(match => match[2] ?? '');
+  ])(
+    '%s imports nothing of Drive, Gmail, Sheets or the Google libraries (only the types and errors of the contracts)',
+    file => {
+      const source = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
+      // 照合と記録の部品は、型だけを import する（実体は `index.ts` が渡す。Google のライブラリは、サービスからは読まない）。Gmail は、契約（`gmail-contract.ts`）だけ
+      const imports = [...source.matchAll(/^import (type )?[^;]*?from '([^']+)'/gms)]
+        .filter(match => !(match[1] !== undefined && /\/(drive-files|send-log)\.ts$/.test(match[2] ?? '')))
+        .filter(match => !/\/gmail-contract\.ts$/.test(match[2] ?? ''))
+        .map(match => match[2] ?? '');
 
-    expect(imports.length).toBeGreaterThan(0);
-    for (const specifier of imports) {
-      expect(specifier).not.toMatch(/drive|gmail|googleapis|sheets|mime|send-log/i);
+      expect(imports.length).toBeGreaterThan(0);
+      for (const specifier of imports) {
+        expect(specifier).not.toMatch(/drive|gmail|googleapis|sheets|send-log/i);
+      }
     }
-  });
+  );
 });
 
 describe('repeated and simultaneous approvals', () => {

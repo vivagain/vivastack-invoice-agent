@@ -84,7 +84,7 @@ export type PreviewFlowOptions = Readonly<{
   invoiceFilePrefixes: readonly string[];
   appEnv: 'dev' | 'prod';
   shareTtlDays: number;
-  mailSignature?: string | undefined;
+  mailSignature: string;
   logger: Logger;
   helpers: PreviewPostingHelpers;
 }>;

@@ -8,6 +8,7 @@ import { vi } from 'vitest';
 import type { ApproverPolicy, RecipientPolicy } from '../../src/config/env.ts';
 import type { DriveFileMismatch, DriveFileTarget } from '../../src/services/drive-files.ts';
 import { type ApprovalRequest, createApprovalStore } from '../../src/services/firestore.ts';
+import type { GmailClient } from '../../src/services/gmail.ts';
 import { createSendService } from '../../src/services/send-service.ts';
 import { createSendStore, type SendStore } from '../../src/services/send-store.ts';
 import type { PostThreadMessageParams } from '../../src/services/slack-poster.ts';
@@ -26,6 +27,32 @@ export const initialLocks = (requestId = REQUEST_ID): Record<string, StoredDoc> 
 
 export type Wrap = (store: SendStore) => SendStore;
 
+/** 下書きを作る・消す Gmail の代役の振る舞い。既定は、差出人 `sender@example.com`・下書き ID `draft-1`・どちらも成功。 */
+export type GmailHooks = Partial<GmailClient>;
+
+/**
+ * 下書きの MIME メッセージ（base64url）を、ヘッダと本文に分けて戻す。ヘッダの折り返しは戻し、`=?UTF-8?B?…?=` は元の文字にする。
+ *
+ * @param raw - `createDraft` に渡された値。
+ * @returns ヘッダ名（先頭が大文字の形のまま）→ 値、本文。
+ */
+export function decodeRawMessage(raw: string): { headers: Map<string, string>; body: string } {
+  const [headerBlock = '', ...rest] = Buffer.from(raw, 'base64url').toString('utf8').split('\r\n\r\n');
+  const headers = new Map<string, string>();
+  for (const line of headerBlock.replaceAll('\r\n ', ' ').split('\r\n')) {
+    const colon = line.indexOf(':');
+    const value = line
+      .slice(colon + 1)
+      .trim()
+      .replace(/(\?=)\s+(=\?UTF-8)/g, '$1$2')
+      .replace(/=\?UTF-8\?B\?([A-Za-z0-9+/=]+)\?=/g, (_all, word: string) =>
+        Buffer.from(word, 'base64').toString('utf8')
+      );
+    headers.set(line.slice(0, colon), value);
+  }
+  return { headers, body: Buffer.from(rest.join('').replaceAll('\r\n', ''), 'base64').toString('utf8') };
+}
+
 /** 送信のタスクのテスト用の組み立て。照合は既定で「違いなし」、記録は既定で成功。 */
 export function setup(
   request: ApprovalRequest | StoredDoc | undefined = processingRequest(),
@@ -39,6 +66,9 @@ export function setup(
     post?: (params: PostThreadMessageParams) => Promise<void>;
     checkFiles?: (targets: readonly DriveFileTarget[]) => Promise<readonly DriveFileMismatch[]>;
     record?: () => Promise<void>;
+    gmail?: GmailHooks;
+    appEnv?: 'dev' | 'prod';
+    shareTtlDays?: number;
   } = {}
 ) {
   const fake = createFakeFirestore(
@@ -58,12 +88,21 @@ export function setup(
   const record = vi.fn(async (_request: ApprovalRequest, _entry: { status: string; note: string }) => {
     await options.record?.();
   });
+  const getSenderAddress = vi.fn(async () => (await options.gmail?.getSenderAddress?.()) ?? 'sender@example.com');
+  const createDraft = vi.fn(async (raw: string) => (await options.gmail?.createDraft?.(raw)) ?? 'draft-1');
+  const deleteDraft = vi.fn(async (draftId: string) => {
+    await options.gmail?.deleteDraft?.(draftId);
+  });
   const service = createSendService({
     sendStore: options.wrap?.(realStore) ?? realStore,
     approvalStore: createApprovalStore(fake.db, clock),
     driveFileChecker: { checkFiles },
     sendLog: { record },
     slackPoster: { postThreadMessage },
+    gmail: { getSenderAddress, createDraft, deleteDraft },
+    appEnv: options.appEnv ?? 'dev',
+    shareTtlDays: options.shareTtlDays ?? 30,
+    mailSignature: 'Test Org\nSupport',
     approvers: options.approvers ?? { kind: 'users', userIds: ['U0000001'] },
     recipients: options.recipients ?? ALLOWED,
     logger,
@@ -73,5 +112,19 @@ export function setup(
   const lockIds = () =>
     [...fake.docs.keys()].filter(path => path.startsWith('invoice_locks/')).map(path => path.slice(14));
   const noticeText = () => postThreadMessage.mock.calls[0]?.[0].text;
-  return { ...fake, realStore, service, postThreadMessage, checkFiles, record, logged, lines, lockIds, noticeText };
+  return {
+    ...fake,
+    realStore,
+    service,
+    postThreadMessage,
+    checkFiles,
+    record,
+    getSenderAddress,
+    createDraft,
+    deleteDraft,
+    logged,
+    lines,
+    lockIds,
+    noticeText
+  };
 }

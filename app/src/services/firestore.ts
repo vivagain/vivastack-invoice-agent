@@ -344,11 +344,14 @@ export const FileStateSchema = z
 /** 検証済みの `file_states` 文書。 */
 export type FileState = z.infer<typeof FileStateSchema>;
 
-/** 送信の途中の段階（`send.phase`）。このスライスで動くのは `CHECKING` だけ。 */
+/** 送信の途中の段階（`send.phase`）。動くのは `CHECKING`・`DRAFTED`・`ROLLING_BACK`（スライス 8）。残りはスライス 9・10 で動く。 */
 export const SEND_PHASES = ['CHECKING', 'DRAFTED', 'PUBLISHING', 'SENDING', 'SENT_SAVED', 'ROLLING_BACK'] as const;
 
+/** 送信の途中の段階。 */
+export type SendPhase = (typeof SEND_PHASES)[number];
+
 /**
- * `approval_requests` の `send`（送信の状態。承認が確定したときに作る）。後のスライスが足す項目（`draftId` など）は、ここでは読まない。
+ * `approval_requests` の `send`（送信の状態。承認が確定したときに作る）。後のスライスが足す項目（公開・送信のもの）は、ここでは読まない。
  * 書き換えるときは、文書の元の `send` を広げて、この型にない項目を消さないこと。
  *
  * - `leaseToken`・`leaseUntil`: 実行の排他（330 秒）。誰も持っていなければ `null`。
@@ -356,6 +359,12 @@ export const SEND_PHASES = ['CHECKING', 'DRAFTED', 'PUBLISHING', 'SENDING', 'SEN
  * - `startedAt`: 承認を確定して `PROCESSING` にした日時。45 分の規則の起点。
  * - `failureReason`: 中止の固定の理由コード（`FAILED` のとき）。
  * - `changedFileIds`: 送信前の照合（Drive）で、プレビューのときと違っていたファイルの ID。中止の知らせを出し直すときに、ファイル名を示すために残す。なければ空。
+ * - `shareExpiresAt`: 共有の期限（送信日 JST + `SHARE_TTL_DAYS`）。下書きを作る前に 1 回だけ計算して保存し、再試行では保存した値を使う（日付をまたいでも、メールの期限は変わらない）。なければ `null`。
+ * - `draftId`: Gmail の下書きの ID（`DRAFTED` にするときに保存）。なければ `null`。下書きを作った後、保存の前に落ちると、ID のない下書きが残る（D9。送られるのは保存した ID だけ）。
+ * - `draftCreateAttempts`: 下書きを作ろうとした回数。差出人を読めた後・作る呼び出しの直前に 1 増やして保存する（認可切れの応答は、下書きができていないので戻す）。
+ *   終わりのとき、この回数が保存できた ID の数（`draftId` があれば 1、なければ 0）より多ければ、ID の分からない下書きが残っている可能性がある。なければ 0。
+ * - `draftDeleteAttemptedAt`: 下書きを消す呼び出しの直前に保存する日時。次の回で 404 になったとき、「自分で消した」と「人が送った」を見分けるための「前の記録」。
+ * - `draftDeletedAt`: 下書きを消せた（または、前の記録があって 404 になり、消したとみなした）後に保存する日時。
  */
 export const SendStateSchema = z.object({
   phase: z.enum(SEND_PHASES),
@@ -364,7 +373,12 @@ export const SendStateSchema = z.object({
   attempts: z.number().int().nonnegative(),
   startedAt: timestampSchema,
   failureReason: z.string().nullable().default(null),
-  changedFileIds: z.array(z.string()).default([])
+  changedFileIds: z.array(z.string()).default([]),
+  shareExpiresAt: jstDateString.nullable().default(null),
+  draftId: z.string().nullable().default(null),
+  draftCreateAttempts: z.number().int().nonnegative().default(0),
+  draftDeleteAttemptedAt: timestampSchema.nullable().default(null),
+  draftDeletedAt: timestampSchema.nullable().default(null)
 });
 
 /** 検証済みの `send`。 */

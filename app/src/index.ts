@@ -17,6 +17,7 @@ import { createDriveContentHasher } from './services/drive-content.ts';
 import { createDriveFileChecker } from './services/drive-files.ts';
 import { createApprovalStore, createFirestoreDb, createPrepareStore } from './services/firestore.ts';
 import { createGeminiExtractor } from './services/gemini.ts';
+import { createGmailClient } from './services/gmail.ts';
 import { createPrepareService } from './services/prepare-service.ts';
 import { createSendLogWriter } from './services/send-log.ts';
 import { createSendService } from './services/send-service.ts';
@@ -117,6 +118,10 @@ async function start(): Promise<void> {
       }),
       sendLog: sendLogWriter,
       slackPoster,
+      gmail: createGmailClient({ credentials: config.gmailCredentials }),
+      appEnv: config.appEnv,
+      shareTtlDays: config.shareTtlDays,
+      mailSignature: config.mailSignature,
       approvers: config.approvers,
       recipients: config.recipients,
       logger: defaultLogger

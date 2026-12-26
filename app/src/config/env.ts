@@ -19,6 +19,9 @@ export type ApproverPolicy = { kind: 'anyone' } | { kind: 'users'; userIds: read
 /** 送信先メールアドレスの許可ポリシー。制限なし（`unrestricted`、prod のみ）または許可リスト（`allowlist`）。 */
 export type RecipientPolicy = { kind: 'unrestricted' } | { kind: 'allowlist'; emails: readonly string[] };
 
+/** Gmail の OAuth の認証情報（Secret Manager の `gmail-oauth-client` の版。値の JSON は `{ client_id, client_secret, refresh_token }`）。ログ・エラーに出さない。 */
+export type GmailCredentials = Readonly<{ clientId: string; clientSecret: string; refreshToken: string }>;
+
 /**
  * 検証済みのアプリケーション起動設定。
  */
@@ -43,7 +46,9 @@ export type Config = Readonly<{
   spreadsheetId: string;
   geminiModel: string;
   shareTtlDays: number;
-  mailSignature: string | undefined;
+  gmailCredentials: GmailCredentials;
+  /** メール末尾の署名（必須。空白だけは起動しない）。 */
+  mailSignature: string;
 }>;
 
 /**
@@ -146,14 +151,32 @@ const common = {
     .transform(Number)
     .pipe(z.number().int().min(1).max(MAX_SHARE_TTL_DAYS))
     .default(DEFAULT_SHARE_TTL_DAYS),
+  // 送信するメールの署名。なければ、署名のないメールが取引先に届くので、起動しない
   MAIL_SIGNATURE: z
     .string()
-    .optional()
-    .transform(value => {
-      if (value === undefined) return undefined;
-      const trimmed = value.trim();
-      return trimmed === '' ? undefined : trimmed;
+    .transform(value => value.trim())
+    .refine(value => value !== ''),
+  // JSON の中身は、エラーにも出さない（形が違うときは、変数の名前だけを出す）
+  GMAIL_CREDENTIALS: z
+    .string()
+    .transform((raw, ctx): unknown => {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        ctx.addIssue({ code: 'custom', message: 'invalid' });
+        return z.NEVER;
+      }
     })
+    .pipe(
+      z.object({ client_id: z.string().min(1), client_secret: z.string().min(1), refresh_token: z.string().min(1) })
+    )
+    .transform(
+      (value): GmailCredentials => ({
+        clientId: value.client_id,
+        clientSecret: value.client_secret,
+        refreshToken: value.refresh_token
+      })
+    )
 };
 
 type AccountField = 'TASKS_INVOKER_SA_EMAIL' | 'TASKS_INTAKE_SA_EMAIL';
@@ -231,7 +254,9 @@ const REQUIREMENTS: Readonly<Record<string, string>> = {
   DRIVE_INVOICE_FOLDER_ID: 'must be a valid Google Drive folder ID',
   SPREADSHEET_ID: 'must be a valid Google Spreadsheet ID',
   GEMINI_MODEL: 'must be a valid Gemini model ID',
-  SHARE_TTL_DAYS: 'must be an integer between 1 and 365'
+  SHARE_TTL_DAYS: 'must be an integer between 1 and 365',
+  GMAIL_CREDENTIALS: 'must be a JSON object with client_id, client_secret and refresh_token',
+  MAIL_SIGNATURE: 'must not be blank'
 };
 
 /**
@@ -277,6 +302,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     spreadsheetId: data.SPREADSHEET_ID,
     geminiModel: data.GEMINI_MODEL,
     shareTtlDays: data.SHARE_TTL_DAYS,
+    gmailCredentials: data.GMAIL_CREDENTIALS,
     mailSignature: data.MAIL_SIGNATURE
   };
 }

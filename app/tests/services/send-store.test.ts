@@ -1,0 +1,204 @@
+/**
+ * @module tests/services/send-store
+ * 送信の状態のストア（`createSendStore`）の、スライス 8 で足した操作を、メモリ上の Firestore でテストする：排他の持ち主と処理の期限を確かめて書く
+ * `patchSend`、外に影響する操作の直前の確認 `hasLease`、`SEND_UNKNOWN` で終えること。書き換えるとき、ほかの項目を消さないことも確かめる。
+ */
+import { Timestamp } from '@google-cloud/firestore';
+import { describe, expect, test } from 'vitest';
+import { createSendStore, type LeaseGuard } from '../../src/services/send-store.ts';
+import { processingRequest, REQUEST_ID, sendState } from '../approval-request-fixture.ts';
+import { createFakeFirestore, type StoredDoc } from '../fake-firestore.ts';
+import { initialLocks, NOW, PATH, STARTED } from './send-flow-setup.ts';
+
+const TOKEN = 'lease-token-1';
+const guard = (patch: Partial<LeaseGuard> = {}): LeaseGuard => ({
+  requestId: REQUEST_ID,
+  leaseToken: TOKEN,
+  deadline: new Date(NOW.getTime() + 240_000),
+  ...patch
+});
+
+function setup(doc: StoredDoc = leased()) {
+  const fake = createFakeFirestore({ [PATH]: doc, ...initialLocks() });
+  return { ...fake, store: createSendStore(fake.db, () => NOW) };
+}
+
+/** 排他を持っている `PROCESSING` の依頼。 */
+function leased(sendPatch: Partial<NonNullable<ReturnType<typeof sendState>>> = {}): StoredDoc {
+  return {
+    ...processingRequest({
+      send: sendState({
+        attempts: 2,
+        leaseToken: TOKEN,
+        leaseUntil: Timestamp.fromMillis(NOW.getTime() + 330_000),
+        ...sendPatch
+      })
+    })
+  };
+}
+
+describe('patchSend', () => {
+  test('writes the given items into send and keeps every other item', async () => {
+    const s = setup(leased({ failureReason: 'send_not_ready', changedFileIds: ['f-1'] }));
+
+    const result = await s.store.patchSend(guard(), { phase: 'DRAFTED', draftId: 'r-1', shareExpiresAt: '2026-11-14' });
+
+    expect(result).toBe('saved');
+    expect(s.docs.get(PATH)).toMatchObject({
+      status: 'PROCESSING',
+      updatedAt: Timestamp.fromDate(NOW),
+      send: {
+        phase: 'DRAFTED',
+        draftId: 'r-1',
+        shareExpiresAt: '2026-11-14',
+        attempts: 2,
+        leaseToken: TOKEN,
+        startedAt: Timestamp.fromDate(STARTED),
+        failureReason: 'send_not_ready',
+        changedFileIds: ['f-1']
+      }
+    });
+  });
+
+  test('stamps the time of the delete attempt and of the delete itself with the clock of the store', async () => {
+    const s = setup();
+
+    await s.store.patchSend(guard(), { draftDeleteAttempted: true });
+    expect(s.docs.get(PATH)).toMatchObject({
+      send: { draftDeleteAttemptedAt: Timestamp.fromDate(NOW), draftDeletedAt: null }
+    });
+
+    await s.store.patchSend(guard(), { draftDeleted: true });
+    expect(s.docs.get(PATH)).toMatchObject({
+      send: { draftDeleteAttemptedAt: Timestamp.fromDate(NOW), draftDeletedAt: Timestamp.fromDate(NOW) }
+    });
+  });
+
+  test('saves the reason and the changed files when the rollback starts', async () => {
+    const s = setup();
+
+    await s.store.patchSend(guard(), {
+      phase: 'ROLLING_BACK',
+      failureReason: 'files_changed',
+      changedFileIds: ['f-1']
+    });
+
+    expect(s.docs.get(PATH)).toMatchObject({
+      send: { phase: 'ROLLING_BACK', failureReason: 'files_changed', changedFileIds: ['f-1'] }
+    });
+  });
+
+  test.each([
+    ['another run holds the lease', leased({ leaseToken: 'someone-else' }), guard()],
+    ['the processing deadline has passed', leased(), guard({ deadline: new Date(NOW.getTime() - 1) })],
+    ['the request is not PROCESSING any more', { ...leased(), status: 'FAILED' }, guard()]
+  ])('writes nothing and says lease_lost when %s', async (_name, doc, who) => {
+    const s = setup(doc);
+    const before = structuredClone(s.docs.get(PATH));
+
+    expect(await s.store.patchSend(who, { phase: 'DRAFTED', draftId: 'r-1' })).toBe('lease_lost');
+
+    expect(s.docs.get(PATH)).toEqual(before);
+  });
+
+  test('says lease_lost for a request that does not exist or does not fit the contract', async () => {
+    const missing = createFakeFirestore({});
+    const broken = setup({ status: 'PROCESSING', send: { leaseToken: TOKEN } });
+
+    expect(await createSendStore(missing.db, () => NOW).patchSend(guard(), { phase: 'DRAFTED' })).toBe('lease_lost');
+    expect(await broken.store.patchSend(guard(), { phase: 'DRAFTED' })).toBe('lease_lost');
+  });
+});
+
+describe('hasLease (the check just before something that reaches outside)', () => {
+  test('is true while the lease is ours and at least the needed time is left', async () => {
+    const s = setup();
+
+    expect(await s.store.hasLease(guard(), 240_000)).toBe(true);
+    expect(await s.store.hasLease(guard(), 240_001)).toBe(false);
+  });
+
+  test.each([
+    ['another run holds the lease', leased({ leaseToken: 'someone-else' })],
+    ['the request is not PROCESSING', { ...leased(), status: 'SENT' }]
+  ])('is false when %s', async (_name, doc) => {
+    expect(await setup(doc).store.hasLease(guard(), 0)).toBe(false);
+  });
+
+  test('writes nothing', async () => {
+    const s = setup();
+    const before = structuredClone(s.docs.get(PATH));
+
+    await s.store.hasLease(guard(), 1000);
+
+    expect(s.docs.get(PATH)).toEqual(before);
+  });
+});
+
+describe('ending with SEND_UNKNOWN', () => {
+  test('saves SEND_UNKNOWN with the reason, releases the lease and removes only the locks of this request', async () => {
+    const s = setup();
+
+    const result = await s.store.failAndUnlock({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      reason: 'draft_missing',
+      status: 'SEND_UNKNOWN',
+      deadline: guard().deadline
+    });
+
+    expect(result).toBe('failed');
+    expect(s.docs.get(PATH)).toMatchObject({
+      status: 'SEND_UNKNOWN',
+      send: { failureReason: 'draft_missing', leaseToken: null, leaseUntil: null }
+    });
+    expect([...s.docs.keys()].filter(path => path.startsWith('invoice_locks/'))).toEqual([]);
+  });
+
+  test('marks the notice and the record on a SEND_UNKNOWN request as well, and keeps the first time', async () => {
+    const s = setup({ ...leased(), status: 'SEND_UNKNOWN' });
+
+    await s.store.markNotified(REQUEST_ID);
+    await s.store.markLogRecorded(REQUEST_ID);
+
+    expect(s.docs.get(PATH)).toMatchObject({
+      notifiedAt: Timestamp.fromDate(NOW),
+      logRecordedAt: Timestamp.fromDate(NOW)
+    });
+  });
+
+  test('still refuses to mark a request that is neither FAILED nor SEND_UNKNOWN', async () => {
+    const s = setup();
+
+    await expect(s.store.markNotified(REQUEST_ID)).rejects.toThrow();
+  });
+});
+
+describe('a request saved before these items existed', () => {
+  test('is read with no share date, no draft and no delete time (so the first run starts from scratch)', async () => {
+    const {
+      shareExpiresAt: _a,
+      draftId: _b,
+      draftCreateAttempts: _e,
+      draftDeleteAttemptedAt: _c,
+      draftDeletedAt: _d,
+      ...old
+    } = sendState({
+      attempts: 0
+    });
+    const s = setup({ ...processingRequest(), send: old });
+
+    const claim = await s.store.claim(REQUEST_ID);
+
+    expect(claim).toMatchObject({
+      kind: 'claimed',
+      send: {
+        shareExpiresAt: null,
+        draftId: null,
+        draftCreateAttempts: 0,
+        draftDeleteAttemptedAt: null,
+        draftDeletedAt: null
+      }
+    });
+  });
+});

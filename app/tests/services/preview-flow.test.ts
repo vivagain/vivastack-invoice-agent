@@ -158,7 +158,7 @@ function setup(options: Setup = {}) {
     invoiceFilePrefixes: ['VS', 'VG'],
     appEnv: 'dev',
     shareTtlDays: 30,
-    mailSignature: options.mailSignature,
+    mailSignature: options.mailSignature ?? 'Test Org',
     logger,
     clock: () => NOW
   });

@@ -1,7 +1,8 @@
 /**
  * @module services/send-store
  * 送信のタスク（`/internal/tasks/send`）が使う、`approval_requests` の `send`（送信の状態）と `invoice_locks` の読み書き。
- * 実行の排他（`send.leaseToken`・`send.leaseUntil`。330 秒）を取る・外す、依頼を `FAILED` にしてロックを外す、知らせが済んだ日時を保存する。
+ * 実行の排他（`send.leaseToken`・`send.leaseUntil`。330 秒）を取る・外す、排他の持ち主と処理の期限を確かめて `send` を書く、
+ * 依頼を `FAILED` か `SEND_UNKNOWN` にしてロックを外す、知らせと記録が済んだ日時を保存する。
  * 書き換えるときは、文書の元の `send` を広げる（後のスライスが足す項目を消さない）。
  */
 import { randomUUID } from 'node:crypto';
@@ -13,6 +14,7 @@ import {
   type FirestoreStoreOptions,
   resolveStoreConfig,
   runTransactionWithTimeout,
+  type SendPhase,
   type SendState
 } from './firestore.ts';
 import { INVOICE_LOCKS_COLLECTION, lockIdsOf, lockOwnerOf } from './invoice-locks.ts';
@@ -30,7 +32,13 @@ export type SendFailureReason =
   | 'history_changed'
   | 'files_changed'
   | 'retries_exhausted'
-  | 'stale_request';
+  | 'stale_request'
+  /** Gmail の認可が切れている（トークンの更新が `invalid_grant`、または Gmail が 401）。認可のやり直しが要る。 */
+  | 'gmail_auth_expired'
+  /** メールに入れるファイルの URL がない（下書きを作らずに中止）。 */
+  | 'email_incomplete'
+  /** 下書きが見つからず、送られたかが分からない（`SEND_UNKNOWN`）。 */
+  | 'draft_missing';
 
 /** 排他を取った結果。 */
 export type SendClaim =
@@ -54,6 +62,32 @@ export type FailAndUnlockParams = Readonly<{
   changedFileIds?: readonly string[];
   /** 処理の期限（排他を取ってから 240 秒）。過ぎていれば何も書かない。 */
   deadline: Date;
+  /** 終わりの状態（既定 `FAILED`）。送られたかが分からないときだけ `SEND_UNKNOWN`。 */
+  status?: 'FAILED' | 'SEND_UNKNOWN';
+}>;
+
+/** 排他を持っているかを確かめる（書き込みの条件）の引数。 */
+export type LeaseGuard = Readonly<{
+  requestId: string;
+  /** 自分が取った排他。 */
+  leaseToken: string;
+  /** 処理の期限（排他を取ってから 240 秒）。 */
+  deadline: Date;
+}>;
+
+/**
+ * {@link SendStore.patchSend} で書ける項目。書かない項目は、今の値のまま残る。`draftDeleteAttempted`・`draftDeleted` は、ストアの時計で日時を入れる。
+ */
+export type SendPatch = Readonly<{
+  phase?: SendPhase;
+  shareExpiresAt?: string;
+  draftId?: string;
+  /** 下書きを作ろうとした回数（絶対値。排他の持ち主だけが書くので、読み直さずに足した値を渡す）。 */
+  draftCreateAttempts?: number;
+  draftDeleteAttempted?: true;
+  draftDeleted?: true;
+  failureReason?: SendFailureReason;
+  changedFileIds?: readonly string[];
 }>;
 
 /** 送信のタスクの、状態のストア。 */
@@ -75,7 +109,26 @@ export type SendStore = Readonly<{
    */
   release: (requestId: string, leaseToken: string) => Promise<void>;
   /**
-   * 依頼を `FAILED` にして、排他とロックを外す（1 つのトランザクション）。ロックは、持ち主がこの依頼のものだけを消す。
+   * 排他の持ち主と処理の期限を確かめて、`send` の項目を書く（1 つのトランザクション）。`PROCESSING` でない・排他の持ち主が違う・処理の期限を過ぎている、
+   * のどれかなら何も書かず `lease_lost` を返す。
+   *
+   * @param guard - 依頼 ID・自分の排他・処理の期限。
+   * @param patch - 書く項目。
+   * @returns `saved`（書いた）か `lease_lost`（何も書かなかった）。
+   * @throws {Error} Firestore の時間切れ・通信失敗のとき。
+   */
+  patchSend: (guard: LeaseGuard, patch: SendPatch) => Promise<'saved' | 'lease_lost'>;
+  /**
+   * 外に影響する操作（下書きの作成・削除）の直前の確認。排他が自分のもので、処理の期限まで `minRemainingMs` 以上残っているときだけ `true`。何も書かない。
+   *
+   * @param guard - 依頼 ID・自分の排他・処理の期限。
+   * @param minRemainingMs - 必要な残り時間（ミリ秒）。操作の上限と、失敗を保存する時間を足したもの。
+   * @returns 続けてよければ `true`。
+   * @throws {Error} Firestore の時間切れ・通信失敗のとき。
+   */
+  hasLease: (guard: LeaseGuard, minRemainingMs: number) => Promise<boolean>;
+  /**
+   * 依頼を `FAILED`（`params.status` が `SEND_UNKNOWN` なら `SEND_UNKNOWN`）にして、排他とロックを外す（1 つのトランザクション）。ロックは、持ち主がこの依頼のものだけを消す。
    * `PROCESSING` でない・排他の持ち主が違う・処理の期限を過ぎている、のどれかなら何も書かず `lease_lost` を返す。
    *
    * @param params - {@link FailAndUnlockParams}。
@@ -84,17 +137,17 @@ export type SendStore = Readonly<{
    */
   failAndUnlock: (params: FailAndUnlockParams) => Promise<'failed' | 'lease_lost'>;
   /**
-   * `FAILED` の依頼に、知らせが済んだ日時（`notifiedAt`）を保存する。すでにあれば何もしない（最初の日時を残す）。
+   * 終わりの状態（`FAILED`・`SEND_UNKNOWN`）の依頼に、知らせが済んだ日時（`notifiedAt`）を保存する。すでにあれば何もしない（最初の日時を残す）。
    *
    * @param requestId - 承認依頼の ID。
-   * @throws {Error} 文書がない・`FAILED` でない、または Firestore の時間切れ・通信失敗のとき。
+   * @throws {Error} 文書がない・終わりの状態でない、または Firestore の時間切れ・通信失敗のとき。
    */
   markNotified: (requestId: string) => Promise<void>;
   /**
-   * `FAILED` の依頼に、`send_logs` に記録できた日時（`logRecordedAt`）を保存する。すでにあれば何もしない（最初の日時を残す）。
+   * 終わりの状態（`FAILED`・`SEND_UNKNOWN`）の依頼に、`send_logs` に記録できた日時（`logRecordedAt`）を保存する。すでにあれば何もしない（最初の日時を残す）。
    *
    * @param requestId - 承認依頼の ID。
-   * @throws {Error} 文書がない・`FAILED` でない、または Firestore の時間切れ・通信失敗のとき。
+   * @throws {Error} 文書がない・終わりの状態でない、または Firestore の時間切れ・通信失敗のとき。
    */
   markLogRecorded: (requestId: string) => Promise<void>;
 }>;
@@ -154,6 +207,44 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
       });
     });
 
+  /** 排他が自分のもので、処理の期限の内にある `PROCESSING` の依頼か。 */
+  const holdsLease = (request: ApprovalRequest, guard: LeaseGuard, now: Date): boolean =>
+    request.status === 'PROCESSING' &&
+    request.send?.leaseToken === guard.leaseToken &&
+    now.getTime() < guard.deadline.getTime();
+
+  const patchSend = (guard: LeaseGuard, patch: SendPatch): Promise<'saved' | 'lease_lost'> =>
+    transaction(async tx => {
+      const ref = requestRef(guard.requestId);
+      const snap = await tx.get(ref);
+      const lookup = toApprovalLookup(snap, guard.requestId);
+      const now = clock();
+      if (lookup.kind !== 'found' || !holdsLease(lookup.request, guard, now)) return 'lease_lost';
+      const { draftDeleteAttempted, draftDeleted, changedFileIds, ...plain } = patch;
+      tx.update(ref, {
+        send: {
+          ...snap.data()?.send,
+          ...plain,
+          ...(changedFileIds !== undefined && { changedFileIds: [...changedFileIds] }),
+          ...(draftDeleteAttempted && { draftDeleteAttemptedAt: Timestamp.fromDate(now) }),
+          ...(draftDeleted && { draftDeletedAt: Timestamp.fromDate(now) })
+        },
+        updatedAt: Timestamp.fromDate(now)
+      });
+      return 'saved';
+    });
+
+  const hasLease = (guard: LeaseGuard, minRemainingMs: number): Promise<boolean> =>
+    transaction(async tx => {
+      const lookup = toApprovalLookup(await tx.get(requestRef(guard.requestId)), guard.requestId);
+      const now = clock();
+      return (
+        lookup.kind === 'found' &&
+        holdsLease(lookup.request, guard, now) &&
+        guard.deadline.getTime() - now.getTime() >= minRemainingMs
+      );
+    });
+
   const failAndUnlock = (params: FailAndUnlockParams): Promise<'failed' | 'lease_lost'> =>
     transaction(async tx => {
       const ref = requestRef(params.requestId);
@@ -162,15 +253,11 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
       const now = clock();
       if (lookup.kind !== 'found') return 'lease_lost';
       const { request } = lookup;
-      const holdsLease =
-        request.status === 'PROCESSING' &&
-        request.send?.leaseToken === params.leaseToken &&
-        now.getTime() < params.deadline.getTime();
-      if (!holdsLease) return 'lease_lost';
+      if (!holdsLease(request, params, now)) return 'lease_lost';
       const lockRefs = lockIdsOf(request.files).map(id => db.collection(INVOICE_LOCKS_COLLECTION).doc(id));
       const locks = await Promise.all(lockRefs.map(lockRef => tx.get(lockRef)));
       tx.update(ref, {
-        status: 'FAILED',
+        status: params.status ?? 'FAILED',
         send: {
           ...snap.data()?.send,
           leaseToken: null,
@@ -187,7 +274,7 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
       return 'failed';
     });
 
-  /** `FAILED` の依頼に、日時の項目（`notifiedAt`・`logRecordedAt`）を 1 度だけ保存する。すでにあれば最初の日時を残す。 */
+  /** 終わりの状態（`FAILED`・`SEND_UNKNOWN`）の依頼に、日時の項目（`notifiedAt`・`logRecordedAt`）を 1 度だけ保存する。すでにあれば最初の日時を残す。 */
   const markFailed =
     (field: 'notifiedAt' | 'logRecordedAt') =>
     (requestId: string): Promise<void> =>
@@ -195,7 +282,9 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
         const ref = requestRef(requestId);
         const snap = await tx.get(ref);
         const data = snap.data();
-        if (!snap.exists || data?.status !== 'FAILED') throw new Error('approval request is not failed');
+        if (!snap.exists || (data?.status !== 'FAILED' && data?.status !== 'SEND_UNKNOWN')) {
+          throw new Error('approval request has not ended');
+        }
         if (data[field] instanceof Timestamp) return;
         const now = Timestamp.fromDate(clock());
         tx.update(ref, { [field]: now, updatedAt: now });
@@ -204,6 +293,8 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
   return {
     claim,
     release,
+    patchSend,
+    hasLease,
     failAndUnlock,
     markNotified: markFailed('notifiedAt'),
     markLogRecorded: markFailed('logRecordedAt')
