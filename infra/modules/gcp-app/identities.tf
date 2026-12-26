@@ -45,6 +45,8 @@ resource "google_secret_manager_secret_iam_member" "app" {
     "allowed-recipient-emails",
     "drive-invoice-folder-id",
     "gemini-api-key",
+    "gmail-oauth-client",
+    "mail-signature",
     "slack-bot-token",
     "spreadsheet-id",
   ])

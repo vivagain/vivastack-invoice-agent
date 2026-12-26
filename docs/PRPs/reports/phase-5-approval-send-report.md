@@ -385,3 +385,62 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 - 引き継ぎ（直さない）：R1-7 は計画の Task 16、R1-14・R1-15 は Task 11 に書いた。
 - 2 回目（R2-1〜R2-5）：緊急停止で失効させた後の認可のやり直し、CI の検査の見逃し（`roles/editor`・`roles/owner` など）、テストの検査の変え方、承認者の確認のコマンド、片付けの探し方の位置を直した。最後の検証：モジュールのテスト 45 件、`validate`（dev・prod）、`pnpm check` 1,220 件（行 95.04%）、`actionlint`・`yamllint`・`markdownlint` が通った。
 - 前提（新しい付与ではない）：デプロイ用のアカウントは、`github.tf` の設定で `…-app` としてコードを動かせるので、送信のキューへの投入にも届く。以前からの前提である（R1-16）。
+
+## スライス 7（2026-12-26、ブランチ `feat/phase-5-s7`。スライス 5・6 と並行）
+
+### 概要
+
+本体が、Gmail の認証情報と署名を Secret Manager から読めるようにした（infra と文書だけ。`app/` は変えていない）。
+
+- `gmail-oauth-client`（クライアントとトークンをまとめた JSON）を `GMAIL_CREDENTIALS`、`mail-signature` を `MAIL_SIGNATURE` として、版の番号を固定して渡す。
+- 読み取りの権限は、本体（`…-app`）だけに 2 件足した（5 → 7 件）。`gmail-refresh-token` の入れ物は、使わないので空のまま残す。
+- 版の変数 `gmail_credentials_version`・`mail_signature_version`（`latest` は断る）。`prod` の変数は 13 個になった。
+- 手順書（`infra/README.md`）：値の入れ方と入れ替え（9-5）、6-4・6-5・8-(b)・9 の表・9-3。
+- `dev` の 2 つの入れ物に、版 1 を入れた（ユーザーの了承の後、メインのセッションが行った）。担当者名と電話番号は仮の値である。`prod` の値は Phase 7 で入れる。
+
+### タスク一覧
+
+| # | タスク | 状態 |
+|---|---|---|
+| 19 | 秘密の値の投入と結線 | 完了（`dev` への適用は、マージの後） |
+
+### TDD の記録
+
+- テストを先に直し、`terraform -chdir=infra/modules/gcp-app test` で失敗を確かめた（RED）：40 件が通り、2 件が失敗し、5 件が飛ばされた。理由は、権限の一覧に 2 件がないことと、`gmail_credentials_version` が宣言されていないこと。
+- 実装の後に 47 件すべてが通った（GREEN）。
+- 直したテスト：秘密の値の環境変数の一覧、読み取りの権限の一覧（7 件の完全一致と、役割・相手・対象）、入れ物の説明文。足したテスト：`refuses_latest_gmail_credentials_version`・`refuses_latest_mail_signature_version`。
+
+### 検証
+
+| 項目 | 結果 |
+|---|---|
+| `terraform -chdir=infra/modules/gcp-app test` | 合格（47 件・失敗 0） |
+| `terraform fmt -check -recursive infra` | 合格 |
+| `terraform validate`（`infra/envs/dev`・`infra/envs/prod`） | どちらも合格（`init -backend=false`） |
+| 9-5 の認証情報のスクリプト | 偽の `gcloud` とダミーの値で、3 項目だけの JSON が渡ること、トークンがないと保存せずに止まることを確かめた|
+| 9-5 の署名のスクリプト | 偽の `gcloud` で、成功・空白だけ（保存しない）・`gcloud` の失敗の 3 つを確かめた。どれも一時ファイルが残らない |
+| `dev` に対する `terraform plan`（読み取りだけ） | 追加 2・変更 1・削除 0。変更は、本体の環境変数 2 つの追加だけ |
+| CI の「Cloud Tasks roles are only the two that are allowed」・gitleaks（`infra`・`docs/PRPs`） | どちらも合格 |
+| `gmail-draft-check.js refresh` | 終了コード 0。取得から 2 日なので、V-13 の判定には使わない |
+| `pnpm check` | 実行していない（`app/` を変えていないため。CI では動く） |
+
+### 本番コードの大きさ
+
+追加 48 行・削除 3 行、6 ファイル（テスト・文書を除く。コメントを含む）。見込み（約 70 行・5 ファイル）に収まる。1 ファイル多いのは、`main.tf` のコメントを直したため。
+
+### 計画からの逸脱
+
+- `/dev-workflow` を起動せず、メインのセッションが同じ順番で直接行った（ユーザーが、途中でこのまま続けると決めた）。GATE 1 は、流れを示して了承を得ただけで、正式には行っていない。タスクごとのチェックポイントはない。
+- 署名の手順は、計画のとおり `umask 077` の一時ファイルを使うが、エディターで書かず、貼り付けた内容を受ける形にした。エディターの一時ファイルと履歴に、氏名と電話番号を残さないため（レビューの R1-3・R2-1）。
+- 認証情報のファイルの項目名を、値を表示せずに `jq` で確かめた。手順書の 6-5 は、`jq` で開かないことにしている。9-5 の投入だけを例外として書き足した。
+
+### 確かめられなかったこと
+
+- `dev` に対する `apply`（マージの後に、`plan` を示して了承を得てから行う）。見込みは、追加 2・変更 1・削除 0。
+- 適用の後の、差分がないこと、`/health` の版が前と同じこと、`dev` のプレビューに署名が出ること。
+
+### 次のスライスへの引き継ぎ
+
+- スライス 8 は、`GMAIL_CREDENTIALS`（`client_id`・`client_secret`・`refresh_token` の 3 項目の JSON）と `MAIL_SIGNATURE` を必須にする。
+- V-15 の後は、`infra/README.md` 9-5 のとおり版を入れ替える（タスク 18）。
+- `customers` のタブは、2026-12-26 にユーザーが保護した。編集できるのがオーナーだけであることと、保護の後もプレビューが 1 件出ることを確かめた（スライス 6 の着手の条件）。

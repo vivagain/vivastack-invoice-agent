@@ -80,6 +80,8 @@ variables {
   slack_signing_secret_version    = "1"
   drive_invoice_folder_id_version = "1"
   spreadsheet_id_version          = "1"
+  gmail_credentials_version       = "7" # Not "1", so that a swapped version fails a test.
+  mail_signature_version          = "8"
   alert_notification_channel      = "projects/vivastack-invoice-dev-000000/notificationChannels/1234567890123456789"
 }
 
@@ -181,6 +183,14 @@ run "dev_service_settings" {
         secret  = "vivastack-invoice-dev-gemini-api-key"
         version = "1"
       }
+      GMAIL_CREDENTIALS = {
+        secret  = "vivastack-invoice-dev-gmail-oauth-client"
+        version = "7"
+      }
+      MAIL_SIGNATURE = {
+        secret  = "vivastack-invoice-dev-mail-signature"
+        version = "8"
+      }
       SLACK_BOT_TOKEN = {
         secret  = "vivastack-invoice-dev-slack-bot-token"
         version = "1"
@@ -190,7 +200,7 @@ run "dev_service_settings" {
         version = "1"
       }
     }
-    error_message = "All Phase 4 secrets must come from pinned secret versions."
+    error_message = "All secrets must come from pinned secret versions."
   }
 
   assert {
@@ -203,10 +213,22 @@ run "dev_service_settings" {
       "allowed-recipient-emails",
       "drive-invoice-folder-id",
       "gemini-api-key",
+      "gmail-oauth-client",
+      "mail-signature",
       "slack-bot-token",
       "spreadsheet-id",
-    ] && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-oauth-client") && !contains(keys(google_secret_manager_secret_iam_member.app), "gmail-refresh-token") && !contains(keys(google_secret_manager_secret_iam_member.app), "mail-signature")
-    error_message = "The app must read only the 5 secrets that it uses. The signing secret belongs to the receiver, and gmail-* and mail-signature are not used yet."
+    ]
+    error_message = "The app must read only the 7 secrets that it uses. The signing secret belongs to the receiver, and gmail-refresh-token stays empty: the token is in gmail-oauth-client."
+  }
+
+  assert {
+    condition = alltrue([
+      for name, access in google_secret_manager_secret_iam_member.app :
+      access.role == "roles/secretmanager.secretAccessor"
+      && access.member == "serviceAccount:app@p.iam.gserviceaccount.com"
+      && access.secret_id == google_secret_manager_secret.this[name].id
+    ])
+    error_message = "Only the app account may read these secrets, with the read-only role."
   }
 
   assert {
@@ -221,7 +243,7 @@ run "dev_service_settings" {
       "slack-signing-secret",
       "spreadsheet-id",
     ]
-    error_message = "All 9 secret containers must exist. The signature has a container only: the app does not read it before slice 7."
+    error_message = "All 9 secret containers must exist. gmail-refresh-token has a container only: the app does not read it."
   }
 
   assert {
@@ -977,6 +999,26 @@ run "refuses_latest_spreadsheet_id_version" {
   }
 
   expect_failures = [var.spreadsheet_id_version]
+}
+
+run "refuses_latest_gmail_credentials_version" {
+  command = plan
+
+  variables {
+    gmail_credentials_version = "latest"
+  }
+
+  expect_failures = [var.gmail_credentials_version]
+}
+
+run "refuses_latest_mail_signature_version" {
+  command = plan
+
+  variables {
+    mail_signature_version = "latest"
+  }
+
+  expect_failures = [var.mail_signature_version]
 }
 
 run "refuses_malformed_alert_notification_channel" {

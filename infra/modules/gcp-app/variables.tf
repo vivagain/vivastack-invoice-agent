@@ -166,6 +166,26 @@ variable "spreadsheet_id_version" {
   }
 }
 
+variable "gmail_credentials_version" {
+  description = "Version of the gmail-oauth-client secret. Its value is one JSON object with the OAuth client and the refresh token, which are always replaced together."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*$", var.gmail_credentials_version))
+    error_message = "gmail_credentials_version must be a version number (not \"latest\")."
+  }
+}
+
+variable "mail_signature_version" {
+  description = "Version of the mail-signature secret."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[1-9][0-9]*$", var.mail_signature_version))
+    error_message = "mail_signature_version must be a version number (not \"latest\")."
+  }
+}
+
 variable "alert_notification_channel" {
   description = "ID of the notification channel for the failure alert, such as projects/<project_id>/notificationChannels/<number>. Create it outside Terraform: a channel resource would keep the email address in the state."
   type        = string
