@@ -438,7 +438,17 @@ describe('createDecisionStore.confirmApproval', () => {
 
     expect(result.kind).toBe('proceed');
     expect(examine).toHaveBeenCalledExactlyOnceWith({ kind: 'found', request: approvalRequest() });
-    expect(docs.get(PATH)).toMatchObject({ status: 'PROCESSING', approvedBy: USER });
+    expect(docs.get(PATH)).toMatchObject({
+      status: 'PROCESSING',
+      approvedBy: USER,
+      send: {
+        phase: 'CHECKING',
+        sendAttemptedAt: null,
+        outcomeUnclear: false,
+        gmailMessageId: null,
+        sentAt: null
+      }
+    });
     expect([...docs.keys()].sort()).toEqual([
       PATH,
       'invoice_locks/file_id-VS26-1031-01_CLS-pdf',

@@ -506,7 +506,11 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
         draftDeleteAttemptedAt: null,
         draftDeletedAt: null,
         files: null,
-        revokeFailedFileIds: []
+        revokeFailedFileIds: [],
+        sendAttemptedAt: null,
+        outcomeUnclear: false,
+        gmailMessageId: null,
+        sentAt: null
       });
       expect([phase.success, counter.success, noStart.success]).toEqual([false, false, false]);
     });

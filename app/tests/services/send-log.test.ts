@@ -3,7 +3,9 @@
  * `send_logs` への記録（Phase 5 のスライス 6。TC-FR-12-02）。1 通分の行をまとめて 1 回で追記し、追記の前に `request_id`・`drive_file_id` の組を読み直して、
  * ない組だけを書く。書き込みは文字のまま（`RAW`）で、範囲はすべて `send_logs!` で始まる。
  */
+
 import { readFile } from 'node:fs/promises';
+import { Timestamp } from '@google-cloud/firestore';
 import { describe, expect, test } from 'vitest';
 import {
   createSendLogWriter,
@@ -205,7 +207,7 @@ describe('what is recorded for a failure', () => {
     ]);
   });
 
-  test('after PUBLISHING, SEND_UNKNOWN records PUBLIC with appropriate share_expires_at; before PUBLISHING keeps prior state', async () => {
+  test('after PUBLISHING, SEND_UNKNOWN records PUBLIC with later active share_expires_at; before PUBLISHING keeps prior state', async () => {
     const s = setup();
     const files = [
       { ...approvalFile('VS26-1031-01_CLS.pdf'), fileId: 'f1', shareStatus: 'PRIVATE' as const, shareExpiresAt: null },
@@ -214,6 +216,18 @@ describe('what is recorded for a failure', () => {
         fileId: 'f2',
         shareStatus: 'PUBLIC' as const,
         shareExpiresAt: '2026-11-14'
+      },
+      {
+        ...approvalFile('VS26-1031-03_CLS.pdf'),
+        fileId: 'f3',
+        shareStatus: 'REVOKE_FAILED' as const,
+        shareExpiresAt: '2026-12-05'
+      },
+      {
+        ...approvalFile('VS26-1031-04_CLS.pdf'),
+        fileId: 'f4',
+        shareStatus: 'REVOKED' as const,
+        shareExpiresAt: '2026-12-25'
       }
     ];
     const reqAfterPublish = processingRequest({
@@ -224,7 +238,9 @@ describe('what is recorded for a failure', () => {
         shareExpiresAt: '2026-11-20',
         files: [
           { fileId: 'f1', wasPublic: false },
-          { fileId: 'f2', wasPublic: true }
+          { fileId: 'f2', wasPublic: true },
+          { fileId: 'f3', wasPublic: false },
+          { fileId: 'f4', wasPublic: false }
         ]
       })
     });
@@ -241,7 +257,9 @@ describe('what is recorded for a failure', () => {
       ])
     ).toEqual([
       ['f1', 'SEND_UNKNOWN', 'PUBLIC', '2026-11-20'],
-      ['f2', 'SEND_UNKNOWN', 'PUBLIC', '2026-11-14']
+      ['f2', 'SEND_UNKNOWN', 'PUBLIC', '2026-11-20'],
+      ['f3', 'SEND_UNKNOWN', 'PUBLIC', '2026-12-05'],
+      ['f4', 'SEND_UNKNOWN', 'PUBLIC', '2026-11-20']
     ]);
 
     const sBefore = setup();
@@ -254,6 +272,79 @@ describe('what is recorded for a failure', () => {
     await sBefore.writer.record(reqBeforePublish, { status: 'SEND_UNKNOWN', note: 'draft_missing' });
     const [rowBefore] = sBefore.appends[0]?.values ?? [];
     expect([rowOf(rowBefore, 'share_status'), rowOf(rowBefore, 'share_expires_at')]).toEqual(['PRIVATE', '']);
+  });
+
+  test('TC-FR-12-01 / R1-4: records APPROVED_SENT using later active preview expiry and gmail_message_id', async () => {
+    const s = setup();
+    const sentAt = Timestamp.fromDate(new Date('2026-10-15T02:05:09.000Z'));
+    const reqSent = processingRequest({
+      approvedBy: 'U0000001',
+      files: [
+        {
+          ...approvalFile('VS26-1031-01_CLS.pdf'),
+          fileId: 'id-VS26-1031-01_CLS-pdf',
+          shareStatus: 'REVOKED',
+          shareExpiresAt: '2026-12-25'
+        },
+        {
+          ...approvalFile('VS26-1031-02_CLS.pdf'),
+          fileId: 'id-VS26-1031-02_CLS-pdf',
+          shareStatus: 'PUBLIC',
+          shareExpiresAt: '2026-12-05'
+        }
+      ],
+      send: sendState({
+        phase: 'SENT_SAVED',
+        shareExpiresAt: '2026-11-14',
+        draftId: 'draft-1',
+        gmailMessageId: 'msg-999',
+        sentAt
+      })
+    });
+
+    await s.writer.record(reqSent, { status: 'APPROVED_SENT' });
+
+    const rows = s.appends[0]?.values ?? [];
+    expect(rows).toHaveLength(2);
+    expect(
+      rows.map(r => [
+        rowOf(r, 'request_id'),
+        rowOf(r, 'drive_file_id'),
+        rowOf(r, 'approved_by'),
+        rowOf(r, 'send_status'),
+        rowOf(r, 'sent_at'),
+        rowOf(r, 'share_status'),
+        rowOf(r, 'share_expires_at'),
+        rowOf(r, 'revoked_at'),
+        rowOf(r, 'gmail_message_id'),
+        rowOf(r, 'note')
+      ])
+    ).toEqual([
+      [
+        'EvPrev001',
+        'id-VS26-1031-01_CLS-pdf',
+        'U0000001',
+        'APPROVED_SENT',
+        '2026-10-15T11:05:09+09:00',
+        'PUBLIC',
+        '2026-11-14',
+        '',
+        'msg-999',
+        ''
+      ],
+      [
+        'EvPrev001',
+        'id-VS26-1031-02_CLS-pdf',
+        'U0000001',
+        'APPROVED_SENT',
+        '2026-10-15T11:05:09+09:00',
+        'PUBLIC',
+        '2026-12-05',
+        '',
+        'msg-999',
+        ''
+      ]
+    ]);
   });
 });
 

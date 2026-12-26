@@ -345,7 +345,7 @@ export const FileStateSchema = z
 /** 検証済みの `file_states` 文書。 */
 export type FileState = z.infer<typeof FileStateSchema>;
 
-/** 送信の途中の段階（`send.phase`）。動くのは `CHECKING`・`DRAFTED`・`PUBLISHING`・`ROLLING_BACK`（スライス 9）。残りはスライス 10 で動く。 */
+/** 送信の途中の段階（`send.phase`）。 */
 export const SEND_PHASES = ['CHECKING', 'DRAFTED', 'PUBLISHING', 'SENDING', 'SENT_SAVED', 'ROLLING_BACK'] as const;
 
 /** 送信の途中の段階。 */
@@ -368,6 +368,10 @@ export type SendPhase = (typeof SEND_PHASES)[number];
  * - `draftDeletedAt`: 下書きを消せた（または、前の記録があって 404 になり、消したとみなした）後に保存する日時。
  * - `files`: 最初の公開の前に 1 回だけ保存する各ファイルの元の公開状態（`{ fileId, wasPublic }`）。再試行ではこの値を使い、Drive を見直して上書きしない。なければ `null`。
  * - `revokeFailedFileIds`: 戻す途中で共有の解除に失敗したファイルの ID。知らせのやり直しと `send_logs` への記録に使う。なければ空。
+ * - `sendAttemptedAt`: `drafts.send` を呼ぶ直前に保存する日時。送った直後に落ちても結果不明を判定する。なければ `null`。
+ * - `outcomeUnclear`: 送信の試行結果が不明（408・5xx・時間切れ・通信断など）であるか。確定した拒否（400・401・403・429）のときはこの回の前の値に戻す。既定 `false`。
+ * - `gmailMessageId`: 送信に成功したときの Gmail メッセージ ID（`SENT_SAVED` 時に保存）。なければ `null`。
+ * - `sentAt`: 送信の成功を保存した日時（`SENT_SAVED` 時に保存）。これを保存した後は共有を戻さない。なければ `null`。
  */
 export const SendStateSchema = z.object({
   phase: z.enum(SEND_PHASES),
@@ -391,7 +395,11 @@ export const SendStateSchema = z.object({
     )
     .nullable()
     .default(null),
-  revokeFailedFileIds: z.array(z.string()).default([])
+  revokeFailedFileIds: z.array(z.string()).default([]),
+  sendAttemptedAt: timestampSchema.nullable().default(null),
+  outcomeUnclear: z.boolean().default(false),
+  gmailMessageId: z.string().nullable().default(null),
+  sentAt: timestampSchema.nullable().default(null)
 });
 
 /** 検証済みの `send`。 */

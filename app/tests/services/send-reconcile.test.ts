@@ -5,6 +5,7 @@
  */
 import { Timestamp } from '@google-cloud/firestore';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { GmailError } from '../../src/services/gmail.ts';
 import { approvalFile, processingRequest, REQUEST_ID, sendState } from '../approval-request-fixture.ts';
 import type { StoredDoc } from '../fake-firestore.ts';
 import { NOW, PATH, setup } from './send-flow-setup.ts';
@@ -31,8 +32,8 @@ describe('the history is read again before Drive (TC-FR-08-10)', () => {
 
     const result = await s.service.handleSend(REQUEST_ID);
 
-    expect(result).toBe('failed');
-    expect(s.docs.get(PATH)).toMatchObject({ status: 'FAILED', send: { failureReason: 'send_not_ready' } });
+    expect(result).toBe('sent');
+    expect(s.docs.get(PATH)).toMatchObject({ status: 'SENT' });
     const expectedTargets = [
       { fileId: 'id-VS26-1031-01_CLS-pdf', fileName: 'VS26-1031-01_CLS.pdf', sha256: 'a'.repeat(64) },
       { fileId: 'id-VS26-1031-02_CLS-pdf', fileName: 'VS26-1031-02_CLS.pdf', sha256: 'a'.repeat(64) }
@@ -111,9 +112,10 @@ describe('the history is read again before Drive (TC-FR-08-10)', () => {
     ];
     const s = setup(processingRequest({ files }), { extraDocs: { 'file_states/file-old': sentHistory() } });
 
-    await s.service.handleSend(REQUEST_ID);
+    const result = await s.service.handleSend(REQUEST_ID);
 
-    expect(s.docs.get(PATH)).toMatchObject({ send: { failureReason: 'send_not_ready' } });
+    expect(result).toBe('sent');
+    expect(s.docs.get(PATH)).toMatchObject({ status: 'SENT' });
     expect(s.checkFiles).toHaveBeenCalledTimes(2);
   });
 
@@ -310,13 +312,15 @@ describe('the record in send_logs and the notice are independent of each other (
   });
 
   test('records one failure with the fixed reason, and saves logRecordedAt', async () => {
-    const s = setup();
+    const s = setup(undefined, {
+      gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) }
+    });
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('failed');
 
     expect(s.record).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ requestId: REQUEST_ID, approvedBy: 'U0000001' }),
-      { status: 'FAILED', note: 'send_not_ready' }
+      { status: 'FAILED', note: 'gmail_rejected' }
     );
     expect(s.docs.get(PATH)).toMatchObject({
       status: 'FAILED',
@@ -343,6 +347,7 @@ describe('the record in send_logs and the notice are independent of each other (
   test('keeps FAILED, the notice and notifiedAt when the record fails, and a retry only records', async () => {
     let failRecord = true;
     const s = setup(undefined, {
+      gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) },
       record: async () => {
         if (failRecord) throw new Error('Sheets is down');
       }
@@ -368,6 +373,7 @@ describe('the record in send_logs and the notice are independent of each other (
   test('records even when the notice fails, and a retry only posts the notice', async () => {
     let failPost = true;
     const s = setup(undefined, {
+      gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) },
       post: async () => {
         if (failPost) throw new Error('Slack is down');
       }

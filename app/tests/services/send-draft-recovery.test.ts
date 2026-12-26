@@ -126,13 +126,13 @@ describe('the draft is not found: draft_missing is saved before the end (R1-1)',
     expect(again.noticeText()).toBe(s.noticeText());
   });
 
-  test('does not say that the next preview will warn (the file states are not written until slice 10; R1-3)', async () => {
+  test('says that the next preview will warn (file_states is updated with SEND_UNKNOWN; slice 10 / R1-3)', async () => {
     const s = setup(rollingBack({ attempts: 1 }), { gmail: notFound });
 
     await s.service.handleSend(REQUEST_ID);
 
     expect(s.noticeText()).toContain('送信済み');
-    expect(s.noticeText()).not.toContain('プレビュー');
+    expect(s.noticeText()).toContain('次のプレビューに警告が出ます');
   });
 });
 
@@ -198,7 +198,10 @@ describe('a draft that may be left with an unknown ID (R1-2)', () => {
 
     const retry = setup(first.docs.get(PATH) as StoredDoc, {
       now: AFTER_LEASE,
-      gmail: { createDraft: async () => 'draft-2' }
+      gmail: {
+        createDraft: async () => 'draft-2',
+        sendDraft: async () => Promise.reject(new GmailError('failed', 403))
+      }
     });
     await retry.service.handleSend(REQUEST_ID);
 

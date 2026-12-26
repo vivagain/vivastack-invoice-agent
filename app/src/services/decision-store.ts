@@ -208,7 +208,11 @@ export function createDecisionStore(
           draftDeleteAttemptedAt: null,
           draftDeletedAt: null,
           files: null,
-          revokeFailedFileIds: []
+          revokeFailedFileIds: [],
+          sendAttemptedAt: null,
+          outcomeUnclear: false,
+          gmailMessageId: null,
+          sentAt: null
         },
         updatedAt: now
       });

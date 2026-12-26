@@ -252,8 +252,8 @@
 | `CHECKING` | 順番の 2 から | 中止は、そのまま `FAILED` |
 | `DRAFTED` | 順番の 2〜4 をもう一度 | 中止は「戻す順番」を通す。通れば 6 へ |
 | `PUBLISHING` | 同上 | 通れば、保存した `wasPublic` を使って 6 をもう一度（公開の 2 回目は 200 で、同じ権限になる。V-05） |
-| `SENDING`・`outcomeUnclear` なし | 順番の 7 | 違えば「戻す順番」。通れば 8 |
-| `SENDING`・`outcomeUnclear` あり | **ほかの確認より先に `drafts.get`** | 下書きがあれば 7・8。404 なら `SEND_UNKNOWN`。確かめられなければ 503 |
+| `SENDING`・`outcomeUnclear` なし | 順番の 2・3・7 | 違えば「戻す順番」。通れば 8 |
+| `SENDING`・`outcomeUnclear` あり | **ほかの確認より先に `drafts.get`** | 下書きがあれば 2・3・7・8。404 なら `SEND_UNKNOWN`。確かめられなければ 503 |
 | `ROLLING_BACK` | 「戻す順番」の続き | 送信には進まない |
 | `SENT_SAVED` | 順番の 10・11 のうち、済んでいないもの | 共有は戻さない |
 | 終わりの状態で、`notifiedAt` か `logRecordedAt` が空 | 知らせと記録だけ | 状態は変えない |
@@ -542,7 +542,7 @@ export class FileStateSchemaError extends Error {
 | 7 | 19 | Gmail と署名の秘密の値を、本体が読めるようにする（infra だけ） | 約 70 行・5 ファイル | `feat/phase-5-s7` | complete | #51 |
 | 8 | 14 | 下書きを作り、消して終える。認証切れを、公開の前に検知する | 約 450 行・10 ファイル | `feat/phase-5-s8` | complete | #54 |
 | 9 | 15 | 公開して 2 回目の照合をし、戻して終える | 約 470 行・7 ファイル | `feat/phase-5-s9` | complete | #55 |
-| 10 | 16 | 送信する。結果不明・再開・完了の知らせと記録 | 約 450 行・7 ファイル | `feat/phase-5-s10` | pending | - |
+| 10 | 16 | 送信する。結果不明・再開・完了の知らせと記録 | 約 450 行・7 ファイル | `feat/phase-5-s10` | complete | #56 |
 | 11 | 17 | 訂正版を送った後に、旧ファイルの共有を解除する | 約 220 行・6 ファイル | `feat/phase-5-s11` | pending | - |
 | 12 | 18 | 開発環境での受入（受入スライス）。V-15 と認可のやり直しを含む | 約 20 行・2 ファイル | `feat/phase-5-s12` | pending | - |
 

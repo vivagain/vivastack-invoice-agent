@@ -1,5 +1,12 @@
 import { describe, expect, test } from 'vitest';
-import { addDays, jstDate, jstDateTime, jstYearMonth } from '../../src/utils/jst-date.ts';
+import {
+  addDays,
+  jstDate,
+  jstDateTime,
+  jstIsoDateTime,
+  jstYearMonth,
+  laterShareExpiresAt
+} from '../../src/utils/jst-date.ts';
 
 describe('jstDate', () => {
   test.each([
@@ -65,5 +72,31 @@ describe('jstDateTime', () => {
 
   test('throws a RangeError for an invalid date', () => {
     expect(() => jstDateTime(new Date('not a date'))).toThrow(RangeError);
+  });
+});
+
+describe('jstIsoDateTime', () => {
+  test.each([
+    ['midnight in Japan', '2026-12-23T15:00:00.000Z', '2026-12-24T00:00:00+09:00'],
+    ['morning with seconds', '2026-10-15T02:05:09.123Z', '2026-10-15T11:05:09+09:00']
+  ])('returns ISO 8601 JST at %s', (_name, instant, expected) => {
+    expect(jstIsoDateTime(new Date(instant))).toBe(expected);
+  });
+
+  test('throws a RangeError for an invalid date', () => {
+    expect(() => jstIsoDateTime(new Date('not a date'))).toThrow(RangeError);
+  });
+});
+
+describe('laterShareExpiresAt', () => {
+  test.each([
+    ['both null', null, null, null],
+    ['existing null', null, '2026-11-14', '2026-11-14'],
+    ['current null', '2026-12-01', null, '2026-12-01'],
+    ['existing later', '2026-12-01', '2026-11-14', '2026-12-01'],
+    ['current later', '2026-11-14', '2026-12-01', '2026-12-01'],
+    ['equal dates', '2026-11-14', '2026-11-14', '2026-11-14']
+  ])('returns the later date when %s', (_name, existing, current, expected) => {
+    expect(laterShareExpiresAt(existing, current)).toBe(expected);
   });
 });

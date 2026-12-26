@@ -59,8 +59,8 @@ const rollingBack = (sendPatch: Parameters<typeof sendState>[0] = {}) =>
 const sendOf = (s: ReturnType<typeof setup>): Record<string, unknown> =>
   (s.docs.get(PATH)?.send ?? {}) as Record<string, unknown>;
 
-describe('the first run: publishes, checks Drive a second time, then rolls back with send_not_ready', () => {
-  test('saves wasPublic before publishing, publishes serially, runs 2nd check, deletes draft, unpublishes, and ends FAILED', async () => {
+describe('the first run: publishes, checks Drive a second time, and on rejection rolls back', () => {
+  test('saves wasPublic before publishing, publishes serially, runs 2nd check, and on rejection deletes draft, unpublishes, and ends FAILED', async () => {
     const order: string[] = [];
     const s = setup(undefined, {
       driveShare: {
@@ -84,6 +84,10 @@ describe('the first run: publishes, checks Drive a second time, then rolls back 
           order.push('createDraft');
           return 'draft-1';
         },
+        sendDraft: async () => {
+          order.push('sendDraft');
+          throw new GmailError('failed', 403);
+        },
         deleteDraft: async () => {
           order.push('deleteDraft');
         }
@@ -100,6 +104,7 @@ describe('the first run: publishes, checks Drive a second time, then rolls back 
       `publish:${F1}`,
       `publish:${F2}`,
       'checkFiles',
+      'sendDraft',
       'deleteDraft',
       `unpublish:${F1}`,
       `unpublish:${F2}`
@@ -108,7 +113,7 @@ describe('the first run: publishes, checks Drive a second time, then rolls back 
       status: 'FAILED',
       send: {
         phase: 'ROLLING_BACK',
-        failureReason: 'send_not_ready',
+        failureReason: 'gmail_rejected',
         files: [
           { fileId: F1, wasPublic: false },
           { fileId: F2, wasPublic: false }
@@ -118,17 +123,20 @@ describe('the first run: publishes, checks Drive a second time, then rolls back 
     });
     expect(s.record).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
       status: 'FAILED',
-      note: 'send_not_ready'
+      note: 'gmail_rejected'
     });
   });
 });
 
 describe('the wasPublic table (evaluated once before the first publish)', () => {
+  const rejectSend = { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) };
+
   test('no anyone in Drive -> wasPublic: false (even if file_states has PUBLIC) -> unpublished on rollback', async () => {
     const files = processingRequest().files.map(f => ({ ...f, lastRequestId: 'EvOther01' }));
     const s = setup(processingRequest({ files }), {
       extraDocs: { [`file_states/${F1}`]: fileStateDoc(F1, { shareStatus: 'PUBLIC' }) },
-      driveShare: { listAnyone: async () => [] }
+      driveShare: { listAnyone: async () => [] },
+      gmail: rejectSend
     });
 
     await s.service.handleSend(REQUEST_ID);
@@ -160,7 +168,8 @@ describe('the wasPublic table (evaluated once before the first publish)', () => 
       extraDocs: { [`file_states/${F1}`]: fileStateDoc(F1, { shareStatus: 'PUBLIC' }) },
       driveShare: {
         listAnyone: async id => (id === F1 ? [{ id: 'anyoneWithLink', role: 'reader' }] : [])
-      }
+      },
+      gmail: rejectSend
     });
 
     await s.service.handleSend(REQUEST_ID);
@@ -195,7 +204,8 @@ describe('the wasPublic table (evaluated once before the first publish)', () => 
         extraDocs: { [`file_states/${F1}`]: fileStateDoc(F1, { shareStatus: priorStatus }) },
         driveShare: {
           listAnyone: async id => (id === F1 ? [{ id: 'anyoneWithLink', role: 'reader' }] : [])
-        }
+        },
+        gmail: rejectSend
       });
 
       await s.service.handleSend(REQUEST_ID);
@@ -237,7 +247,8 @@ describe('the wasPublic table (evaluated once before the first publish)', () => 
         extraDocs,
         driveShare: {
           listAnyone: async id => (id === F1 ? [{ id: 'anyoneInherited', role: 'reader' }] : [])
-        }
+        },
+        gmail: rejectSend
       });
 
       await s.service.handleSend(REQUEST_ID);
@@ -258,7 +269,7 @@ describe('the wasPublic table (evaluated once before the first publish)', () => 
 });
 
 describe('resuming from PUBLISHING and retry behavior', () => {
-  test('uses saved wasPublic on retry without calling listAnyone again, publishes, checks Drive, and rolls back', async () => {
+  test('uses saved wasPublic on retry without calling listAnyone again, publishes, checks Drive, and rolls back on rejection', async () => {
     const s = setup(
       publishing({
         attempts: 1,
@@ -266,7 +277,8 @@ describe('resuming from PUBLISHING and retry behavior', () => {
           { fileId: F1, wasPublic: false },
           { fileId: F2, wasPublic: true }
         ]
-      })
+      }),
+      { gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) } }
     );
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('failed');
@@ -637,6 +649,7 @@ function setupWithRealSendLog(
 describe('integration with real send-log writer (R1-1)', () => {
   test('CHECKING -> publish -> 403 unpublish failure records REVOKE_FAILED and PRIVATE in send_logs within the same run', async () => {
     const s = setupWithRealSendLog(undefined, {
+      gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) },
       driveShare: {
         listAnyone: async () => [],
         unpublish: async id => {
@@ -646,20 +659,21 @@ describe('integration with real send-log writer (R1-1)', () => {
     });
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('failed');
-    expect(s.logRow(F1)).toMatchObject({ sendStatus: 'FAILED', shareStatus: 'REVOKE_FAILED', note: 'send_not_ready' });
-    expect(s.logRow(F2)).toMatchObject({ sendStatus: 'FAILED', shareStatus: 'PRIVATE', note: 'send_not_ready' });
+    expect(s.logRow(F1)).toMatchObject({ sendStatus: 'FAILED', shareStatus: 'REVOKE_FAILED', note: 'gmail_rejected' });
+    expect(s.logRow(F2)).toMatchObject({ sendStatus: 'FAILED', shareStatus: 'PRIVATE', note: 'gmail_rejected' });
   });
 
   test('CHECKING -> unexpected anyone -> rollback records PUBLIC in send_logs within the same run', async () => {
     const s = setupWithRealSendLog(undefined, {
+      gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) },
       driveShare: {
         listAnyone: async id => (id === F1 ? [{ id: 'anyoneInherited', role: 'reader' }] : [])
       }
     });
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('failed');
-    expect(s.logRow(F1)).toMatchObject({ sendStatus: 'FAILED', shareStatus: 'PUBLIC', note: 'send_not_ready' });
-    expect(s.logRow(F2)).toMatchObject({ sendStatus: 'FAILED', shareStatus: 'PRIVATE', note: 'send_not_ready' });
+    expect(s.logRow(F1)).toMatchObject({ sendStatus: 'FAILED', shareStatus: 'PUBLIC', note: 'gmail_rejected' });
+    expect(s.logRow(F2)).toMatchObject({ sendStatus: 'FAILED', shareStatus: 'PRIVATE', note: 'gmail_rejected' });
   });
 
   test('ROLLING_BACK 7th run transient failure records REVOKE_FAILED in send_logs', async () => {

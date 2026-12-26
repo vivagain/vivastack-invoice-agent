@@ -13,7 +13,7 @@ import type { GmailClient } from '../../src/services/gmail.ts';
 import type { SendLogEntry } from '../../src/services/send-log.ts';
 import { createSendService } from '../../src/services/send-service.ts';
 import { createSendStore, type SendStore } from '../../src/services/send-store.ts';
-import type { PostThreadMessageParams } from '../../src/services/slack-poster.ts';
+import type { PostThreadMessageParams, UpdateMessageParams } from '../../src/services/slack-poster.ts';
 import { processingRequest, REQUEST_ID } from '../approval-request-fixture.ts';
 import { createFakeFirestore, type StoredDoc } from '../fake-firestore.ts';
 import { createCapturingLogger } from '../helpers.ts';
@@ -69,6 +69,7 @@ export function setup(
     fake?: Parameters<typeof createFakeFirestore>[1];
     wrap?: Wrap;
     post?: (params: PostThreadMessageParams) => Promise<void>;
+    updateMessage?: (params: UpdateMessageParams) => Promise<void>;
     checkFiles?: (targets: readonly DriveFileTarget[]) => Promise<readonly DriveFileMismatch[]>;
     record?: (request: ApprovalRequest, entry: SendLogEntry) => Promise<void>;
     gmail?: GmailHooks;
@@ -88,6 +89,9 @@ export function setup(
     await options.post?.(params);
     return { ok: true, ts: '1700000009.000100' } as const;
   });
+  const updateMessage = vi.fn(async (params: UpdateMessageParams) => {
+    await options.updateMessage?.(params);
+  });
   const checkFiles = vi.fn(async (targets: readonly DriveFileTarget[], _requestId: string) =>
     options.checkFiles === undefined ? [] : options.checkFiles(targets)
   );
@@ -96,6 +100,8 @@ export function setup(
   });
   const getSenderAddress = vi.fn(async () => (await options.gmail?.getSenderAddress?.()) ?? 'sender@example.com');
   const createDraft = vi.fn(async (raw: string) => (await options.gmail?.createDraft?.(raw)) ?? 'draft-1');
+  const getDraft = vi.fn(async (draftId: string) => (await options.gmail?.getDraft?.(draftId)) ?? draftId);
+  const sendDraft = vi.fn(async (draftId: string) => (await options.gmail?.sendDraft?.(draftId)) ?? 'msg-1');
   const deleteDraft = vi.fn(async (draftId: string) => {
     await options.gmail?.deleteDraft?.(draftId);
   });
@@ -112,8 +118,8 @@ export function setup(
     driveFileChecker: { checkFiles },
     driveShare: { listAnyone, publish, unpublish },
     sendLog: { record },
-    slackPoster: { postThreadMessage },
-    gmail: { getSenderAddress, createDraft, deleteDraft },
+    slackPoster: { postThreadMessage, updateMessage },
+    gmail: { getSenderAddress, createDraft, getDraft, sendDraft, deleteDraft },
     appEnv: options.appEnv ?? 'dev',
     shareTtlDays: options.shareTtlDays ?? 30,
     mailSignature: 'Test Org\nSupport',
@@ -131,10 +137,13 @@ export function setup(
     realStore,
     service,
     postThreadMessage,
+    updateMessage,
     checkFiles,
     record,
     getSenderAddress,
     createDraft,
+    getDraft,
+    sendDraft,
     deleteDraft,
     listAnyone,
     publish,

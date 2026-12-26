@@ -97,6 +97,10 @@ export const sendState = (
   draftDeletedAt: null,
   files: null,
   revokeFailedFileIds: [],
+  sendAttemptedAt: null,
+  outcomeUnclear: false,
+  gmailMessageId: null,
+  sentAt: null,
   ...patch
 });
 

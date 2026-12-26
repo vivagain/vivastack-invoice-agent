@@ -9,7 +9,7 @@ import { FileStateSchemaError } from '../../src/services/firestore.ts';
 import { createSendStore, type LeaseGuard } from '../../src/services/send-store.ts';
 import { processingRequest, REQUEST_ID, sendState } from '../approval-request-fixture.ts';
 import { createFakeFirestore, type StoredDoc } from '../fake-firestore.ts';
-import { initialLocks, NOW, PATH, STARTED } from './send-flow-setup.ts';
+import { initialLocks, lockOf, NOW, PATH, STARTED } from './send-flow-setup.ts';
 
 const TOKEN = 'lease-token-1';
 const guard = (patch: Partial<LeaseGuard> = {}): LeaseGuard => ({
@@ -185,6 +185,10 @@ describe('a request saved before these items existed', () => {
       draftDeletedAt: _d,
       files: _f,
       revokeFailedFileIds: _g,
+      sendAttemptedAt: _h,
+      outcomeUnclear: _i,
+      gmailMessageId: _j,
+      sentAt: _k,
       ...old
     } = sendState({
       attempts: 0
@@ -202,7 +206,11 @@ describe('a request saved before these items existed', () => {
         draftDeleteAttemptedAt: null,
         draftDeletedAt: null,
         files: null,
-        revokeFailedFileIds: []
+        revokeFailedFileIds: [],
+        sendAttemptedAt: null,
+        outcomeUnclear: false,
+        gmailMessageId: null,
+        sentAt: null
       }
     });
   });
@@ -368,5 +376,469 @@ describe('Slice 9: files (wasPublic) and REVOKE_FAILED updates in failAndUnlock'
       })
     ).rejects.toThrow(FileStateSchemaError);
     expect(invalidRevoked.docs.get(PATH)).toMatchObject({ status: 'PROCESSING' });
+  });
+});
+
+describe('Slice 10: SENDING, saveSent, markSent, and SEND_UNKNOWN file_states', () => {
+  test('patchSend writes sendAttempted (with store clock) and outcomeUnclear', async () => {
+    const s = setup();
+
+    const saved = await s.store.patchSend(guard(), {
+      phase: 'SENDING',
+      sendAttempted: true,
+      outcomeUnclear: true
+    });
+
+    expect(saved).toBe('saved');
+    expect(s.docs.get(PATH)).toMatchObject({
+      send: {
+        phase: 'SENDING',
+        sendAttemptedAt: Timestamp.fromDate(NOW),
+        outcomeUnclear: true
+      }
+    });
+
+    await s.store.patchSend(guard(), { outcomeUnclear: false });
+    expect(s.docs.get(PATH)).toMatchObject({
+      send: {
+        sendAttemptedAt: Timestamp.fromDate(NOW),
+        outcomeUnclear: false
+      }
+    });
+  });
+
+  test('saveSent updates approval_requests to SENT_SAVED, writes file_states for all files (keeping later shareExpiresAt), and removes own locks in one transaction', async () => {
+    const existingDoc = {
+      fileId: 'id-VS26-1031-02_CLS-pdf',
+      fileName: 'VS26-1031-02_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(STARTED),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'c'.repeat(64),
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-12-01',
+      revokedAt: null,
+      lastRequestId: 'EvPrev000'
+    };
+    const fake = createFakeFirestore({
+      [PATH]: leased({
+        phase: 'SENDING',
+        draftId: 'draft-1',
+        shareExpiresAt: '2026-11-14',
+        sendAttemptedAt: Timestamp.fromDate(STARTED),
+        outcomeUnclear: true,
+        files: [
+          { fileId: 'id-VS26-1031-01_CLS-pdf', wasPublic: false },
+          { fileId: 'id-VS26-1031-02_CLS-pdf', wasPublic: true }
+        ]
+      }),
+      ...initialLocks(),
+      'invoice_locks/file_other': lockOf('EvOther01'),
+      'file_states/id-VS26-1031-02_CLS-pdf': existingDoc
+    });
+    const store = createSendStore(fake.db, () => NOW);
+
+    const res = await store.saveSent({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      gmailMessageId: 'msg-123',
+      deadline: guard().deadline
+    });
+
+    expect(res.kind).toBe('saved');
+    expect(fake.docs.get(PATH)).toMatchObject({
+      status: 'PROCESSING',
+      updatedAt: Timestamp.fromDate(NOW),
+      send: {
+        phase: 'SENT_SAVED',
+        gmailMessageId: 'msg-123',
+        sentAt: Timestamp.fromDate(NOW),
+        outcomeUnclear: false,
+        leaseToken: TOKEN
+      }
+    });
+    expect(fake.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toEqual({
+      fileId: 'id-VS26-1031-01_CLS-pdf',
+      fileName: 'VS26-1031-01_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(NOW),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'a'.repeat(64),
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-11-14',
+      revokedAt: null,
+      lastRequestId: REQUEST_ID
+    });
+    expect(fake.docs.get('file_states/id-VS26-1031-02_CLS-pdf')).toEqual({
+      fileId: 'id-VS26-1031-02_CLS-pdf',
+      fileName: 'VS26-1031-02_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(NOW),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'a'.repeat(64),
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-12-01',
+      revokedAt: null,
+      lastRequestId: REQUEST_ID
+    });
+    expect([...fake.docs.keys()].filter(path => path.startsWith('invoice_locks/'))).toEqual([
+      'invoice_locks/file_other'
+    ]);
+  });
+
+  test('saveSent is idempotent for same lease and gmailMessageId on SENT_SAVED, and rejects different lease, deadline, or different gmailMessageId', async () => {
+    const s = setup(
+      leased({
+        phase: 'SENT_SAVED',
+        draftId: 'draft-1',
+        shareExpiresAt: '2026-11-14',
+        gmailMessageId: 'msg-123',
+        sentAt: Timestamp.fromDate(STARTED),
+        outcomeUnclear: false
+      })
+    );
+
+    expect(
+      await s.store.saveSent({
+        requestId: REQUEST_ID,
+        leaseToken: TOKEN,
+        gmailMessageId: 'msg-123',
+        deadline: guard().deadline
+      })
+    ).toMatchObject({ kind: 'saved' });
+
+    expect(
+      await s.store.saveSent({
+        requestId: REQUEST_ID,
+        leaseToken: TOKEN,
+        gmailMessageId: 'msg-OTHER',
+        deadline: guard().deadline
+      })
+    ).toEqual({ kind: 'lease_lost' });
+
+    expect(
+      await s.store.saveSent({
+        requestId: REQUEST_ID,
+        leaseToken: 'other-lease',
+        gmailMessageId: 'msg-123',
+        deadline: guard().deadline
+      })
+    ).toEqual({ kind: 'lease_lost' });
+
+    expect(
+      await s.store.saveSent({
+        requestId: REQUEST_ID,
+        leaseToken: TOKEN,
+        gmailMessageId: 'msg-123',
+        deadline: new Date(NOW.getTime() - 1)
+      })
+    ).toEqual({ kind: 'lease_lost' });
+  });
+
+  test('markSent transitions SENT_SAVED to SENT and releases lease; markNotified/markLogRecorded work on SENT_SAVED and SENT', async () => {
+    const s = setup(
+      leased({
+        phase: 'SENT_SAVED',
+        draftId: 'draft-1',
+        shareExpiresAt: '2026-11-14',
+        gmailMessageId: 'msg-123',
+        sentAt: Timestamp.fromDate(NOW)
+      })
+    );
+
+    await s.store.markNotified(REQUEST_ID);
+    await s.store.markLogRecorded(REQUEST_ID);
+    expect(await s.store.markSent(REQUEST_ID, TOKEN)).toBe('sent');
+    expect(s.docs.get(PATH)).toMatchObject({
+      status: 'SENT',
+      notifiedAt: Timestamp.fromDate(NOW),
+      logRecordedAt: Timestamp.fromDate(NOW),
+      send: { phase: 'SENT_SAVED', leaseToken: null, leaseUntil: null }
+    });
+    expect(await s.store.markSent(REQUEST_ID, TOKEN)).toBe('sent');
+  });
+
+  test('failAndUnlock with SEND_UNKNOWN after PUBLISHING writes file_states for all files (PUBLIC, later shareExpiresAt when wasPublic=true) and unlocks', async () => {
+    const existingDoc = {
+      fileId: 'id-VS26-1031-02_CLS-pdf',
+      fileName: 'VS26-1031-02_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(STARTED),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'c'.repeat(64),
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-12-05',
+      revokedAt: null,
+      lastRequestId: 'EvPrev000'
+    };
+    const attemptTime = Timestamp.fromMillis(NOW.getTime() - 5000);
+    const fake = createFakeFirestore({
+      [PATH]: leased({
+        phase: 'SENDING',
+        draftId: 'draft-1',
+        shareExpiresAt: '2026-11-14',
+        sendAttemptedAt: attemptTime,
+        outcomeUnclear: true,
+        files: [
+          { fileId: 'id-VS26-1031-01_CLS-pdf', wasPublic: false },
+          { fileId: 'id-VS26-1031-02_CLS-pdf', wasPublic: true }
+        ]
+      }),
+      ...initialLocks(),
+      'file_states/id-VS26-1031-02_CLS-pdf': existingDoc
+    });
+    const store = createSendStore(fake.db, () => NOW);
+
+    const result = await store.failAndUnlock({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      reason: 'draft_missing',
+      status: 'SEND_UNKNOWN',
+      deadline: guard().deadline
+    });
+
+    expect(result).toBe('failed');
+    expect(fake.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toEqual({
+      fileId: 'id-VS26-1031-01_CLS-pdf',
+      fileName: 'VS26-1031-01_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: attemptTime,
+      lastSendStatus: 'SEND_UNKNOWN',
+      lastSentSha256: 'a'.repeat(64),
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-11-14',
+      revokedAt: null,
+      lastRequestId: REQUEST_ID
+    });
+    expect(fake.docs.get('file_states/id-VS26-1031-02_CLS-pdf')).toEqual({
+      fileId: 'id-VS26-1031-02_CLS-pdf',
+      fileName: 'VS26-1031-02_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: attemptTime,
+      lastSendStatus: 'SEND_UNKNOWN',
+      lastSentSha256: 'a'.repeat(64),
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-12-05',
+      revokedAt: null,
+      lastRequestId: REQUEST_ID
+    });
+    expect([...fake.docs.keys()].filter(path => path.startsWith('invoice_locks/'))).toEqual([]);
+  });
+
+  test('failAndUnlock with SEND_UNKNOWN before PUBLISHING keeps existing shareStatus/shareExpiresAt (or PRIVATE/null) while writing SEND_UNKNOWN history', async () => {
+    const existingDoc = {
+      fileId: 'id-VS26-1031-02_CLS-pdf',
+      fileName: 'VS26-1031-02_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(STARTED),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'c'.repeat(64),
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-12-05',
+      revokedAt: null,
+      lastRequestId: 'EvPrev000'
+    };
+    const fake = createFakeFirestore({
+      [PATH]: leased({
+        phase: 'ROLLING_BACK',
+        draftId: 'draft-1',
+        shareExpiresAt: '2026-11-14',
+        files: null
+      }),
+      ...initialLocks(),
+      'file_states/id-VS26-1031-02_CLS-pdf': existingDoc
+    });
+    const store = createSendStore(fake.db, () => NOW);
+
+    const result = await store.failAndUnlock({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      reason: 'draft_missing',
+      status: 'SEND_UNKNOWN',
+      deadline: guard().deadline
+    });
+
+    expect(result).toBe('failed');
+    expect(fake.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toEqual({
+      fileId: 'id-VS26-1031-01_CLS-pdf',
+      fileName: 'VS26-1031-01_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(NOW),
+      lastSendStatus: 'SEND_UNKNOWN',
+      lastSentSha256: 'a'.repeat(64),
+      shareStatus: 'PRIVATE',
+      shareExpiresAt: null,
+      revokedAt: null,
+      lastRequestId: REQUEST_ID
+    });
+    expect(fake.docs.get('file_states/id-VS26-1031-02_CLS-pdf')).toEqual({
+      fileId: 'id-VS26-1031-02_CLS-pdf',
+      fileName: 'VS26-1031-02_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(NOW),
+      lastSendStatus: 'SEND_UNKNOWN',
+      lastSentSha256: 'a'.repeat(64),
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-12-05',
+      revokedAt: null,
+      lastRequestId: REQUEST_ID
+    });
+    expect([...fake.docs.keys()].filter(path => path.startsWith('invoice_locks/'))).toEqual([]);
+  });
+
+  test('R1-3: saveSent ignores old shareExpiresAt on REVOKED file_states and inherits later expiry only from PUBLIC or REVOKE_FAILED', async () => {
+    const revokedDoc = {
+      fileId: 'id-VS26-1031-01_CLS-pdf',
+      fileName: 'VS26-1031-01_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(STARTED),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'c'.repeat(64),
+      shareStatus: 'REVOKED',
+      shareExpiresAt: '2026-12-25',
+      revokedAt: Timestamp.fromDate(STARTED),
+      lastRequestId: 'EvOld01'
+    };
+    const revokeFailedDoc = {
+      ...revokedDoc,
+      fileId: 'id-VS26-1031-02_CLS-pdf',
+      fileName: 'VS26-1031-02_CLS.pdf',
+      shareStatus: 'REVOKE_FAILED',
+      shareExpiresAt: '2026-12-20',
+      revokedAt: null
+    };
+    const fake = createFakeFirestore({
+      [PATH]: leased({
+        phase: 'SENDING',
+        draftId: 'draft-1',
+        shareExpiresAt: '2026-11-14',
+        files: [
+          { fileId: 'id-VS26-1031-01_CLS-pdf', wasPublic: false },
+          { fileId: 'id-VS26-1031-02_CLS-pdf', wasPublic: false }
+        ]
+      }),
+      ...initialLocks(),
+      'file_states/id-VS26-1031-01_CLS-pdf': revokedDoc,
+      'file_states/id-VS26-1031-02_CLS-pdf': revokeFailedDoc
+    });
+    const store = createSendStore(fake.db, () => NOW);
+
+    await store.saveSent({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      gmailMessageId: 'msg-123',
+      deadline: guard().deadline
+    });
+
+    expect(fake.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toMatchObject({
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-11-14',
+      revokedAt: null
+    });
+    expect(fake.docs.get('file_states/id-VS26-1031-02_CLS-pdf')).toMatchObject({
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-12-20',
+      revokedAt: null
+    });
+  });
+
+  test('R1-3: failAndUnlock(SEND_UNKNOWN) preserves REVOKE_FAILED later expiry even when wasPublic=false, and keeps existing share state when send.files omits a file', async () => {
+    const revokeFailedDoc = {
+      fileId: 'id-VS26-1031-01_CLS-pdf',
+      fileName: 'VS26-1031-01_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(STARTED),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'c'.repeat(64),
+      shareStatus: 'REVOKE_FAILED',
+      shareExpiresAt: '2026-12-20',
+      revokedAt: null,
+      lastRequestId: 'EvOld01'
+    };
+    const revokedDoc = {
+      ...revokeFailedDoc,
+      fileId: 'id-VS26-1031-02_CLS-pdf',
+      fileName: 'VS26-1031-02_CLS.pdf',
+      shareStatus: 'REVOKED',
+      shareExpiresAt: '2026-12-25',
+      revokedAt: Timestamp.fromDate(STARTED)
+    };
+    const fake = createFakeFirestore({
+      [PATH]: leased({
+        phase: 'SENDING',
+        draftId: 'draft-1',
+        shareExpiresAt: '2026-11-14',
+        files: [{ fileId: 'id-VS26-1031-01_CLS-pdf', wasPublic: false }]
+      }),
+      ...initialLocks(),
+      'file_states/id-VS26-1031-01_CLS-pdf': revokeFailedDoc,
+      'file_states/id-VS26-1031-02_CLS-pdf': revokedDoc
+    });
+    const store = createSendStore(fake.db, () => NOW);
+
+    await store.failAndUnlock({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      reason: 'draft_missing',
+      status: 'SEND_UNKNOWN',
+      deadline: guard().deadline
+    });
+
+    expect(fake.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toMatchObject({
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-12-20',
+      revokedAt: null
+    });
+    // send.files に含まれないファイル（不整合）は既存の共有状態を維持する
+    expect(fake.docs.get('file_states/id-VS26-1031-02_CLS-pdf')).toMatchObject({
+      lastSendStatus: 'SEND_UNKNOWN',
+      shareStatus: 'REVOKED',
+      shareExpiresAt: '2026-12-25',
+      revokedAt: Timestamp.fromDate(STARTED)
+    });
+  });
+
+  test('R1-9: patchSend preserves initial sendAttemptedAt when sendAttempted is passed again, and saveSent/failAndUnlock reject mismatched fileId', async () => {
+    const s = setup(leased({ phase: 'SENDING', sendAttemptedAt: Timestamp.fromDate(STARTED) }));
+    expect(await s.store.patchSend(guard(), { sendAttempted: true })).toBe('saved');
+    expect(s.docs.get(PATH)).toMatchObject({
+      send: { sendAttemptedAt: Timestamp.fromDate(STARTED) }
+    });
+
+    const badDoc = {
+      fileId: 'wrong-file-id',
+      fileName: 'VS26-1031-01_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(STARTED),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'c'.repeat(64),
+      shareStatus: 'PUBLIC',
+      shareExpiresAt: '2026-12-01',
+      revokedAt: null,
+      lastRequestId: 'EvOld01'
+    };
+    const badFake = createFakeFirestore({
+      [PATH]: leased({ phase: 'SENDING', draftId: 'draft-1', shareExpiresAt: '2026-11-14' }),
+      ...initialLocks(),
+      'file_states/id-VS26-1031-01_CLS-pdf': badDoc
+    });
+    const badStore = createSendStore(badFake.db, () => NOW);
+    await expect(
+      badStore.saveSent({
+        requestId: REQUEST_ID,
+        leaseToken: TOKEN,
+        gmailMessageId: 'msg-1',
+        deadline: guard().deadline
+      })
+    ).rejects.toThrow(FileStateSchemaError);
+    await expect(
+      badStore.failAndUnlock({
+        requestId: REQUEST_ID,
+        leaseToken: TOKEN,
+        reason: 'draft_missing',
+        status: 'SEND_UNKNOWN',
+        deadline: guard().deadline
+      })
+    ).rejects.toThrow(FileStateSchemaError);
   });
 });

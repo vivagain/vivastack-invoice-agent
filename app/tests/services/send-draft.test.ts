@@ -4,7 +4,6 @@
  * 期限の保存・下書きの作成（メールの中身）・「戻す順番」のうち下書きを消すところ・結果不明（`SEND_UNKNOWN`）・認証切れ・各段階で落ちた後の再試行・
  * 段階ごとの上限・外に影響する操作の直前の確認・時間の配分を、保存された文書とログで確かめる。Gmail・Drive・Slack・`send_logs` は代役にする。
  */
-import { readFileSync } from 'node:fs';
 import { Timestamp } from '@google-cloud/firestore';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { GmailError } from '../../src/services/gmail.ts';
@@ -30,30 +29,28 @@ const rollingBack = (sendPatch: Parameters<typeof sendState>[0] = {}) =>
 const sendOf = (s: ReturnType<typeof setup>): Record<string, unknown> =>
   (s.docs.get(PATH)?.send ?? {}) as Record<string, unknown>;
 
-describe('the first run: a draft is made from the saved values, and (until slice 10) deleted again', () => {
-  test('saves the share date, makes one draft, saves its ID, deletes it, and ends with send_not_ready', async () => {
+describe('the first run: a draft is made from the saved values and sent', () => {
+  test('saves the share date, makes one draft, saves its ID, publishes, sends, and ends SENT', async () => {
     const s = setup();
 
-    expect(await s.service.handleSend(REQUEST_ID)).toBe('failed');
+    expect(await s.service.handleSend(REQUEST_ID)).toBe('sent');
 
     expect(s.getSenderAddress).toHaveBeenCalledOnce();
     expect(s.createDraft).toHaveBeenCalledOnce();
-    expect(s.deleteDraft).toHaveBeenCalledExactlyOnceWith('draft-1');
+    expect(s.sendDraft).toHaveBeenCalledExactlyOnceWith('draft-1');
+    expect(s.deleteDraft).not.toHaveBeenCalled();
     expect(s.docs.get(PATH)).toMatchObject({
-      status: 'FAILED',
+      status: 'SENT',
       send: {
-        phase: 'ROLLING_BACK',
+        phase: 'SENT_SAVED',
         shareExpiresAt: '2026-11-14',
         draftId: 'draft-1',
-        draftDeleteAttemptedAt: Timestamp.fromDate(NOW),
-        draftDeletedAt: Timestamp.fromDate(NOW),
-        failureReason: 'send_not_ready',
+        gmailMessageId: 'msg-1',
         leaseToken: null
       }
     });
     expect(s.lockIds()).toEqual([]);
-    expect(s.noticeText()).toContain('準備中');
-    expect(s.noticeText()).not.toContain('残っています');
+    expect(s.noticeText()).toContain('送信しました');
   });
 
   test('writes the mail only from the saved values: the company, the contact, the month, the names and the links of the files, the signature and the date', async () => {
@@ -116,22 +113,15 @@ describe('the first run: a draft is made from the saved values, and (until slice
     expect(body.startsWith('Example  CLS\nTaro Yamada 様\n')).toBe(true);
   });
 
-  test('has no code that sends a draft yet (slice 10)', () => {
-    const serviceSource = readFileSync(new URL('../../src/services/send-service.ts', import.meta.url), 'utf8');
-    const runnerSource = readFileSync(new URL('../../src/services/send-runner.ts', import.meta.url), 'utf8');
-
-    expect(serviceSource).not.toMatch(/sendDraft|drafts\.send/);
-    expect(runnerSource).not.toMatch(/sendDraft|drafts\.send/);
-  });
-
-  test('calls Gmail three times in all: the sender, one draft, and the delete of it', async () => {
+  test('calls Gmail three times in all on normal send: the sender, one draft, and sending it', async () => {
     const s = setup();
 
     await s.service.handleSend(REQUEST_ID);
 
     expect(s.getSenderAddress).toHaveBeenCalledOnce();
     expect(s.createDraft).toHaveBeenCalledOnce();
-    expect(s.deleteDraft).toHaveBeenCalledOnce();
+    expect(s.sendDraft).toHaveBeenCalledOnce();
+    expect(s.deleteDraft).not.toHaveBeenCalled();
   });
 });
 
@@ -320,7 +310,10 @@ describe('a failure at each step, and the retry', () => {
 
     const retry = setup(s.docs.get(PATH) as StoredDoc, {
       now: new Date(NOW.getTime() + 331_000),
-      gmail: { createDraft: async () => 'draft-2' }
+      gmail: {
+        createDraft: async () => 'draft-2',
+        sendDraft: async () => Promise.reject(new GmailError('failed', 403))
+      }
     });
     await retry.service.handleSend(REQUEST_ID);
 
@@ -338,20 +331,17 @@ describe('a failure at each step, and the retry', () => {
   });
 });
 
-describe('resuming from DRAFTED: the checks are made again, then the draft is rolled back', () => {
-  test('checks the history and Drive again, deletes the draft that was saved and makes no new one', async () => {
+describe('resuming from DRAFTED: the checks are made again, then the saved draft is sent', () => {
+  test('checks the history and Drive again, sends the draft that was saved and makes no new one', async () => {
     const s = setup(drafted({ attempts: 1 }));
 
-    expect(await s.service.handleSend(REQUEST_ID)).toBe('failed');
+    expect(await s.service.handleSend(REQUEST_ID)).toBe('sent');
 
     expect(s.checkFiles).toHaveBeenCalledTimes(2);
     expect(s.createDraft).not.toHaveBeenCalled();
     expect(s.getSenderAddress).not.toHaveBeenCalled();
-    expect(s.deleteDraft).toHaveBeenCalledExactlyOnceWith('draft-1');
-    expect(s.docs.get(PATH)).toMatchObject({
-      status: 'FAILED',
-      send: { failureReason: 'send_not_ready', phase: 'ROLLING_BACK' }
-    });
+    expect(s.sendDraft).toHaveBeenCalledExactlyOnceWith('draft-1');
+    expect(s.docs.get(PATH)).toMatchObject({ status: 'SENT' });
   });
 
   test('rolls back with the reason of a check that fails (changed files), and keeps the names for the notice', async () => {
@@ -478,12 +468,18 @@ describe('deleting the draft (the rollback; TC-FR-08-05)', () => {
       note: 'draft_missing'
     });
     expect(s.logged()).toContainEqual(expect.objectContaining({ message: 'send.draft_missing', severity: 'ERROR' }));
-    expect([...s.docs.keys()].some(path => path.startsWith('file_states/'))).toBe(false);
+    expect(s.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toMatchObject({
+      lastSendStatus: 'SEND_UNKNOWN',
+      shareStatus: 'PRIVATE'
+    });
   });
 
-  test('ends with SEND_UNKNOWN also when the draft was made and deleted in this very run and Gmail says 404 for the first delete', async () => {
+  test('ends with SEND_UNKNOWN also when the draft was made and rejected in this very run and Gmail says 404 for the first delete', async () => {
     const s = setup(undefined, {
-      gmail: { deleteDraft: async () => Promise.reject(new GmailError('not_found', 404)) }
+      gmail: {
+        sendDraft: async () => Promise.reject(new GmailError('failed', 403)),
+        deleteDraft: async () => Promise.reject(new GmailError('not_found', 404))
+      }
     });
 
     await s.service.handleSend(REQUEST_ID);
@@ -632,22 +628,6 @@ describe('the limit of runs depends on the step', () => {
       expect.objectContaining({ message: 'send.retries_exhausted', severity: 'ERROR' })
     );
   });
-
-  test.each(['SENDING', 'SENT_SAVED'] as const)(
-    '%s is still not run: ERROR, abandoned, lease released',
-    async phase => {
-      const s = setup(processingRequest({ send: sendState({ phase, attempts: 1, draftId: 'draft-1' }) }));
-
-      expect(await s.service.handleSend(REQUEST_ID)).toBe('abandoned');
-
-      expect(s.docs.get(PATH)).toMatchObject({ status: 'PROCESSING', send: { phase, leaseToken: null } });
-      expect(s.logged()).toContainEqual(
-        expect.objectContaining({ message: 'send.unsupported_phase', severity: 'ERROR' })
-      );
-      expect(s.createDraft).not.toHaveBeenCalled();
-      expect(s.deleteDraft).not.toHaveBeenCalled();
-    }
-  );
 });
 
 describe('a request that is more than 45 minutes old', () => {

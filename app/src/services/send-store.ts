@@ -6,12 +6,14 @@
  * 書き換えるときは、文書の元の `send` を広げる（後のスライスが足す項目を消さない）。
  */
 import { randomUUID } from 'node:crypto';
-import { type Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
+import { type DocumentSnapshot, type Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
 import { assertValidEventId } from '../domain/event-id.ts';
+import { laterShareExpiresAt } from '../utils/jst-date.ts';
 import { toApprovalLookup } from './decision-store.ts';
 import {
   type ApprovalRequest,
   DRIVE_FILE_ID_PATTERN,
+  type FileState,
   FileStateSchema,
   FileStateSchemaError,
   type FirestoreStoreOptions,
@@ -39,10 +41,14 @@ export type SendFailureReason =
   | 'stale_request'
   /** Gmail の認可が切れている（トークンの更新が `invalid_grant`、または Gmail が 401）。認可のやり直しが要る。 */
   | 'gmail_auth_expired'
+  /** Gmail が送信を確定拒否した（400・403）。この回は送られていない。 */
+  | 'gmail_rejected'
   /** メールに入れるファイルの URL がない（下書きを作らずに中止）。 */
   | 'email_incomplete'
   /** 下書きが見つからず、送られたかが分からない（`SEND_UNKNOWN`）。 */
-  | 'draft_missing';
+  | 'draft_missing'
+  /** 送信結果が不明なまま下書きも削除できず上限に達した（`SEND_UNKNOWN`）。 */
+  | 'send_unconfirmed';
 
 /** 排他を取った結果。 */
 export type SendClaim =
@@ -86,8 +92,23 @@ export type LeaseGuard = Readonly<{
   deadline: Date;
 }>;
 
+/** {@link SendStore.saveSent} の引数。 */
+export type SaveSentParams = Readonly<{
+  requestId: string;
+  /** 自分が取った排他。 */
+  leaseToken: string;
+  /** Gmail API が返した送信済みメッセージ ID。 */
+  gmailMessageId: string;
+  /** 処理の期限（排他を取ってから 240 秒）。 */
+  deadline: Date;
+}>;
+
+/** {@link SendStore.saveSent} の戻り値。 */
+export type SaveSentResult = Readonly<{ kind: 'saved'; request: ApprovalRequest }> | Readonly<{ kind: 'lease_lost' }>;
+
 /**
- * {@link SendStore.patchSend} で書ける項目。書かない項目は、今の値のまま残る。`draftDeleteAttempted`・`draftDeleted` は、ストアの時計で日時を入れる。
+ * {@link SendStore.patchSend} で書ける項目。書かない項目は、今の値のまま残る。
+ * `draftDeleteAttempted`・`draftDeleted`・`sendAttempted` は、ストアの時計で日時を入れる。
  */
 export type SendPatch = Readonly<{
   phase?: SendPhase;
@@ -101,6 +122,8 @@ export type SendPatch = Readonly<{
   failureReason?: SendFailureReason;
   changedFileIds?: readonly string[];
   revokeFailedFileIds?: readonly string[];
+  sendAttempted?: true;
+  outcomeUnclear?: boolean;
 }>;
 
 /** 送信のタスクの、状態のストア。 */
@@ -150,17 +173,40 @@ export type SendStore = Readonly<{
    */
   failAndUnlock: (params: FailAndUnlockParams) => Promise<'failed' | 'lease_lost'>;
   /**
-   * 終わりの状態（`FAILED`・`SEND_UNKNOWN`）の依頼に、知らせが済んだ日時（`notifiedAt`）を保存する。すでにあれば何もしない（最初の日時を残す）。
+   * 送信成功を 1 つのトランザクションで保存する（`send.phase = 'SENT_SAVED'`・`gmailMessageId`・`sentAt`・`outcomeUnclear = false`、
+   * 全ファイルの `file_states` 更新、および `invoice_locks` の解除）。排他トークンと期限を確かめ、すでに同じ `gmailMessageId` で
+   * `SENT_SAVED` 済みの場合は冪等に `saved` を返す。
+   *
+   * @param params - {@link SaveSentParams}。
+   * @returns {@link SaveSentResult}。
+   * @throws {FileStateSchemaError} ファイル ID または既存の `file_states` が契約に合わないとき。
+   * @throws {Error} Firestore の時間切れ・通信失敗のとき。
+   */
+  saveSent: (params: SaveSentParams) => Promise<SaveSentResult>;
+  /**
+   * `SENT_SAVED` の完了通知・`send_logs` 記録が終わった後に、`status = 'SENT'` へ遷移して排他を外す。
+   * すでに `SENT` の場合は冪等に `'sent'` を返す。
    *
    * @param requestId - 承認依頼の ID。
-   * @throws {Error} 文書がない・終わりの状態でない、または Firestore の時間切れ・通信失敗のとき。
+   * @param leaseToken - 自分が取った排他。
+   * @returns `'sent'` または `'lease_lost'`。
+   * @throws {Error} Firestore の時間切れ・通信失敗のとき。
+   */
+  markSent: (requestId: string, leaseToken: string) => Promise<'sent' | 'lease_lost'>;
+  /**
+   * 終わりの状態（`FAILED`・`SEND_UNKNOWN`・`SENT`・`SENT_SAVED`）の依頼に、知らせが済んだ日時（`notifiedAt`）を保存する。
+   * すでにあれば何もしない（最初の日時を残す）。
+   *
+   * @param requestId - 承認依頼の ID。
+   * @throws {Error} 文書がない・許可された状態でない、または Firestore の時間切れ・通信失敗のとき。
    */
   markNotified: (requestId: string) => Promise<void>;
   /**
-   * 終わりの状態（`FAILED`・`SEND_UNKNOWN`）の依頼に、`send_logs` に記録できた日時（`logRecordedAt`）を保存する。すでにあれば何もしない（最初の日時を残す）。
+   * 終わりの状態（`FAILED`・`SEND_UNKNOWN`・`SENT`・`SENT_SAVED`）の依頼に、`send_logs` に記録できた日時（`logRecordedAt`）を保存する。
+   * すでにあれば何もしない（最初の日時を残す）。
    *
    * @param requestId - 承認依頼の ID。
-   * @throws {Error} 文書がない・終わりの状態でない、または Firestore の時間切れ・通信失敗のとき。
+   * @throws {Error} 文書がない・許可された状態でない、または Firestore の時間切れ・通信失敗のとき。
    */
   markLogRecorded: (requestId: string) => Promise<void>;
 }>;
@@ -226,6 +272,20 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
     request.send?.leaseToken === guard.leaseToken &&
     now.getTime() < guard.deadline.getTime();
 
+  /** 既存の `file_states` から引き継ぐ有効な共有期限（`PUBLIC` または `REVOKE_FAILED` のみ）。 */
+  const activeExistingExpiry = (existing: FileState | undefined): string | null =>
+    existing !== undefined && (existing.shareStatus === 'PUBLIC' || existing.shareStatus === 'REVOKE_FAILED')
+      ? existing.shareExpiresAt
+      : null;
+
+  /** 既存の `file_states` スナップショットを検証して読み取る。存在しなければ `undefined`、契約違反または ID 不一致は {@link FileStateSchemaError}。 */
+  const parseExistingFileState = (snap: DocumentSnapshot | undefined, expectedFileId: string) => {
+    if (!snap?.exists) return undefined;
+    const parsed = FileStateSchema.safeParse(snap.data());
+    if (!parsed.success || parsed.data.fileId !== expectedFileId) throw new FileStateSchemaError();
+    return parsed.data;
+  };
+
   const patchSend = (guard: LeaseGuard, patch: SendPatch): Promise<'saved' | 'lease_lost'> =>
     transaction(async tx => {
       const ref = requestRef(guard.requestId);
@@ -233,7 +293,15 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
       const lookup = toApprovalLookup(snap, guard.requestId);
       const now = clock();
       if (lookup.kind !== 'found' || !holdsLease(lookup.request, guard, now)) return 'lease_lost';
-      const { draftDeleteAttempted, draftDeleted, changedFileIds, files, revokeFailedFileIds, ...plain } = patch;
+      const {
+        draftDeleteAttempted,
+        draftDeleted,
+        sendAttempted,
+        changedFileIds,
+        files,
+        revokeFailedFileIds,
+        ...plain
+      } = patch;
       tx.update(ref, {
         send: {
           ...snap.data()?.send,
@@ -244,7 +312,11 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
           }),
           ...(revokeFailedFileIds !== undefined && { revokeFailedFileIds: [...revokeFailedFileIds] }),
           ...(draftDeleteAttempted && { draftDeleteAttemptedAt: Timestamp.fromDate(now) }),
-          ...(draftDeleted && { draftDeletedAt: Timestamp.fromDate(now) })
+          ...(draftDeleted && { draftDeletedAt: Timestamp.fromDate(now) }),
+          ...(sendAttempted &&
+            !(snap.data()?.send?.sendAttemptedAt instanceof Timestamp) && {
+              sendAttemptedAt: Timestamp.fromDate(now)
+            })
         },
         updatedAt: Timestamp.fromDate(now)
       });
@@ -274,7 +346,8 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
       const lockRefs = lockIdsOf(request.files).map(id => db.collection(INVOICE_LOCKS_COLLECTION).doc(id));
       const revokeFailedIds = [...new Set(params.revokeFailedFileIds ?? [])];
       const revokedIds = [...new Set(params.revokedFileIds ?? [])].filter(id => !revokeFailedIds.includes(id));
-      const trackedFileIds = [...new Set([...revokeFailedIds, ...revokedIds])];
+      const unknownFileIds = params.status === 'SEND_UNKNOWN' ? request.files.map(file => file.fileId) : [];
+      const trackedFileIds = [...new Set([...revokeFailedIds, ...revokedIds, ...unknownFileIds])];
       if (!trackedFileIds.every(id => DRIVE_FILE_ID_PATTERN.test(id))) throw new FileStateSchemaError();
       const fileStateRefs = trackedFileIds.map(id => db.collection(FILE_STATES_COLLECTION).doc(id));
       const [locks, fileStateSnaps] = await Promise.all([
@@ -282,6 +355,77 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
         Promise.all(fileStateRefs.map(fileRef => tx.get(fileRef)))
       ]);
       const nowTs = Timestamp.fromDate(now);
+      const fileSnapById = new Map(trackedFileIds.map((id, i) => [id, fileStateSnaps[i]]));
+      if (params.status === 'SEND_UNKNOWN') {
+        const lastSentAt = request.send?.sendAttemptedAt ?? nowTs;
+        const publishedFiles = request.send?.files ?? null;
+        const shareExpiresAtCurrent = request.send?.shareExpiresAt ?? null;
+        for (const reqFile of request.files) {
+          const existing = parseExistingFileState(fileSnapById.get(reqFile.fileId), reqFile.fileId);
+          const publishedEntry = publishedFiles?.find(item => item.fileId === reqFile.fileId);
+          const nextShare =
+            publishedEntry !== undefined
+              ? {
+                  shareStatus: 'PUBLIC' as const,
+                  shareExpiresAt: laterShareExpiresAt(activeExistingExpiry(existing), shareExpiresAtCurrent),
+                  revokedAt: null
+                }
+              : {
+                  shareStatus: existing?.shareStatus ?? ('PRIVATE' as const),
+                  shareExpiresAt: existing?.shareExpiresAt ?? null,
+                  revokedAt: existing?.revokedAt ?? null
+                };
+          tx.set(
+            db.collection(FILE_STATES_COLLECTION).doc(reqFile.fileId),
+            FileStateSchema.parse({
+              fileId: reqFile.fileId,
+              fileName: reqFile.fileName,
+              invoiceKey: reqFile.invoiceKey,
+              lastSentAt,
+              lastSendStatus: 'SEND_UNKNOWN',
+              lastSentSha256: reqFile.sha256,
+              lastRequestId: request.requestId,
+              ...nextShare
+            })
+          );
+        }
+      } else {
+        for (const fileId of revokeFailedIds) {
+          const fileRef = db.collection(FILE_STATES_COLLECTION).doc(fileId);
+          const existing = fileSnapById.get(fileId);
+          if (existing?.exists) {
+            tx.update(fileRef, { shareStatus: 'REVOKE_FAILED' });
+            continue;
+          }
+          const reqFile = request.files.find(file => file.fileId === fileId);
+          if (reqFile !== undefined) {
+            tx.set(
+              fileRef,
+              FileStateSchema.parse({
+                fileId: reqFile.fileId,
+                fileName: reqFile.fileName,
+                invoiceKey: reqFile.invoiceKey,
+                lastSentAt: null,
+                lastSendStatus: null,
+                lastSentSha256: null,
+                shareStatus: 'REVOKE_FAILED',
+                shareExpiresAt: null,
+                revokedAt: null,
+                lastRequestId: null
+              })
+            );
+          }
+        }
+        for (const fileId of revokedIds) {
+          const existing = fileSnapById.get(fileId);
+          if (existing?.exists && existing.data()?.shareStatus === 'REVOKE_FAILED') {
+            tx.update(db.collection(FILE_STATES_COLLECTION).doc(fileId), {
+              shareStatus: 'REVOKED',
+              revokedAt: nowTs
+            });
+          }
+        }
+      }
       tx.update(ref, {
         status: params.status ?? 'FAILED',
         send: {
@@ -300,46 +444,117 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
         const lockRef = lockRefs[index];
         if (lockRef !== undefined && lockOwnerOf(lock.data()) === params.requestId) tx.delete(lockRef);
       });
-      const fileSnapById = new Map(trackedFileIds.map((id, i) => [id, fileStateSnaps[i]]));
-      for (const fileId of revokeFailedIds) {
-        const fileRef = db.collection(FILE_STATES_COLLECTION).doc(fileId);
-        const existing = fileSnapById.get(fileId);
-        if (existing?.exists) {
-          tx.update(fileRef, { shareStatus: 'REVOKE_FAILED' });
-          continue;
-        }
-        const reqFile = request.files.find(file => file.fileId === fileId);
-        if (reqFile !== undefined) {
-          tx.set(
-            fileRef,
-            FileStateSchema.parse({
-              fileId: reqFile.fileId,
-              fileName: reqFile.fileName,
-              invoiceKey: reqFile.invoiceKey,
-              lastSentAt: null,
-              lastSendStatus: null,
-              lastSentSha256: null,
-              shareStatus: 'REVOKE_FAILED',
-              shareExpiresAt: null,
-              revokedAt: null,
-              lastRequestId: null
-            })
-          );
-        }
-      }
-      for (const fileId of revokedIds) {
-        const existing = fileSnapById.get(fileId);
-        if (existing?.exists && existing.data()?.shareStatus === 'REVOKE_FAILED') {
-          tx.update(db.collection(FILE_STATES_COLLECTION).doc(fileId), {
-            shareStatus: 'REVOKED',
-            revokedAt: nowTs
-          });
-        }
-      }
       return 'failed';
     });
 
-  /** 終わりの状態（`FAILED`・`SEND_UNKNOWN`）の依頼に、日時の項目（`notifiedAt`・`logRecordedAt`）を 1 度だけ保存する。すでにあれば最初の日時を残す。 */
+  const saveSent = (params: SaveSentParams): Promise<SaveSentResult> =>
+    transaction(async tx => {
+      const ref = requestRef(params.requestId);
+      const snap = await tx.get(ref);
+      const lookup = toApprovalLookup(snap, params.requestId);
+      const now = clock();
+      if (lookup.kind !== 'found') return { kind: 'lease_lost' };
+      const { request } = lookup;
+      if (
+        request.status === 'PROCESSING' &&
+        request.send?.phase === 'SENT_SAVED' &&
+        request.send.leaseToken === params.leaseToken &&
+        request.send.gmailMessageId === params.gmailMessageId &&
+        now.getTime() < params.deadline.getTime()
+      ) {
+        return { kind: 'saved', request };
+      }
+      if (
+        !holdsLease(request, params, now) ||
+        request.send?.phase !== 'SENDING' ||
+        request.send.shareExpiresAt === null
+      ) {
+        return { kind: 'lease_lost' };
+      }
+      const trackedIds = [...new Set(request.files.map(file => file.fileId))];
+      if (!trackedIds.every(id => DRIVE_FILE_ID_PATTERN.test(id))) throw new FileStateSchemaError();
+      const lockRefs = lockIdsOf(request.files).map(id => db.collection(INVOICE_LOCKS_COLLECTION).doc(id));
+      const fileStateRefs = trackedIds.map(id => db.collection(FILE_STATES_COLLECTION).doc(id));
+      const [locks, fileStateSnaps] = await Promise.all([
+        Promise.all(lockRefs.map(lockRef => tx.get(lockRef))),
+        Promise.all(fileStateRefs.map(fileRef => tx.get(fileRef)))
+      ]);
+      const fileSnapById = new Map(trackedIds.map((id, i) => [id, fileStateSnaps[i]]));
+      const nowTs = Timestamp.fromDate(now);
+      for (const reqFile of request.files) {
+        const existing = parseExistingFileState(fileSnapById.get(reqFile.fileId), reqFile.fileId);
+        tx.set(
+          db.collection(FILE_STATES_COLLECTION).doc(reqFile.fileId),
+          FileStateSchema.parse({
+            fileId: reqFile.fileId,
+            fileName: reqFile.fileName,
+            invoiceKey: reqFile.invoiceKey,
+            lastSentAt: nowTs,
+            lastSendStatus: 'SENT',
+            lastSentSha256: reqFile.sha256,
+            shareStatus: 'PUBLIC',
+            shareExpiresAt: laterShareExpiresAt(activeExistingExpiry(existing), request.send.shareExpiresAt),
+            revokedAt: null,
+            lastRequestId: request.requestId
+          })
+        );
+      }
+      const nextSend: SendState = {
+        ...request.send,
+        phase: 'SENT_SAVED',
+        gmailMessageId: params.gmailMessageId,
+        sentAt: nowTs,
+        outcomeUnclear: false,
+        failureReason: null,
+        changedFileIds: []
+      };
+      tx.update(ref, {
+        send: { ...snap.data()?.send, ...nextSend },
+        updatedAt: nowTs
+      });
+      locks.forEach((lock, index) => {
+        const lockRef = lockRefs[index];
+        if (lockRef !== undefined && lockOwnerOf(lock.data()) === params.requestId) tx.delete(lockRef);
+      });
+      return { kind: 'saved', request: { ...request, send: nextSend, updatedAt: nowTs } };
+    });
+
+  const markSent = (requestId: string, leaseToken: string): Promise<'sent' | 'lease_lost'> =>
+    transaction(async tx => {
+      const ref = requestRef(requestId);
+      const snap = await tx.get(ref);
+      const lookup = toApprovalLookup(snap, requestId);
+      if (lookup.kind !== 'found') return 'lease_lost';
+      const { request } = lookup;
+      if (request.status === 'SENT') return 'sent';
+      if (
+        request.status !== 'PROCESSING' ||
+        request.send?.phase !== 'SENT_SAVED' ||
+        request.send.leaseToken !== leaseToken
+      ) {
+        return 'lease_lost';
+      }
+      const nowTs = Timestamp.fromDate(clock());
+      tx.update(ref, {
+        status: 'SENT',
+        send: { ...snap.data()?.send, leaseToken: null, leaseUntil: null },
+        updatedAt: nowTs
+      });
+      return 'sent';
+    });
+
+  const hasSentSavedPhase = (send: unknown): send is { phase: 'SENT_SAVED' } =>
+    typeof send === 'object' && send !== null && 'phase' in send && send.phase === 'SENT_SAVED';
+
+  /** 通知や記録の保存を許す状態（`FAILED`・`SEND_UNKNOWN`・`SENT`・`SENT_SAVED`）。 */
+  const canRecordPostOutcome = (data: Record<string, unknown> | undefined): data is Record<string, unknown> =>
+    data !== undefined &&
+    (data.status === 'FAILED' ||
+      data.status === 'SEND_UNKNOWN' ||
+      data.status === 'SENT' ||
+      (data.status === 'PROCESSING' && hasSentSavedPhase(data.send)));
+
+  /** 終わりの状態（`FAILED`・`SEND_UNKNOWN`・`SENT`・`SENT_SAVED`）の依頼に、日時の項目（`notifiedAt`・`logRecordedAt`）を 1 度だけ保存する。すでにあれば最初の日時を残す。 */
   const markFailed =
     (field: 'notifiedAt' | 'logRecordedAt') =>
     (requestId: string): Promise<void> =>
@@ -347,10 +562,10 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
         const ref = requestRef(requestId);
         const snap = await tx.get(ref);
         const data = snap.data();
-        if (!snap.exists || (data?.status !== 'FAILED' && data?.status !== 'SEND_UNKNOWN')) {
+        if (!snap.exists || !canRecordPostOutcome(data)) {
           throw new Error('approval request has not ended');
         }
-        if (data[field] instanceof Timestamp) return;
+        if (data?.[field] instanceof Timestamp) return;
         const now = Timestamp.fromDate(clock());
         tx.update(ref, { [field]: now, updatedAt: now });
       });
@@ -361,6 +576,8 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
     patchSend,
     hasLease,
     failAndUnlock,
+    saveSent,
+    markSent,
     markNotified: markFailed('notifiedAt'),
     markLogRecorded: markFailed('logRecordedAt')
   };

@@ -9,7 +9,7 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { auth, gmail } from '@googleapis/gmail';
 import { afterEach, describe, expect, test } from 'vitest';
-import { createGmailClient, wrapGmailApi } from '../../src/services/gmail.ts';
+import { classifyGmailSendFailure, createGmailClient, wrapGmailApi } from '../../src/services/gmail.ts';
 
 type Seen = { method: string; url: string };
 type Responder = (request: Seen) => { status: number; body?: unknown } | 'hang';
@@ -89,6 +89,76 @@ describe('the real library, against a server on this machine', () => {
 
     await expect(s.client.deleteDraft('r-1')).rejects.toMatchObject({ kind: 'failed', status });
     expect(s.seen).toEqual([{ method: 'DELETE', url: '/gmail/v1/users/me/drafts/r-1' }]);
+  });
+
+  test.each([500, 503, 429, 408])(
+    'sends drafts.get once even when the server answers %s (no GET retry)',
+    async status => {
+      const s = await start(() => ({ status, body: { error: { code: status } } }));
+
+      await expect(s.client.getDraft('r-1')).rejects.toMatchObject({ kind: 'failed', status });
+      expect(s.seen).toEqual([{ method: 'GET', url: '/gmail/v1/users/me/drafts/r-1?format=minimal' }]);
+    }
+  );
+
+  test('gets an existing draft and detects 404 / 401 / timeout', async () => {
+    const ok = await start(() => ({ status: 200, body: { id: 'r-1' } }));
+    expect(await ok.client.getDraft('r-1')).toBe('r-1');
+    expect(ok.seen).toEqual([{ method: 'GET', url: '/gmail/v1/users/me/drafts/r-1?format=minimal' }]);
+    await afterEach_();
+
+    const missing = await start(() => ({ status: 404, body: { error: { code: 404 } } }));
+    await expect(missing.client.getDraft('r-1')).rejects.toMatchObject({ kind: 'not_found', status: 404 });
+    await afterEach_();
+
+    const unauth = await start(() => ({ status: 401, body: { error: { code: 401 } } }));
+    await expect(unauth.client.getDraft('r-1')).rejects.toMatchObject({ kind: 'auth_expired', status: 401 });
+    await afterEach_();
+
+    const hang = await start(() => 'hang');
+    await expect(hang.client.getDraft('r-1')).rejects.toMatchObject({ kind: 'failed' });
+    expect(hang.seen).toHaveLength(1);
+  });
+
+  test('sends a draft with one POST and reads gmailMessageId', async () => {
+    const s = await start(() => ({ status: 200, body: { id: 'msg-123' } }));
+
+    expect(await s.client.sendDraft('r-1')).toBe('msg-123');
+    expect(s.seen).toEqual([{ method: 'POST', url: '/gmail/v1/users/me/drafts/send' }]);
+  });
+
+  test.each([
+    [400, 'definitive_rejection', 'failed'],
+    [401, 'auth_expired', 'auth_expired'],
+    [403, 'definitive_rejection', 'failed'],
+    [404, 'not_found', 'not_found'],
+    [429, 'rate_limited', 'failed'],
+    [408, 'unclear_failure', 'failed'],
+    [500, 'unclear_failure', 'failed'],
+    [503, 'unclear_failure', 'failed']
+  ] as const)(
+    'sends drafts.send once on %s without retry and classifies it as %s',
+    async (status, failureClass, kind) => {
+      const s = await start(() => ({ status, body: { error: { code: status } } }));
+
+      const error = await s.client.sendDraft('r-1').catch((e: unknown) => e);
+
+      expect(error).toMatchObject({ name: 'GmailError', kind, status });
+      expect(classifyGmailSendFailure(error as never)).toBe(failureClass);
+      expect(s.seen).toEqual([{ method: 'POST', url: '/gmail/v1/users/me/drafts/send' }]);
+    }
+  );
+
+  test('gives up on drafts.send that never answers, after the time limit, with one request', async () => {
+    const s = await start(() => 'hang');
+    const started = Date.now();
+
+    const error = await s.client.sendDraft('r-1').catch((e: unknown) => e);
+
+    expect(error).toMatchObject({ name: 'GmailError', kind: 'failed' });
+    expect(classifyGmailSendFailure(error as never)).toBe('unclear_failure');
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(s.seen).toHaveLength(1);
   });
 
   test('tells a missing draft (404) from the other failures, and an expired access (401) from both', async () => {

@@ -1,18 +1,16 @@
 /**
  * @module services/send-service
- * `/internal/tasks/send`（承認が確定した依頼の送信）。排他・再試行・終わらせ方と、宛先の確認、送信前の照合（送信の履歴の読み直しと、Drive の PDF の照合）、
- * Gmail の下書きの作成、Drive の公開（`PUBLISHING`）、2 回目の照合、および「戻す順番」（下書き削除と公開の解除）を行う（Phase 5 のスライス 5・6・8・9）。
+ * `/internal/tasks/send`（承認が確定した依頼の送信）。排他・再試行・終わらせ方と、宛先の確認、送信前の照合、
+ * Gmail 下書きの作成・取得・送信・削除、Drive の公開・解除、`send_logs` への記録、プレビュー更新と完了通知を行う（Phase 5 スライス 5〜10）。
  *
- * 動く段階は `CHECKING` → `DRAFTED` → `PUBLISHING` → `ROLLING_BACK` → 終わりの状態（`FAILED`・`SEND_UNKNOWN`）。送信（`SENDING`・`SENT_SAVED`）はまだ動かない
- * （スライス 10）ので、2 回目の照合を通っても、公開と下書きを戻して理由 `send_not_ready` で `FAILED` にし、知らせる。
- * 終わりの状態は、知らせと `send_logs` への記録を、それぞれ行う。一方の失敗で、もう一方は止めず、判定も変えない（失敗した分だけを再試行する）。
- * Drive は照合（`files.get`）と権限の操作（`permissions.list`・`create`・`delete`）だけ、Gmail は下書きの作成と削除だけ。顧客マスタ（Sheets）は読まない。
- * メールに使う値は、プレビューのときに `approval_requests` に保存した値だけである（D15。会社名・担当者名・To・CC・対象月・ファイル名・リンク）。署名と期限の日数は、今の設定を使う。
+ * 動く段階は `CHECKING` → `DRAFTED` → `PUBLISHING` → `SENDING` → `SENT_SAVED` → `SENT`、および `ROLLING_BACK` → `FAILED`／`SEND_UNKNOWN`。
+ * 送信成功の保存（`SENT_SAVED`）後は共有を戻さず、プレビュー更新・完了通知・`send_logs` 記録がすべて済んでから `SENT` へ遷移する。
+ * 顧客マスタ（Sheets の `customers`）は読まず、`approval_requests` に保存した値だけを使う（D15）。
  */
 import type { ApproverPolicy, RecipientPolicy } from '../config/env.ts';
 import { allRecipients, buildSendableEmail, collectRecipients, IncompleteEmailError } from '../domain/invoice-email.ts';
 import { resolveSendHistory } from '../domain/invoice-history.ts';
-import { buildThreadNotice, sanitizeDriveUrl } from '../domain/preview-formatter.ts';
+import { sanitizeDriveUrl } from '../domain/preview-formatter.ts';
 import type { Logger } from '../utils/logger.ts';
 import { isPlainAddress } from '../utils/mime.ts';
 import type { DriveFileChecker } from './drive-files.ts';
@@ -23,15 +21,18 @@ import type { SendLogWriter } from './send-log.ts';
 import {
   type Ending,
   endingOf,
+  isDraftUnconfirmed,
   type MailContent,
   noticeTextOf,
-  type ReconcileResult,
-  runClaimedSend,
-  type SendOutcome,
-  type Stop
-} from './send-runner.ts';
+  previewUpdateOf,
+  SENT_RECORD_FAILED_TEXT,
+  type Stop,
+  sentNoticeTextOf,
+  threadNoticeOf
+} from './send-messages.ts';
+import { type ReconcileResult, runClaimedSend, type SendOutcome } from './send-runner.ts';
 import type { SendFailureReason, SendStore } from './send-store.ts';
-import type { SlackPoster } from './slack-poster.ts';
+import type { SlackMessageUpdater, SlackPoster } from './slack-poster.ts';
 
 export type { SendOutcome };
 
@@ -59,8 +60,8 @@ export type SendServiceOptions = Readonly<{
   driveShare: DriveShareClient;
   /** `send_logs` への記録。 */
   sendLog: Pick<SendLogWriter, 'record'>;
-  slackPoster: Pick<SlackPoster, 'postThreadMessage'>;
-  /** Gmail の下書き（作成・削除）と差出人のアドレス。 */
+  slackPoster: Pick<SlackPoster, 'postThreadMessage'> & SlackMessageUpdater;
+  /** Gmail の下書き（作成・取得・送信・削除）と差出人のアドレス。 */
   gmail: GmailClient;
   appEnv: 'dev' | 'prod';
   /** 共有の有効日数。下書きの前に 1 回だけ、期限の日付にして保存する。 */
@@ -134,8 +135,7 @@ export function createSendService(options: SendServiceOptions): SendService {
   }
 
   /**
-   * 送信前の照合（送信の順番の 3・4）。履歴 → Drive の順に見て、違いがあれば中止の内容を返す。照合できなければ（Firestore・Drive の失敗）例外にして、再試行に任せる。
-   * `file_states` は書かない（中止した依頼を、送信済みとして扱わない。TC-FR-08-11）。
+   * 送信前の照合（送信の順番の 3・4）。履歴 → Drive の順に見て、違いがあれば中止の内容を返す。
    */
   async function reconcile(request: ApprovalRequest): Promise<ReconcileResult> {
     const [byId, byKey] = await Promise.all([
@@ -143,7 +143,6 @@ export function createSendService(options: SendServiceOptions): SendService {
       approvalStore.findFileStatesByInvoiceKeys(request.files.map(file => file.invoiceKey))
     ]);
     const records = [...byId.values(), ...byKey];
-    // 最後の送信が、プレビューのときと別の依頼になっていれば、別の依頼が先に送った（送ろうとした）
     const historyChanged = request.files.some(
       ({ fileId, invoiceKey, lastRequestId }) =>
         (resolveSendHistory({ fileId, invoiceKey }, records).last?.lastRequestId ?? null) !== lastRequestId
@@ -155,7 +154,6 @@ export function createSendService(options: SendServiceOptions): SendService {
 
   /**
    * 送るメールを、保存した値だけから組み立てる（D15）。ファイルのリンクが欠けている（Drive のリンクでない）ときは `undefined`。
-   * 宛先は、許可リストの検査と同じ {@link collectRecipients} の値だけから作る。
    */
   function buildMail(request: ApprovalRequest, shareExpiresAt: string): MailContent | undefined {
     try {
@@ -178,20 +176,16 @@ export function createSendService(options: SendServiceOptions): SendService {
     }
   }
 
-  /**
-   * 終わりの知らせをスレッドに出し、`notifiedAt` を保存する。どちらの失敗も、再試行で、投稿と保存の両方をやり直す
-   * （保存だけの失敗でも、投稿は 2 回になる。出ないよりよい）。
-   */
+  /** 元のプレビューメッセージを更新し、スレッドにお知らせを出し、`notifiedAt` を保存する。 */
   async function notifyEnding(request: ApprovalRequest, ending: Ending): Promise<boolean> {
     const { requestId } = request;
     try {
+      const preview = previewUpdateOf(request, ending.status === 'SEND_UNKNOWN' ? 'send_unknown' : 'failed');
+      if (preview !== undefined) await slackPoster.updateMessage(preview);
       await slackPoster.postThreadMessage({
         channelId: request.channelId,
         threadTs: request.threadTs,
-        ...buildThreadNotice(
-          [request.requestedBy, ...(request.approvedBy === null ? [] : [request.approvedBy])],
-          noticeTextOf(request, ending)
-        )
+        ...threadNoticeOf(request, noticeTextOf(request, ending))
       });
       await sendStore.markNotified(requestId);
       return true;
@@ -201,7 +195,7 @@ export function createSendService(options: SendServiceOptions): SendService {
     }
   }
 
-  /** `send_logs` に記録し、`logRecordedAt` を保存する。失敗しても、終わりの状態は変えない（再試行で、この分だけをやり直す）。 */
+  /** `send_logs` に記録し、`logRecordedAt` を保存する。 */
   async function recordEnding(request: ApprovalRequest, ending: Ending): Promise<boolean> {
     const { requestId } = request;
     try {
@@ -221,7 +215,105 @@ export function createSendService(options: SendServiceOptions): SendService {
     return notified && recorded ? 'failed' : 'retryable_error';
   }
 
-  /** `PROCESSING` でない依頼。終わりの状態（`FAILED`・`SEND_UNKNOWN`）で、知らせか記録が済んでいなければ、その分だけをやり直す。ほかは何もしない。 */
+  /** 送信成功後の通知・プレビュー更新・記録。 */
+  async function notifySent(request: ApprovalRequest, draftUnconfirmed: boolean): Promise<boolean> {
+    const { requestId } = request;
+    try {
+      const preview = previewUpdateOf(request, 'sent');
+      if (preview !== undefined) await slackPoster.updateMessage(preview);
+      await slackPoster.postThreadMessage({
+        channelId: request.channelId,
+        threadTs: request.threadTs,
+        ...threadNoticeOf(request, sentNoticeTextOf(draftUnconfirmed))
+      });
+      await sendStore.markNotified(requestId);
+      return true;
+    } catch (error) {
+      logger.warn('send.notice_failed', { requestId, outcome: 'retryable_error', component: 'send', error });
+      return false;
+    }
+  }
+
+  async function recordSentLog(request: ApprovalRequest): Promise<boolean> {
+    const { requestId } = request;
+    try {
+      await sendLog.record(request, { status: 'APPROVED_SENT' });
+      await sendStore.markLogRecorded(requestId);
+      return true;
+    } catch (error) {
+      logger.warn('send.log_failed', { requestId, outcome: 'retryable_error', component: 'sheets', error });
+      return false;
+    }
+  }
+
+  /**
+   * 送信成功保存後（`SENT_SAVED`）の完了処理（順番の 10・11）：
+   * プレビュー更新・完了通知（未済なら）→ `send_logs` 記録（未済なら）→ `status = 'SENT'` 遷移。
+   * 7 回目の上限でも記録・通知が失敗したら、「送信は完了、記録だけ失敗」と知らせて ERROR を残し 200（`abandoned`、`PROCESSING` のまま）。
+   */
+  async function concludeSent(
+    request: ApprovalRequest,
+    leaseToken: string,
+    opts: { logDraftUnconfirmed?: boolean; finalAttempt?: boolean }
+  ): Promise<SendOutcome> {
+    const { requestId } = request;
+    const draftUnconfirmed = isDraftUnconfirmed(request.send?.draftCreateAttempts ?? 0, request.send?.draftId ?? null);
+    if (opts.logDraftUnconfirmed && draftUnconfirmed) {
+      logger.warn('send.draft_unconfirmed', {
+        requestId,
+        retryCount: request.send?.attempts ?? 0,
+        outcome: 'ok',
+        component: 'send'
+      });
+    }
+    const notified = request.notifiedAt === null ? await notifySent(request, draftUnconfirmed) : true;
+    const recorded = request.logRecordedAt === null ? await recordSentLog(request) : true;
+    if (notified && recorded) {
+      try {
+        const marked = await sendStore.markSent(requestId, leaseToken);
+        if (marked === 'lease_lost') {
+          logger.warn('send.lease_lost', { requestId, outcome: 'in_progress', component: 'send' });
+          return 'retryable_error';
+        }
+      } catch (error) {
+        if (opts.finalAttempt) {
+          logger.error('send.sent_record_exhausted', {
+            requestId,
+            retryCount: request.send?.attempts ?? 0,
+            outcome: 'error',
+            component: 'firestore',
+            error
+          });
+          return 'abandoned';
+        }
+        logger.warn('send.attempt_failed', { requestId, outcome: 'retryable_error', component: 'firestore', error });
+        return 'retryable_error';
+      }
+      logger.info('send.sent', { requestId, outcome: 'ok', component: 'send' });
+      return 'sent';
+    }
+    if (opts.finalAttempt) {
+      logger.error('send.sent_record_exhausted', {
+        requestId,
+        retryCount: request.send?.attempts ?? 0,
+        outcome: 'error',
+        component: 'send'
+      });
+      await slackPoster
+        .postThreadMessage({
+          channelId: request.channelId,
+          threadTs: request.threadTs,
+          ...threadNoticeOf(request, SENT_RECORD_FAILED_TEXT)
+        })
+        .catch((error: unknown) => {
+          logger.warn('send.notice_failed', { requestId, outcome: 'error', component: 'send', error });
+        });
+      return 'abandoned';
+    }
+    return 'retryable_error';
+  }
+
+  /** `PROCESSING` でない依頼。終わりの状態（`FAILED`・`SEND_UNKNOWN`）で、知らせか記録が済んでいなければ、その分だけをやり直す。 */
   async function settle(request: ApprovalRequest): Promise<SendOutcome> {
     const { requestId } = request;
     if (
@@ -231,7 +323,6 @@ export function createSendService(options: SendServiceOptions): SendService {
       logger.info('send.renotify', { requestId, outcome: 'in_progress', component: 'send' });
       return concludeEnding(request, endingOf(request, request.status));
     }
-    // `PENDING`・`POSTING` の依頼に、送信のタスクが来るはずはない
     const unexpected = request.status === 'PENDING' || request.status === 'POSTING';
     logger[unexpected ? 'warn' : 'info']('send.not_processing', {
       requestId,
@@ -259,12 +350,12 @@ export function createSendService(options: SendServiceOptions): SendService {
           checkDriveFiles,
           getFileStates: approvalStore.getFileStates,
           buildMail,
-          concludeEnding
+          concludeEnding,
+          concludeSent
         });
       case 'settled':
         return settle(claim.request);
       case 'busy':
-        // 前の実行が落ちたときは、排他が切れる（330 秒）まで続く。503 で、再試行に任せる
         logger.warn('send.lease_busy', { requestId, outcome: 'in_progress', component: 'send' });
         return 'busy';
       case 'unusable':

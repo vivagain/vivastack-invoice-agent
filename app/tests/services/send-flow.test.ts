@@ -5,6 +5,7 @@
  */
 import { Timestamp } from '@google-cloud/firestore';
 import { describe, expect, test } from 'vitest';
+import { GmailError } from '../../src/services/gmail.ts';
 import { createSendStore, SEND_LEASE_MS } from '../../src/services/send-store.ts';
 import {
   approvalFile,
@@ -16,24 +17,25 @@ import {
 import type { StoredDoc } from '../fake-firestore.ts';
 import { LOCK_IDS, lockOf, NOW, PATH, STARTED, setup, type Wrap } from './send-flow-setup.ts';
 
-describe('the send task for an approved request (only the skeleton: nothing is sent yet)', () => {
-  test('stops with send_not_ready: FAILED, the lease and the locks released, and the thread told', async () => {
+describe('the send task for an approved request', () => {
+  test('completes with SENT, releases lease and locks, and notifies thread', async () => {
     const s = setup();
 
     const result = await s.service.handleSend(REQUEST_ID);
 
-    expect(result).toBe('failed');
+    expect(result).toBe('sent');
     expect(s.docs.get(PATH)).toMatchObject({
-      status: 'FAILED',
+      status: 'SENT',
       notifiedAt: Timestamp.fromDate(NOW),
-      send: { phase: 'ROLLING_BACK', attempts: 1, leaseToken: null, leaseUntil: null, failureReason: 'send_not_ready' }
+      logRecordedAt: Timestamp.fromDate(NOW),
+      send: { phase: 'SENT_SAVED', attempts: 1, leaseToken: null, leaseUntil: null }
     });
     expect(s.lockIds()).toEqual([]);
     expect(s.postThreadMessage).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         channelId: 'C0000001',
         threadTs: '1700000000.000100',
-        text: '<@U0000002> <@U0000001> 送信の機能は準備中です。この依頼は送られていません。'
+        text: '<@U0000002> <@U0000001> 請求書を送信しました。'
       })
     );
   });
@@ -64,7 +66,7 @@ describe('the send task for an approved request (only the skeleton: nothing is s
     expect(s.lockIds().sort()).toEqual(['file_id-VS26-1031-01_CLS-pdf', 'key_26-1031-1_cls']);
   });
 
-  test('reads the history and checks Drive, but writes no file_states and reads no customers', async () => {
+  test('reads the history and checks Drive, writes no customers, and records sent file_states on success (and none when stopped)', async () => {
     const s = setup(undefined, { extraDocs: { 'file_states/file-1': { fileId: 'file-1' } } });
 
     await s.service.handleSend(REQUEST_ID);
@@ -77,6 +79,13 @@ describe('the send task for an approved request (only the skeleton: nothing is s
       expect.objectContaining({ collection: 'file_states', field: 'invoiceKey', op: 'in' })
     ]);
     expect(s.checkFiles).toHaveBeenCalledTimes(2);
+    expect(s.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toMatchObject({ lastSendStatus: 'SENT' });
+
+    const stopped = setup(undefined, {
+      checkFiles: async () => [{ fileId: 'id-VS26-1031-01_CLS-pdf', problem: 'trashed' }]
+    });
+    await stopped.service.handleSend(REQUEST_ID);
+    expect([...stopped.docs.keys()].some(path => path.startsWith('file_states/'))).toBe(false);
   });
 });
 
@@ -106,9 +115,8 @@ describe('the addresses are checked against the allowlist', () => {
       processingRequest({ customer: customer(['CLS@Example.com', 'cls@example.com'], ['cc@EXAMPLE.com']) })
     );
 
-    await s.service.handleSend(REQUEST_ID);
-
-    expect(s.docs.get(PATH)).toMatchObject({ send: { failureReason: 'send_not_ready' } });
+    expect(await s.service.handleSend(REQUEST_ID)).toBe('sent');
+    expect(s.docs.get(PATH)).toMatchObject({ status: 'SENT' });
   });
 
   test('lets any address through when there is no limit (prod), but still needs one', async () => {
@@ -117,11 +125,11 @@ describe('the addresses are checked against the allowlist', () => {
     });
     const none = setup(processingRequest({ customer: customer([]) }), { recipients: { kind: 'unrestricted' } });
 
-    await free.service.handleSend(REQUEST_ID);
-    await none.service.handleSend(REQUEST_ID);
+    expect(await free.service.handleSend(REQUEST_ID)).toBe('sent');
+    expect(await none.service.handleSend(REQUEST_ID)).toBe('failed');
 
-    expect(free.docs.get(PATH)).toMatchObject({ send: { failureReason: 'send_not_ready' } });
-    expect(none.docs.get(PATH)).toMatchObject({ send: { failureReason: 'recipient_not_allowed' } });
+    expect(free.docs.get(PATH)).toMatchObject({ status: 'SENT' });
+    expect(none.docs.get(PATH)).toMatchObject({ status: 'FAILED', send: { failureReason: 'recipient_not_allowed' } });
   });
 });
 
@@ -139,9 +147,8 @@ describe('the approver is checked again (D3)', () => {
   test('accepts anyone when the approvers are not limited', async () => {
     const s = setup(undefined, { approvers: { kind: 'anyone' } });
 
-    await s.service.handleSend(REQUEST_ID);
-
-    expect(s.docs.get(PATH)).toMatchObject({ send: { failureReason: 'send_not_ready' } });
+    expect(await s.service.handleSend(REQUEST_ID)).toBe('sent');
+    expect(s.docs.get(PATH)).toMatchObject({ status: 'SENT' });
   });
 
   test('stops when nobody is recorded as the approver', async () => {
@@ -162,8 +169,8 @@ describe('severity of the logs (an ERROR sounds the alarm)', () => {
     return s.logged().find(entry => entry.message === message)?.severity;
   };
 
-  test('send_not_ready is INFO', async () => {
-    expect(await severityOf(setup(), 'send.not_ready')).toBe('INFO');
+  test('send.sent is INFO', async () => {
+    expect(await severityOf(setup(), 'send.sent')).toBe('INFO');
   });
 
   test('a recipient that is not allowed is WARNING', async () => {
@@ -189,8 +196,14 @@ describe('severity of the logs (an ERROR sounds the alarm)', () => {
 });
 
 describe('the 45 minutes after the approval', () => {
+  test('after 44 minutes 59 seconds the request succeeds with SENT', async () => {
+    const s = setup(undefined, { now: new Date(STARTED.getTime() + 45 * 60_000 - 1000) });
+
+    expect(await s.service.handleSend(REQUEST_ID)).toBe('sent');
+    expect(s.docs.get(PATH)).toMatchObject({ status: 'SENT' });
+  });
+
   test.each([
-    ['44 minutes 59 seconds', 45 * 60_000 - 1000, 'send_not_ready'],
     ['45 minutes', 45 * 60_000, 'stale_request'],
     ['one hour', 60 * 60_000, 'stale_request']
   ])('after %s the reason is %s', async (_name, elapsed, reason) => {
@@ -254,7 +267,7 @@ describe('the lease (the exclusion of one run)', () => {
     at = new Date(NOW.getTime() + 329_999);
     expect(await s.service.handleSend(REQUEST_ID)).toBe('busy');
     at = new Date(NOW.getTime() + 330_000);
-    expect(await s.service.handleSend(REQUEST_ID)).toBe('failed');
+    expect(await s.service.handleSend(REQUEST_ID)).toBe('sent');
 
     expect(s.docs.get(PATH)).toMatchObject({ send: { attempts: 2 } });
   });
@@ -293,6 +306,7 @@ describe('the lease (the exclusion of one run)', () => {
 
   test('answers retryable_error, and does not notify, when the lease was lost before FAILED could be saved', async () => {
     const s = setup(undefined, {
+      gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) },
       wrap: store => ({ ...store, failAndUnlock: async () => 'lease_lost' })
     });
 
@@ -318,7 +332,13 @@ describe('a transient failure and the limit of 4 runs', () => {
     };
 
   test.each([1, 2, 3])('answers retryable_error and releases its lease on run %s', async attempts => {
-    const s = setup(processingRequest({ send: sendState({ attempts: attempts - 1 }) }), { wrap: failing(1) });
+    const s = setup(
+      processingRequest({
+        customer: { ...processingRequest().customer, toEmails: ['stranger@example.com'] },
+        send: sendState({ attempts: attempts - 1 })
+      }),
+      { wrap: failing(1) }
+    );
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('retryable_error');
 
@@ -371,13 +391,16 @@ describe('a transient failure and the limit of 4 runs', () => {
   });
 
   test('gives up quietly on the release, and still answers retryable_error, when the lease cannot be released', async () => {
-    const s = setup(undefined, {
-      wrap: store => ({
-        ...store,
-        failAndUnlock: async () => Promise.reject(new Error('Firestore operation timeout')),
-        release: async () => Promise.reject(new Error('Firestore operation timeout'))
-      })
-    });
+    const s = setup(
+      processingRequest({ customer: { ...processingRequest().customer, toEmails: ['stranger@example.com'] } }),
+      {
+        wrap: store => ({
+          ...store,
+          failAndUnlock: async () => Promise.reject(new Error('Firestore operation timeout')),
+          release: async () => Promise.reject(new Error('Firestore operation timeout'))
+        })
+      }
+    );
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('retryable_error');
     expect(s.logged()).toContainEqual(expect.objectContaining({ message: 'send.release_failed', severity: 'WARNING' }));
@@ -394,6 +417,7 @@ describe('after FAILED is saved, a failure to tell (the retry only posts and sav
   test('keeps FAILED when the post fails, and the retry only posts and saves notifiedAt', async () => {
     let posts = 0;
     const s = setup(undefined, {
+      gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) },
       post: async () => {
         if (++posts === 1) throw new Error('Slack is down');
       }
@@ -411,12 +435,13 @@ describe('after FAILED is saved, a failure to tell (the retry only posts and sav
       updatedAt: Timestamp.fromDate(NOW)
     });
     expect(s.postThreadMessage).toHaveBeenCalledTimes(2);
-    expect(s.postThreadMessage.mock.calls[1]?.[0].text).toContain('準備中');
+    expect(s.postThreadMessage.mock.calls[1]?.[0].text).toContain('拒否');
   });
 
   test('posts the notice again, together with notifiedAt, when only notifiedAt could not be saved (the post is done twice)', async () => {
     let saves = 0;
     const s = setup(undefined, {
+      gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) },
       wrap: store => ({
         ...store,
         markNotified: async id => {
@@ -524,20 +549,6 @@ describe('a request that the task has nothing to do with', () => {
     expect(s.logged()).toContainEqual(expect.objectContaining({ message: 'send.invalid_request', severity: 'ERROR' }));
     expect(s.postThreadMessage).not.toHaveBeenCalled();
   });
-
-  test('ends with an ERROR and releases the lease for a phase that this slice does not run', async () => {
-    const s = setup(processingRequest({ send: sendState({ phase: 'SENDING', attempts: 1 }) }));
-
-    expect(await s.service.handleSend(REQUEST_ID)).toBe('abandoned');
-
-    expect(s.docs.get(PATH)).toMatchObject({
-      status: 'PROCESSING',
-      send: { phase: 'SENDING', leaseToken: null, attempts: 2 }
-    });
-    expect(s.logged()).toContainEqual(
-      expect.objectContaining({ message: 'send.unsupported_phase', severity: 'ERROR' })
-    );
-  });
 });
 
 describe('the transaction may be called twice by Firestore', () => {
@@ -596,13 +607,15 @@ describe('what is written to the logs (NFR-06)', () => {
   });
 
   test('shows the number of the run, and the reason, as fixed fields', async () => {
-    const s = setup(processingRequest({ send: sendState({ attempts: 1 }) }));
+    const s = setup(processingRequest({ send: sendState({ attempts: 1 }) }), {
+      gmail: { sendDraft: async () => Promise.reject(new GmailError('failed', 403)) }
+    });
 
     await s.service.handleSend(REQUEST_ID);
 
     expect(s.logged()).toContainEqual(
       expect.objectContaining({
-        message: 'send.not_ready',
+        message: 'send.gmail_rejected',
         request_id: REQUEST_ID,
         retry_count: 2,
         outcome: 'terminal_failed'
