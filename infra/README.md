@@ -960,7 +960,7 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 
 - 実行中の 1 件は止まらない。Cloud Run のログで、その依頼が終わったかを確かめる。
 - 待っているタスクは、消えずに残る。
-- 手で止めたら、**すぐ Terraform に同じ状態を反映する。** `infra/modules/gcp-app/main.tf` の `google_cloud_tasks_queue.send` に `desired_state = "PAUSED"` を足す infra の PR を出し、8-(c) の手順で適用する。反映するまでは、ほかの適用が、黙って再開させる見込みである（実機では未確認）。
+- 手で止めたら、**すぐ Terraform に同じ状態を反映する。** `infra/modules/gcp-app/main.tf` の `google_cloud_tasks_queue.send` の `desired_state` を `"PAUSED"` に書き換える infra の PR を出し、8-(c) の手順で適用する。**手での停止・再開は、`plan` に差分として出ない**（2026-12-26 に `dev` で確かめた。手で止めた後の `plan` も、前に適用した値からの変更だけを出した）。今の状態は `plan` でなく、必ず上の `describe` で確かめる。反映しないと、止まっていることが Terraform からは分からないまま残る。
 - `desired_state = "PAUSED"` を入れる PR では、`infra/modules/gcp-app/tests/module.tftest.hcl` の `dev_send_queue` の検査（`PAUSED` でないこと）が落ちる。**同じ PR で、その検査の `!= "PAUSED"` を `== "PAUSED"` に変える（消さない）。**④で `RUNNING` に戻す PR で、`!=` に戻す。
 - 止めている間は、タスクが実行されず、失敗も起きないので、失敗の警告は鳴らない。
 - **承認ボタンは、送信のキューを止めても押せる。**押されると、`PROCESSING` の依頼とタスクが増える。承認も止めたいときは、今のキュー（`Q=vivastack-invoice-dev-app`、`google_cloud_tasks_queue.app`）も、同じ方法（`pause`・Terraform への反映・④の再開）で止める。プレビューも止まる。
@@ -977,8 +977,19 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 
 1. Firestore の `file_states`（`file_states/{driveFileId}` の独立したコレクション。`approval_requests` の項目ではない）で、`shareStatus` が `REVOKE_FAILED` の文書と、止めたい送信の `PUBLIC` の文書を探す。止めたい依頼が `approval_requests` に残っていれば、`send.files`（`{ fileId, wasPublic }`）と `send.revokeFailedFileIds` も確かめる。
 2. 対象のファイルについて、Drive API の `permissions.list`（`pageSize=100`、`nextPageToken` がある間はページ送りして全件読む）で `type=anyone` の権限を探し、`type=anyone` だけを `permissions.delete` で消して、削除後にもう一度 `permissions.list`（同じく全ページ）を呼んで `anyone` がなくなっていることを確かめる。ただし、`send.files` で `wasPublic` が `true` のファイル（以前の送信で `PUBLIC` だったもの、人が共有したもの、親フォルダから継承したもの）は消さずに残す。
-3. Drive の請求書のフォルダ全体（`旧版` フォルダを含む）で、`type=anyone` の権限が残っていないかを総点検する。人が共有したものも含めて、持ち主に確かめてから解除する。
-4. 最後に `file_states/{driveFileId}` の `shareStatus`（および `revokedAt`）を実際の Drive の状態に合わせる（解除したものは `REVOKED`・`revokedAt`、解除できなかったものは `REVOKE_FAILED`。`lastSentAt` などの送信履歴の項目は変えない。一度も送信されておらず公開も残っていないファイルには文書を作らない。未送信ファイルの文書を `REVOKE_FAILED` で新規作成するときは、`FileStateSchema` の必須 10 項目 `fileId`・`fileName`・`invoiceKey`・`lastSentAt: null`・`lastSendStatus: null`・`lastSentSha256: null`・`shareStatus: 'REVOKE_FAILED'`・`shareExpiresAt: null`・`revokedAt: null`・`lastRequestId: null` をすべて揃える）。
+3. Drive の請求書のフォルダ全体（`旧版` フォルダを含む）を総点検する。
+   - **先に、フォルダそのものに `type=anyone` の権限がないかを見る。あれば、消す前に、`file_states` が `PUBLIC` のファイルを控える。**フォルダの共有を戻すと、中のファイルの公開も消え、取引先に送ったリンクが切れる（2026-12-26 に `dev` で確かめた。システムが 1 件ずつ公開したファイルも消えた）。`file_states` と `send_logs` は `PUBLIC` のまま残り、知らせも出ない。漏えいを止めるのが先なので、控えたら、共有を戻すのを待たない。
+   - 次に、ファイルに `type=anyone` の権限が残っていないかを見る。人が共有したものも含めて、持ち主に確かめてから解除する。
+   - ふだんから、請求書のフォルダも、中のファイルも、手で「リンクを知っている全員」に共有しない。
+4. 最後に `file_states/{driveFileId}` の `shareStatus`（および `revokedAt`）を実際の Drive の状態に合わせる（解除したものは `REVOKED`・`revokedAt`、解除できなかったものは `REVOKE_FAILED`。`lastSentAt` などの送信履歴の項目は変えない。一度も送信されておらず公開も残っていないファイルには文書を作らない。未送信ファイルの文書を `REVOKE_FAILED` で新規作成するときは、`FileStateSchema` の必須 10 項目 `fileId`・`fileName`・`invoiceKey`・`lastSentAt: null`・`lastSendStatus: null`・`lastSentSha256: null`・`shareStatus: 'REVOKE_FAILED'`・`shareExpiresAt: null`・`revokedAt: null`・`lastRequestId: null` をすべて揃える）。**3 でフォルダの共有を戻したために公開が消えただけのファイルは、5 で決めるまで変えない。**
+5. 3 でフォルダの共有を戻したときだけ：切れたリンクを直す。4 が終わってから、[承認] 1 件ずつ、次を**すべて**満たすファイルだけを「リンクを知っている全員・閲覧者」に共有し直す（同じリンクがまた開ける）。1 つでも分からなければ、共有し直さない。
+   - 3 で控えたファイルで、`permissions.list` に `anyone` がない。
+   - 2・3 で、意図して解除したものではない（4 の後の `file_states` が `PUBLIC` のままである）。
+   - 止めたい依頼（誤送付や漏えいの疑いがある送信）のファイルではない。
+   - 期限（`shareExpiresAt`）を過ぎていない。
+   - 送信を頼んだ人に、公開を続けてよいことを確かめた。
+
+   共有し直さないファイルは、4 と同じく `file_states` を `REVOKED`・`revokedAt` に合わせる。
 
 **④ 再開の確認（最後の項目）。**
 
@@ -995,7 +1006,7 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 4. `gcloud tasks queues describe`（①の 2 行目）が `RUNNING` を返すこと（今のキューも止めたときは、両方）。止めたままにしない。
 5. 再開しても、`send.startedAt` から 45 分を過ぎた依頼は、送られずに `FAILED` になる（スライス 5 以降）。
 
-`dev` で、止める → 再開を 1 回試す（Phase 5 のスライス 12）。
+`dev` で、止める → 再開を 1 回試した（2026-12-26。Phase 5 のスライス 12）。止めている間に承認された依頼は `PROCESSING` のまま待ち、再開の適用から約 15 秒で送信された。
 
 ## 12. 途中で止まった送信の片付け
 
@@ -1131,9 +1142,9 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 2. `send.phase` が `PUBLISHING`・`SENDING`・`ROLLING_BACK` で `send.files` があるときは、公開したファイルの共有を戻す。**ただし、`send.phase === 'SENDING'`・`send.outcomeUnclear === true`・`send.sendAttemptedAt` が入っている・`send.failureReason` が `draft_missing`・`send_unconfirmed` の場合は、送信元の Gmail の「送信済み」で未送信を確認できるまで共有を解除しない**（すでに送信済みなら、相手がリンクを開くため）。
    - 対象は `send.files` のうち `wasPublic` が `false` のファイルだけである。**`wasPublic` が `true` のファイル（以前の送信で `PUBLIC` だったもの、人が共有したもの、親フォルダから継承したもの）は消さずに残す。**
    - 対象ファイルごとに Drive API の `permissions.list`（`pageSize=100`、`nextPageToken` がある間はページ送りして全件読む）で `type=anyone` の権限 ID を調べ、`type=anyone` だけを `permissions.delete` で消して、削除後にもう一度 `permissions.list`（同じく全ページ）を呼んで `anyone` がないことを確かめる。
-   - あわせて、Drive の請求書のフォルダ全体（`旧版` フォルダを含む）に意図しない `anyone` が残っていないかを総点検する。
+   - あわせて、Drive の請求書のフォルダ全体（`旧版` フォルダを含む）に意図しない `anyone` が残っていないかを総点検する。**フォルダそのものに `anyone` があれば、消す前に、11 の③の 3 を読む**（消すと、送信済みの請求書のリンクも切れる）。
    - 最後に `file_states/{driveFileId}` の `shareStatus`（および `revokedAt`）を実際の Drive の状態に合わせる（`send.revokeFailedFileIds` にあったものなどを解除できたら `REVOKED`・`revokedAt`、解除できなければ `REVOKE_FAILED`。`lastSentAt` などの送信履歴の項目は変えない。一度も送信されておらず公開も残っていないファイルには文書を作らない。未送信ファイルの文書を `REVOKE_FAILED` で新規作成するときは、`FileStateSchema` の必須 10 項目 `fileId`・`fileName`・`invoiceKey`・`lastSentAt: null`・`lastSendStatus: null`・`lastSentSha256: null`・`shareStatus: 'REVOKE_FAILED'`・`shareExpiresAt: null`・`revokedAt: null`・`lastRequestId: null` をすべて揃える）。なお、手動で共有解除に失敗したまま手順 3 へ進み、かつ送信のタスクがキューに残っている場合、`approval_requests` の `send.revokeFailedFileIds` を更新していないと、残タスクが `send_logs` を書く際に `PRIVATE` として記録し得るため、必要に応じて `send.revokeFailedFileIds`（または `send_logs` の行）も合わせる。
-3. 依頼を `FAILED` にし、その依頼が持つロックを消す。**1 つのトランザクションで行う。** ロックを確かめてから消すまでの間に、別の依頼が引き継ぐ（終わった依頼のロックは引き継げる）ことがあるため、Console で 1 件ずつ消さない。次を実行すると、トランザクションの中で、依頼が `PROCESSING` で `send.phase` が `CHECKING`・`DRAFTED`・`PUBLISHING`・`SENDING`・`ROLLING_BACK` のどれか（`SENT_SAVED` および `send.sentAt` / `send.gmailMessageId` 設定済みは拒否）で、排他が切れていて、`send.startedAt` から 45 分以上たっている（`SKIP_AGE_CHECK=1` のときだけ、この 45 分は確かめない）こと、および `SENDING`・`outcomeUnclear: true`・`send.sendAttemptedAt` 設定済み・`draft_missing`・`send_unconfirmed` では `ALLOW_UNCLEAR_SEND=1`（または `ALLOW_DRAFT_MISSING=1`）が明示されていることと、各ロックの持ち主がその依頼であることを確かめ、そうでなければ何も書かずに例外で止まる。ほかの依頼のロックは消さない。実行するには、`gcloud auth application-default login` の済んだ手元の環境が要る。
+3. 依頼を `FAILED` にし、その依頼が持つロックを消す。**1 つのトランザクションで行う。** ロックを確かめてから消すまでの間に、別の依頼が引き継ぐ（終わった依頼のロックは引き継げる）ことがあるため、Console で 1 件ずつ消さない。次を実行すると、トランザクションの中で、依頼が `PROCESSING` で `send.phase` が `CHECKING`・`DRAFTED`・`PUBLISHING`・`SENDING`・`ROLLING_BACK` のどれか（`SENT_SAVED` および `send.sentAt` / `send.gmailMessageId` 設定済みは拒否）で、排他が切れていて、`send.startedAt` から 45 分以上たっている（`SKIP_AGE_CHECK=1` のときだけ、この 45 分は確かめない）こと、および `SENDING`・`outcomeUnclear: true`・`send.sendAttemptedAt` 設定済み・`draft_missing`・`send_unconfirmed` では `ALLOW_UNCLEAR_SEND=1`（または `ALLOW_DRAFT_MISSING=1`）が明示されていることと、各ロックの持ち主がその依頼であることを確かめ、そうでなければ何も書かずに例外で止まる。ほかの依頼のロックは消さない。実行するには、`gcloud auth application-default login` の済んだ手元の環境が要る。**条件に合わずに断られたら、2 分ほど待ってからやり直す。**2026-12-26 に `dev` で、断られた直後にもう一度実行すると、約 90 秒待った後に何も書かずに終わった（断られた実行のトランザクションが、ロックを持ったまま終わったためと考えられる。原因は確かめていない）。その後の実行はすぐに成功した。`FAILED; released …` と出なければ、書かれていない。
 
    ```bash
    cd app && REQ=<依頼の ID> node --input-type=module <<'EOF'
