@@ -33,13 +33,13 @@ describe('the history is read again before Drive (TC-FR-08-10)', () => {
 
     expect(result).toBe('failed');
     expect(s.docs.get(PATH)).toMatchObject({ status: 'FAILED', send: { failureReason: 'send_not_ready' } });
-    expect(s.checkFiles).toHaveBeenCalledExactlyOnceWith(
-      [
-        { fileId: 'id-VS26-1031-01_CLS-pdf', fileName: 'VS26-1031-01_CLS.pdf', sha256: 'a'.repeat(64) },
-        { fileId: 'id-VS26-1031-02_CLS-pdf', fileName: 'VS26-1031-02_CLS.pdf', sha256: 'a'.repeat(64) }
-      ],
-      REQUEST_ID
-    );
+    const expectedTargets = [
+      { fileId: 'id-VS26-1031-01_CLS-pdf', fileName: 'VS26-1031-01_CLS.pdf', sha256: 'a'.repeat(64) },
+      { fileId: 'id-VS26-1031-02_CLS-pdf', fileName: 'VS26-1031-02_CLS.pdf', sha256: 'a'.repeat(64) }
+    ];
+    expect(s.checkFiles).toHaveBeenCalledTimes(2);
+    expect(s.checkFiles).toHaveBeenNthCalledWith(1, expectedTargets, REQUEST_ID);
+    expect(s.checkFiles).toHaveBeenNthCalledWith(2, expectedTargets, REQUEST_ID);
   });
 
   test.each([
@@ -114,7 +114,7 @@ describe('the history is read again before Drive (TC-FR-08-10)', () => {
     await s.service.handleSend(REQUEST_ID);
 
     expect(s.docs.get(PATH)).toMatchObject({ send: { failureReason: 'send_not_ready' } });
-    expect(s.checkFiles).toHaveBeenCalledOnce();
+    expect(s.checkFiles).toHaveBeenCalledTimes(2);
   });
 
   test('lets a history that does not fit the contract out for a retry, and releases the lease', async () => {
@@ -235,13 +235,13 @@ describe('the files in Drive are checked again (TC-FR-08-07・09)', () => {
       vi.useRealTimers();
     });
 
-    /** 照合が終わらないまま、全体の上限（180 秒）を過ぎるまで時間を進める。上限の直前までは、結果が出ないことも確かめる。 */
+    /** 照合が終わらないまま、全体の上限（165 秒）を過ぎるまで時間を進める。上限の直前までは、結果が出ないことも確かめる。 */
     async function runUntilLimit(s: ReturnType<typeof setup>) {
       vi.useFakeTimers({ now: NOW });
       const settled = vi.fn();
       const result = s.service.handleSend(REQUEST_ID);
       void result.then(settled);
-      await vi.advanceTimersByTimeAsync(179_999);
+      await vi.advanceTimersByTimeAsync(164_999);
       expect(s.checkFiles).toHaveBeenCalledOnce();
       expect(settled).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
@@ -275,7 +275,7 @@ describe('the files in Drive are checked again (TC-FR-08-07・09)', () => {
       expect(s.docs.get(PATH)).toMatchObject({
         status: 'FAILED',
         send: { failureReason: 'retries_exhausted', leaseToken: null },
-        notifiedAt: Timestamp.fromMillis(NOW.getTime() + 180_000)
+        notifiedAt: Timestamp.fromMillis(NOW.getTime() + 165_000)
       });
       expect(s.lockIds()).toEqual([]);
       expect(s.postThreadMessage).toHaveBeenCalledOnce();

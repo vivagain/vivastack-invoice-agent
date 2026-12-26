@@ -897,3 +897,84 @@ Gmail の下書きを作り、消して終える（`CHECKING` → `DRAFTED` → 
 - R2-2：`draft_missing` の保存そのものが失敗したときは読み違えが残ることを、`deleteDraft` のコメントに書いた。
 - R2-6：`draftCreateAttempts` は、確実に作られていない失敗（400・403・429）でも多めに数えることを、計画に書いた。
 - スライス 10 への引き継ぎ：送信に成功したときも、`draftCreateAttempts` が ID の数より多ければ、残った下書きの可能性を知らせる（今は `FAILED`・`SEND_UNKNOWN` のときだけ。R2-3）。
+
+## スライス 9（2026-12-26、ブランチ `feat/phase-5-s9`）
+
+### 概要
+
+Drive の公開（`PUBLISHING`）・2 回目の照合（`driveFileChecker`）・「戻す順番」の共有解除を実装した（Task 15）。送信はまだ行わない（スライス 10）ため、2 回目の照合を通ったら下書きと公開を戻し、理由 `send_not_ready` で `FAILED` にして終える。
+
+- **事前整理（スライス 8 レビュー R1-5・R1-17）**：公開処理を足す前に `send-service.ts` から `runClaimed` の実行状態（`RunState`）と進行処理を `send-runner.ts` へ動きを変えずに分離し、`notifyEnding`・`recordEnding` の戻り値を `Promise<boolean>` に、`buildMail` の戻り値を `MailContent | undefined` に整理した。
+- **`drive-share-contract.ts`・`drive-share.ts`**：`drive` スコープで `listAnyone`・`publish`（`type: 'anyone'`・`role: 'reader'`・`allowFileDiscovery: false`）・`unpublish` を実装した。1 ファイルの権限操作は直列、自動の再試行は無効（`retry: false`）、1 回の呼び出しの上限は 15 秒。解除の成功は `permissions.list` が成功し `anyone` がないことで判定する（404 だけでは成功にしない）。403 のうち利用の制限（`sharingRateLimitExceeded` など）以外は `forbidden`（再試行しても解除できない失敗）に分類する。Drive の操作が `permissions.list`・`create`・`delete` のみであることをテストで固定し、エラーにファイル ID・URL・トークンを残さない（NFR-06）。
+- **公開・2 回目の照合・戻す順番**：
+  - 最初の公開の前に 1 回だけ `wasPublic` 表に従って `send.files`（`{ fileId, wasPublic }`）と `phase: 'PUBLISHING'` を保存し、再試行では保存済みの `wasPublic` を使う（Drive を見直して上書きしない）。親フォルダから継承した `anyone` も「あり」に含める。`file_states` がなし/`PRIVATE` で Drive に `anyone` があるファイルは `wasPublic: true` として残し、WARNING ログ `send.unexpected_public_share` とスレッドへの注意喚起を出す。
+  - `PUBLISHING` を `unsupported_phase` から外し、再開時は承認者・宛先・履歴・1 回目の照合をやり直してから保存済みの `wasPublic` で公開を冪等に実行し、公開後に 2 回目の照合（`checkDriveFiles`）を行う。
+  - `rollback()` の下書き削除の後ろに、`wasPublic: false` のファイルだけの共有解除を足した。削除で 404（前の記録なし）になった場合は `SEND_UNKNOWN` とし、共有を解除しない。`auth_expired`（401）で下書きを消せないときは、共有の解除を続けて行う。
+  - 解除に失敗（403 `forbidden` または 7 回目の上限）したファイルは `file_states` を `REVOKE_FAILED` にし（送信履歴の項目は変えない。未送信のファイルは履歴を `null` で作成）、`send.revokeFailedFileIds` を保存して重大な警告（`🚨` とファイル名）をスレッドに出し ERROR ログ `send.revoke_failed` を残す。以前 `REVOKE_FAILED` だったファイル（`wasPublic: false`）の解除に成功したときは `REVOKED`・`revokedAt` に戻す。
+  - `send_logs` の `share_status` も、公開に進んで戻した依頼では、解除に失敗したものを `REVOKE_FAILED`、以前からの公開が残るもの（`wasPublic: true`）を `PUBLIC`、それ以外を `PRIVATE` として記録する。
+- **時間の配分**：1 ファイルの解除（`list` → `delete` → `list` の直列 3 回 × 15 秒 + Firestore 3 回 6 秒 + 余裕 4 秒）に合わせて `OUTWARD_RESERVE_MS` を 55 秒、`RECONCILE_LIMIT_MS` を 165 秒に改め、2 回目の照合の上限も戻す余裕を残した時間に制限した。
+- **手順書（`infra/README.md`）**：11（緊急停止の③）と 12（途中で止まった送信の片付け）に公開が絡む手順（対象ファイルの `permissions.list` で `type=anyone` だけを消し同じ呼び出しで確認、`wasPublic: true` は残す、請求書フォルダ全体の `anyone` 総点検、`file_states` を実際の状態に合わせる）を実装した項目名で追記し、スクリプトの許す `send.phase` に `PUBLISHING` を広げた。
+
+### タスク一覧
+
+| # | タスク | 状態 | チェックポイント（tree） |
+|---|---|---|---|
+| 15 | 公開・2 回目の照合・戻す | 完了 | `ab931c008563f8f98767874341e636932848c767`（親セッションで記録） |
+
+### TDD の記録
+
+**事前整理（R1-5・R1-17）**：`send-runner.ts` 分割・`notifyEnding`/`recordEnding`/`buildMail` の型整理後に `cd app && pnpm lint && pnpm typecheck && pnpm vitest run tests/services/send-flow.test.ts tests/services/send-reconcile.test.ts tests/services/send-draft.test.ts tests/services/send-draft-recovery.test.ts tests/services/decision-approve-flow.test.ts` を実行し、5 ファイル 206 件すべて通過。
+
+**RED（テスト先行）→ GREEN の記録：**
+
+| 対象 | RED コマンドと失敗要約 | GREEN 結果 |
+|---|---|---|
+| `drive-share`・実ライブラリ | `cd app && pnpm vitest run tests/services/drive-share.test.ts tests/services/drive-share-library.test.ts`：`Cannot find module '../../src/services/drive-share.ts'` で 2 ファイル失敗 | `drive-share-contract.ts`・`drive-share.ts` 実装後に 2 ファイル 29 件通過 |
+| `send-store`・`send-log` | `cd app && pnpm vitest run tests/services/send-store.test.ts tests/services/send-log.test.ts`：`send-log` 1 件失敗（`PUBLISHING` 後の `share_status`）、`send-store` 4 件失敗（`files`/`revokeFailedFileIds` 既定値、`REVOKE_FAILED`・`REVOKED` の `file_states` 更新） | `firestore.ts`・`decision-store.ts`・`send-store.ts`・`send-log.ts` 実装後に通過（`firestore.test.ts` の `SendStateSchema` 厳密一致 1 件を更新し、4 ファイル 172 件通過） |
+| `send-runner`・`send-service` | `cd app && pnpm vitest run tests/services/send-share.test.ts`：22 件中 20 件失敗（`listAnyone`・`publish`・`unpublish`・2 回目の照合が未実装のため `order` 不一致・`wasPublic` 未保存・`PUBLISHING` が `unsupported_phase` など） | `send-runner.ts`・`send-service.ts`・`index.ts` 実装および既存テスト（2 回目の照合・時間の配分）更新後に `send-share.test.ts` 22 件・`send-draft.test.ts` 59 件通過 |
+
+### 検証
+
+| 項目 | 結果 |
+|---|---|
+| `cd app && pnpm check` | 合格（biome ci 118 ファイル 0 件・tsc 0 件・vitest 57 ファイル 1,697 件すべて通過。全体行カバレッジ 95.89%、分岐 93.97%。`drive-share-contract.ts` 行 100%、`drive-share.ts` 行 97.4%、`send-runner.ts` 行 97.98%、`send-service.ts` 行 96.87%、`send-store.ts` 行 100%、`send-log.ts` 行 100%） |
+| `cd app && pnpm vitest run tests/services tests/handlers tests/utils tests/config` | 合格（39 ファイル・1,269 件すべて通過） |
+| `markdownlint-cli2 "**/*.md" "#**/node_modules"` | 0 件（427 ファイル） |
+| `yamllint .` | エラー 0 件（変更していない `.yamllint`・`app/pnpm-workspace.yaml` の既存警告 `document-start` 2 件のみ） |
+
+### 本番コードの大きさ
+
+`slices.md` の計測方法（`git diff --numstat HEAD` + 未追跡本番ファイル `git ls-files --others`、テスト・文書を除く）：
+
+- 更新 6 ファイル（`app/src/index.ts` +2/-0、`decision-store.ts` +3/-1、`firestore.ts` +15/-3、`send-log.ts` +20/-3、`send-service.ts` +69/-430、`send-store.ts` +66/-4）：追加 175 行・削除 441 行
+- 新規 3 ファイル（`drive-share-contract.ts` 63、`drive-share.ts` 225、`send-runner.ts` 659）：追加 947 行
+- 合計：**9 ファイル・追加 1,122 行・削除 441 行（純増 +681 行）**。`send-service.ts` から `send-runner.ts` への既存コードの移動（-430 行分）を除いた純増は +681 行。
+
+### 計画からの逸脱
+
+- Files to Change に `app/src/services/drive-share-contract.ts`（import 境界を保つための契約分離）と `app/src/services/send-runner.ts`（スライス 8 R1-5 引き継ぎの `runClaimed` 分割）、`app/src/services/decision-store.ts`・`app/src/services/send-log.ts`（新しい `send` 項目への対応）を追加・更新した。
+- 時間の配分（`OUTWARD_RESERVE_MS` 40 秒 → 55 秒、`RECONCILE_LIMIT_MS` 180 秒 → 165 秒）を公開・解除の直列 3 回分を含めて見直し、偽タイマーのテストを更新した。
+- 本番コードの追加行数は GATE 1 目安（移動分込み追加 900 行以内・純増 600 行前後）に対して追加 1,122 行・純増 +681 行となった（`send-runner.ts` への分割移動・JSDoc・`drive-share` の実ライブラリ境界と 403/7 回目 `REVOKE_FAILED`・`file_states` 更新をすべて含めたため）。
+
+### 次のスライスへの引き継ぎ
+
+- スライス 10（送信）：`SENDING`・`SENT_SAVED` の実装、`drafts.get`・`drafts.send`、成功時の `file_states`・ロック解除・完了通知（`draft_unconfirmed` 含む）・`send_logs`（`APPROVED_SENT`）の記録、中止後のプレビュー表示更新、`infra/README.md` 12 への `SENDING`・`SENT_SAVED` 追記。
+- **`SEND_UNKNOWN` 時の `file_states` 更新（R1-3）**：公開に進んだ後（`send.files !== null`）に `draft_missing` 等で `SEND_UNKNOWN` となった場合、Drive の共有は維持され `send_logs` にも `PUBLIC` として記録されるため、スライス 10 で `file_states` を更新する際に `shareStatus: 'PUBLIC'`・`shareExpiresAt`（および送信履歴項目）をどう記録するか（公開前の `SEND_UNKNOWN` との区別を含む）を確定して実装する。
+- **多数ファイル時の `LeaseLostError` 制約（R1-5）**：`publishFiles` は公開前の `listAnyone`・`unexpectedPublic` 通知を直列に行うため、極端にファイル数が多く 330 秒の排他期限・処理期限（240 秒）を超える場合は `LeaseLostError` で 503 再試行となり、最終的に 45 分超過（`send.stale_abandoned` ERROR）で検知して手動片付け（`infra/README.md` 12）へ回す前提とする。
+- **スライス 12（`dev` 実機確認・R1-11）**：親フォルダから継承した `anyone` 権限があるファイルに対して `wasPublic: true` として `driveShare.publish` を呼んだときの実挙動を `dev` 実機で確認する。
+
+### レビューの指摘の修正（1 回目）
+
+記録は `docs/PRPs/reviews/phase-5-approval-send-s9-review.md`。R1-1〜R1-10 を修正した（R1-11 は判断どおり直さず、上の引き継ぎに記載）。
+
+- **RED → GREEN の記録**：振る舞いが変わる R1-1・R1-2・R1-3・R1-5・R1-6・R1-8・R1-9（および R1-10）について、先にテストを書き `cd app && pnpm vitest run tests/services/drive-share.test.ts tests/services/send-store.test.ts tests/services/send-log.test.ts tests/services/send-share.test.ts` で 4 ファイル 17 件が意図どおり失敗することを確かめた（RED）。実装修正後、`drive-share-library.test.ts`・`send-draft.test.ts`・`send-draft-recovery.test.ts` を加えた 7 ファイル 191 件すべてが通過した（GREEN）。
+- **R1-1**：`send-runner.ts` の `fail()` で `state.phase`・`state.shareExpiresAt`・`state.draftId`・`state.draftCreateAttempts`・`reason`・`changedFileIds`・`state.files`・`revokeFailedFileIds` を反映した `request` の浅いコピーを `concludeEnding` へ渡すようにした。`send-share.test.ts` に実 `createSendLogWriter`（偽 Sheets クライアント）を接続した結合テスト 3 件を追加。
+- **R1-2**：`send-runner.ts` で `ROLLING_BACK` かつ `send.attempts >= MAX_ROLLBACK_ATTEMPTS`（7 回目）のときは 1 パス目から `finalAttempt = true` で 1 回だけ `rollback` を実行するようにした（一時的失敗が 1 件でもあれば `retries_exhausted` で `fail()`、全件成功なら元の `failureReason` を維持。`state.finalRollbackAttempted` で `giveUp()` からの二重実行も防止）。`send-share.test.ts` にテスト 3 件を追加。
+- **R1-3**：`send-log.ts` の `shareOf` で `entry.status === 'SEND_UNKNOWN'` かつ `request.send?.files` があるとき、公開維持分を `PUBLIC`（`wasPublic: false` は `request.send.shareExpiresAt ?? ''`、`wasPublic: true` は `file.shareExpiresAt ?? ''`）として記録するようにした。`send-runner.ts` の `Ending` に `shareKeptOnUnknown` を足し、`noticeTextOf`・`endingOf`・`fail()` で共有維持・手動解除の案内文を添えるようにした（`send-log.test.ts`・`send-share.test.ts` にテスト追加）。
+- **R1-4**：`infra/README.md` の 11・12 に、`draft_missing` 時の未送信確認前の解除禁止と片付けスクリプトの `ALLOW_DRAFT_MISSING=1` ガード、「上の手順」への誤記修正、`FileStateSchema` 必須 10 項目、11 の③-4 の「文書を作らない」条件、`permissions.list` のページ送り（`pageSize=100`・`nextPageToken`）と削除後の再呼び出し、`send.revokeFailedFileIds` 未更新時の補足を反映した。
+- **R1-5**：`send-runner.ts` の `publishFiles` で、`send.unexpected_public_share` の WARNING ログとスレッド通知を `save({ files: resolved, phase: 'PUBLISHING' })` の前に実行するよう順序を変更し、`send-share.test.ts` に順序テストを追加した。
+- **R1-6**：`drive-share.ts` の `LIMIT_REASONS` に `quotaExceeded` を追加し、403 理由抽出で `response.data` が文字列なら `parseJson` を通し、`errorBodySchema.safeParse` が失敗した場合は `parseJson(parsed.data.message)` へフォールバックするよう変更した（`drive-share.test.ts` にテスト 3 件追加）。
+- **R1-7**：`drive-share-library.test.ts` で `start(responder, timeoutMs = 2_000)` とし、`timeoutMs: 300` はハング検証テストのみに渡すようにし、サーバー停止処理を `stopServer()` ヘルパーへ共通化した。
+- **R1-8**：`drive-share.ts` で `listAnyone`・`publish` の応答 `data` の object/null 検査、`listAnyone` の `nextPageToken` 型検査・循環検出・`timeoutMs` 全体の残時間上限、`publish` の `PERMISSION_ID_PATTERN` 検査を追加した（`drive-share.test.ts` にテスト 5 件追加）。
+- **R1-9**：`firestore.ts` の `DRIVE_FILE_ID_PATTERN` を export し、`send-store.ts` の `failAndUnlock` で `trackedFileIds` を検証（不正時は `FileStateSchemaError`）し、`send.revokeFailedFileIds` に重複除去済みの `revokeFailedIds` を保存するよう直した（`send-store.test.ts` にテスト追加）。
+- **R1-10**：`drive-share.test.ts` に複数 `anyone` 削除で `forbidden` と `failed` が混在したとき `failed` が優先されるテストを追加した。

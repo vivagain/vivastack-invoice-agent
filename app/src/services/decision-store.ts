@@ -206,7 +206,9 @@ export function createDecisionStore(
           draftId: null,
           draftCreateAttempts: 0,
           draftDeleteAttemptedAt: null,
-          draftDeletedAt: null
+          draftDeletedAt: null,
+          files: null,
+          revokeFailedFileIds: []
         },
         updatedAt: now
       });

@@ -115,10 +115,41 @@ const pairKey = (requestId: string, fileId: string): string => `${requestId}\u00
 
 const isHeader = (name: string): name is Header => (SEND_LOG_HEADERS as readonly string[]).includes(name);
 
-/** 以前から公開が残っているファイルだけ、その状態と期限を出す（このスライスでは、公開も解除もしていない）。 */
+/**
+ * `send_logs` の `share_status` と `share_expires_at` を決める。
+ * 公開に進んでいない（`REJECTED`・`send.files` がない）ときはプレビューのときの状態をそのまま使う。
+ * 公開に進んで `SEND_UNKNOWN` になったときは共有を維持するため `PUBLIC`（今回公開した分は `send.shareExpiresAt`、元から公開分は `file.shareExpiresAt`）とする。
+ * 公開に進んで戻した（`FAILED` かつ `send.files` がある）ときは、解除に失敗したものは `REVOKE_FAILED`、
+ * 以前からの公開が残るもの（`wasPublic: true`）は `PUBLIC`、それ以外（この回で解除したもの）は `PRIVATE` とする。
+ */
 function shareOf(
-  file: ApprovalRequest['files'][number]
+  file: ApprovalRequest['files'][number],
+  request: ApprovalRequest,
+  entry: SendLogEntry
 ): Pick<Record<Header, string>, 'share_status' | 'share_expires_at'> {
+  if (
+    (entry.status === 'FAILED' || entry.status === 'SEND_UNKNOWN') &&
+    request.send?.files !== null &&
+    request.send?.files !== undefined
+  ) {
+    const sendFile = request.send.files.find(item => item.fileId === file.fileId);
+    if (entry.status === 'SEND_UNKNOWN') {
+      if (sendFile !== undefined) {
+        return {
+          share_status: 'PUBLIC',
+          share_expires_at: sendFile.wasPublic ? (file.shareExpiresAt ?? '') : (request.send.shareExpiresAt ?? '')
+        };
+      }
+    } else {
+      if (request.send.revokeFailedFileIds.includes(file.fileId)) {
+        return { share_status: 'REVOKE_FAILED', share_expires_at: file.shareExpiresAt ?? '' };
+      }
+      if (sendFile?.wasPublic) {
+        return { share_status: 'PUBLIC', share_expires_at: file.shareExpiresAt ?? '' };
+      }
+      return { share_status: 'PRIVATE', share_expires_at: '' };
+    }
+  }
   const remains = file.shareStatus === 'PUBLIC' || file.shareStatus === 'REVOKE_FAILED';
   return {
     share_status: remains ? file.shareStatus : 'PRIVATE',
@@ -141,7 +172,7 @@ function toRecords(request: ApprovalRequest, entry: SendLogEntry): Record<Header
     approved_by: entry.status === 'REJECTED' ? '' : (request.approvedBy ?? ''),
     send_status: entry.status,
     sent_at: '',
-    ...shareOf(file),
+    ...shareOf(file, request, entry),
     revoked_at: '',
     gmail_message_id: '',
     note: entry.note

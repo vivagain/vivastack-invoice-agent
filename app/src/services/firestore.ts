@@ -18,7 +18,8 @@ const TERMINAL_PREPARE_STATES = new Set(['DONE', 'TERMINAL_FAILED', 'POST_UNKNOW
 const FILE_STATES_COLLECTION = 'file_states';
 const APPROVAL_REQUESTS_COLLECTION = 'approval_requests';
 const APPROVAL_TTL_MS = 72 * 60 * 60 * 1000;
-const DRIVE_FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+/** Drive ファイル ID として許可する文字（パスの区切りなどを含まない）。 */
+export const DRIVE_FILE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** `prepare` リーストークン不一致または状態競合を表すエラー。 */
 export class LeaseLostError extends Error {
@@ -344,14 +345,14 @@ export const FileStateSchema = z
 /** 検証済みの `file_states` 文書。 */
 export type FileState = z.infer<typeof FileStateSchema>;
 
-/** 送信の途中の段階（`send.phase`）。動くのは `CHECKING`・`DRAFTED`・`ROLLING_BACK`（スライス 8）。残りはスライス 9・10 で動く。 */
+/** 送信の途中の段階（`send.phase`）。動くのは `CHECKING`・`DRAFTED`・`PUBLISHING`・`ROLLING_BACK`（スライス 9）。残りはスライス 10 で動く。 */
 export const SEND_PHASES = ['CHECKING', 'DRAFTED', 'PUBLISHING', 'SENDING', 'SENT_SAVED', 'ROLLING_BACK'] as const;
 
 /** 送信の途中の段階。 */
 export type SendPhase = (typeof SEND_PHASES)[number];
 
 /**
- * `approval_requests` の `send`（送信の状態。承認が確定したときに作る）。後のスライスが足す項目（公開・送信のもの）は、ここでは読まない。
+ * `approval_requests` の `send`（送信の状態。承認が確定したときに作る）。後のスライスが足す項目（送信のもの）は、ここでは読まない。
  * 書き換えるときは、文書の元の `send` を広げて、この型にない項目を消さないこと。
  *
  * - `leaseToken`・`leaseUntil`: 実行の排他（330 秒）。誰も持っていなければ `null`。
@@ -365,6 +366,8 @@ export type SendPhase = (typeof SEND_PHASES)[number];
  *   終わりのとき、この回数が保存できた ID の数（`draftId` があれば 1、なければ 0）より多ければ、ID の分からない下書きが残っている可能性がある。なければ 0。
  * - `draftDeleteAttemptedAt`: 下書きを消す呼び出しの直前に保存する日時。次の回で 404 になったとき、「自分で消した」と「人が送った」を見分けるための「前の記録」。
  * - `draftDeletedAt`: 下書きを消せた（または、前の記録があって 404 になり、消したとみなした）後に保存する日時。
+ * - `files`: 最初の公開の前に 1 回だけ保存する各ファイルの元の公開状態（`{ fileId, wasPublic }`）。再試行ではこの値を使い、Drive を見直して上書きしない。なければ `null`。
+ * - `revokeFailedFileIds`: 戻す途中で共有の解除に失敗したファイルの ID。知らせのやり直しと `send_logs` への記録に使う。なければ空。
  */
 export const SendStateSchema = z.object({
   phase: z.enum(SEND_PHASES),
@@ -378,7 +381,17 @@ export const SendStateSchema = z.object({
   draftId: z.string().nullable().default(null),
   draftCreateAttempts: z.number().int().nonnegative().default(0),
   draftDeleteAttemptedAt: timestampSchema.nullable().default(null),
-  draftDeletedAt: timestampSchema.nullable().default(null)
+  draftDeletedAt: timestampSchema.nullable().default(null),
+  files: z
+    .array(
+      z.object({
+        fileId: z.string(),
+        wasPublic: z.boolean()
+      })
+    )
+    .nullable()
+    .default(null),
+  revokeFailedFileIds: z.array(z.string()).default([])
 });
 
 /** 検証済みの `send`。 */

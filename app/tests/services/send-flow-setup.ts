@@ -7,8 +7,10 @@ import { Timestamp } from '@google-cloud/firestore';
 import { vi } from 'vitest';
 import type { ApproverPolicy, RecipientPolicy } from '../../src/config/env.ts';
 import type { DriveFileMismatch, DriveFileTarget } from '../../src/services/drive-files.ts';
+import type { DriveShareClient } from '../../src/services/drive-share-contract.ts';
 import { type ApprovalRequest, createApprovalStore } from '../../src/services/firestore.ts';
 import type { GmailClient } from '../../src/services/gmail.ts';
+import type { SendLogEntry } from '../../src/services/send-log.ts';
 import { createSendService } from '../../src/services/send-service.ts';
 import { createSendStore, type SendStore } from '../../src/services/send-store.ts';
 import type { PostThreadMessageParams } from '../../src/services/slack-poster.ts';
@@ -29,6 +31,9 @@ export type Wrap = (store: SendStore) => SendStore;
 
 /** 下書きを作る・消す Gmail の代役の振る舞い。既定は、差出人 `sender@example.com`・下書き ID `draft-1`・どちらも成功。 */
 export type GmailHooks = Partial<GmailClient>;
+
+/** Drive 公開・解除の代役の振る舞い。既定は、公開なし・すべて成功。 */
+export type DriveShareHooks = Partial<DriveShareClient>;
 
 /**
  * 下書きの MIME メッセージ（base64url）を、ヘッダと本文に分けて戻す。ヘッダの折り返しは戻し、`=?UTF-8?B?…?=` は元の文字にする。
@@ -65,8 +70,9 @@ export function setup(
     wrap?: Wrap;
     post?: (params: PostThreadMessageParams) => Promise<void>;
     checkFiles?: (targets: readonly DriveFileTarget[]) => Promise<readonly DriveFileMismatch[]>;
-    record?: () => Promise<void>;
+    record?: (request: ApprovalRequest, entry: SendLogEntry) => Promise<void>;
     gmail?: GmailHooks;
+    driveShare?: DriveShareHooks;
     appEnv?: 'dev' | 'prod';
     shareTtlDays?: number;
   } = {}
@@ -85,18 +91,26 @@ export function setup(
   const checkFiles = vi.fn(async (targets: readonly DriveFileTarget[], _requestId: string) =>
     options.checkFiles === undefined ? [] : options.checkFiles(targets)
   );
-  const record = vi.fn(async (_request: ApprovalRequest, _entry: { status: string; note: string }) => {
-    await options.record?.();
+  const record = vi.fn(async (request: ApprovalRequest, entry: SendLogEntry) => {
+    await options.record?.(request, entry);
   });
   const getSenderAddress = vi.fn(async () => (await options.gmail?.getSenderAddress?.()) ?? 'sender@example.com');
   const createDraft = vi.fn(async (raw: string) => (await options.gmail?.createDraft?.(raw)) ?? 'draft-1');
   const deleteDraft = vi.fn(async (draftId: string) => {
     await options.gmail?.deleteDraft?.(draftId);
   });
+  const listAnyone = vi.fn(async (fileId: string) => (await options.driveShare?.listAnyone?.(fileId)) ?? []);
+  const publish = vi.fn(async (fileId: string) => {
+    await options.driveShare?.publish?.(fileId);
+  });
+  const unpublish = vi.fn(async (fileId: string) => {
+    await options.driveShare?.unpublish?.(fileId);
+  });
   const service = createSendService({
     sendStore: options.wrap?.(realStore) ?? realStore,
     approvalStore: createApprovalStore(fake.db, clock),
     driveFileChecker: { checkFiles },
+    driveShare: { listAnyone, publish, unpublish },
     sendLog: { record },
     slackPoster: { postThreadMessage },
     gmail: { getSenderAddress, createDraft, deleteDraft },
@@ -111,7 +125,7 @@ export function setup(
   const logged = () => lines.map(line => JSON.parse(line) as Record<string, unknown>);
   const lockIds = () =>
     [...fake.docs.keys()].filter(path => path.startsWith('invoice_locks/')).map(path => path.slice(14));
-  const noticeText = () => postThreadMessage.mock.calls[0]?.[0].text;
+  const noticeText = () => postThreadMessage.mock.calls.at(-1)?.[0].text;
   return {
     ...fake,
     realStore,
@@ -122,6 +136,9 @@ export function setup(
     getSenderAddress,
     createDraft,
     deleteDraft,
+    listAnyone,
+    publish,
+    unpublish,
     logged,
     lines,
     lockIds,

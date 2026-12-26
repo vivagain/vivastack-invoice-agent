@@ -158,6 +158,103 @@ describe('what is recorded for a failure', () => {
     const [row] = s.appends[0]?.values ?? [];
     expect([rowOf(row, 'share_status'), rowOf(row, 'share_expires_at')]).toEqual([status, expires]);
   });
+
+  test('after PUBLISHING rollback, records PUBLIC when wasPublic=true, REVOKE_FAILED when revokeFailed, and PRIVATE otherwise', async () => {
+    const s = setup();
+    const files = [
+      { ...approvalFile('VS26-1031-01_CLS.pdf'), fileId: 'f1', shareStatus: 'PRIVATE' as const, shareExpiresAt: null },
+      { ...approvalFile('VS26-1031-02_CLS.pdf'), fileId: 'f2', shareStatus: 'PRIVATE' as const, shareExpiresAt: null },
+      {
+        ...approvalFile('VS26-1031-03_CLS.pdf'),
+        fileId: 'f3',
+        shareStatus: 'PUBLIC' as const,
+        shareExpiresAt: '2026-11-14'
+      },
+      { ...approvalFile('VS26-1031-04_CLS.pdf'), fileId: 'f4', shareStatus: 'PRIVATE' as const, shareExpiresAt: null },
+      {
+        ...approvalFile('VS26-1031-05_CLS.pdf'),
+        fileId: 'f5',
+        shareStatus: 'REVOKE_FAILED' as const,
+        shareExpiresAt: '2026-11-01'
+      }
+    ];
+    const req = processingRequest({
+      files,
+      send: {
+        ...sendState({ phase: 'ROLLING_BACK', failureReason: 'send_not_ready' }),
+        files: [
+          { fileId: 'f1', wasPublic: false },
+          { fileId: 'f2', wasPublic: false },
+          { fileId: 'f3', wasPublic: true },
+          { fileId: 'f4', wasPublic: true },
+          { fileId: 'f5', wasPublic: false }
+        ],
+        revokeFailedFileIds: ['f2']
+      } as never
+    });
+
+    await s.writer.record(req, { status: 'FAILED', note: 'send_not_ready' });
+
+    const rows = s.appends[0]?.values ?? [];
+    expect(rows.map(r => [rowOf(r, 'drive_file_id'), rowOf(r, 'share_status'), rowOf(r, 'share_expires_at')])).toEqual([
+      ['f1', 'PRIVATE', ''],
+      ['f2', 'REVOKE_FAILED', ''],
+      ['f3', 'PUBLIC', '2026-11-14'],
+      ['f4', 'PUBLIC', ''],
+      ['f5', 'PRIVATE', '']
+    ]);
+  });
+
+  test('after PUBLISHING, SEND_UNKNOWN records PUBLIC with appropriate share_expires_at; before PUBLISHING keeps prior state', async () => {
+    const s = setup();
+    const files = [
+      { ...approvalFile('VS26-1031-01_CLS.pdf'), fileId: 'f1', shareStatus: 'PRIVATE' as const, shareExpiresAt: null },
+      {
+        ...approvalFile('VS26-1031-02_CLS.pdf'),
+        fileId: 'f2',
+        shareStatus: 'PUBLIC' as const,
+        shareExpiresAt: '2026-11-14'
+      }
+    ];
+    const reqAfterPublish = processingRequest({
+      files,
+      send: sendState({
+        phase: 'ROLLING_BACK',
+        failureReason: 'draft_missing',
+        shareExpiresAt: '2026-11-20',
+        files: [
+          { fileId: 'f1', wasPublic: false },
+          { fileId: 'f2', wasPublic: true }
+        ]
+      })
+    });
+
+    await s.writer.record(reqAfterPublish, { status: 'SEND_UNKNOWN', note: 'draft_missing' });
+
+    const rowsAfter = s.appends[0]?.values ?? [];
+    expect(
+      rowsAfter.map(r => [
+        rowOf(r, 'drive_file_id'),
+        rowOf(r, 'send_status'),
+        rowOf(r, 'share_status'),
+        rowOf(r, 'share_expires_at')
+      ])
+    ).toEqual([
+      ['f1', 'SEND_UNKNOWN', 'PUBLIC', '2026-11-20'],
+      ['f2', 'SEND_UNKNOWN', 'PUBLIC', '2026-11-14']
+    ]);
+
+    const sBefore = setup();
+    const reqBeforePublish = processingRequest({
+      requestId: 'EvPrev002',
+      files: [{ ...approvalFile('VS26-1031-01_CLS.pdf'), fileId: 'f1', shareStatus: 'PRIVATE' as const }],
+      send: sendState({ phase: 'ROLLING_BACK', failureReason: 'draft_missing', files: null })
+    });
+
+    await sBefore.writer.record(reqBeforePublish, { status: 'SEND_UNKNOWN', note: 'draft_missing' });
+    const [rowBefore] = sBefore.appends[0]?.values ?? [];
+    expect([rowOf(rowBefore, 'share_status'), rowOf(rowBefore, 'share_expires_at')]).toEqual(['PRIVATE', '']);
+  });
 });
 
 describe('writing as text, and only to the send_logs tab', () => {

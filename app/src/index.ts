@@ -15,6 +15,7 @@ import { createDecisionStore } from './services/decision-store.ts';
 import { createDriveFolderReader, createReadonlyDriveClient } from './services/drive.ts';
 import { createDriveContentHasher } from './services/drive-content.ts';
 import { createDriveFileChecker } from './services/drive-files.ts';
+import { createDriveShareClient } from './services/drive-share.ts';
 import { createApprovalStore, createFirestoreDb, createPrepareStore } from './services/firestore.ts';
 import { createGeminiExtractor } from './services/gemini.ts';
 import { createGmailClient } from './services/gmail.ts';
@@ -116,6 +117,7 @@ async function start(): Promise<void> {
         driveClient,
         contentHasher: driveContentHasher
       }),
+      driveShare: createDriveShareClient(),
       sendLog: sendLogWriter,
       slackPoster,
       gmail: createGmailClient({ credentials: config.gmailCredentials }),
