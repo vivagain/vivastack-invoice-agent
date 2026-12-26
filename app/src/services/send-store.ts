@@ -8,8 +8,9 @@
 import { randomUUID } from 'node:crypto';
 import { type DocumentSnapshot, type Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
 import { assertValidEventId } from '../domain/event-id.ts';
+import { INVOICE_KEY_PATTERN } from '../domain/invoice-history.ts';
 import { laterShareExpiresAt } from '../utils/jst-date.ts';
-import { toApprovalLookup } from './decision-store.ts';
+import { FINISHED_STATUSES, toApprovalLookup } from './decision-store.ts';
 import {
   type ApprovalRequest,
   DRIVE_FILE_ID_PATTERN,
@@ -126,6 +127,62 @@ export type SendPatch = Readonly<{
   outcomeUnclear?: boolean;
 }>;
 
+/** `file_states` 更新時の楽観的排他事前条件（別の送信が履歴を書き換えていれば更新しない）。 */
+export type FileShareExpected = Readonly<{
+  lastRequestId: string | null;
+  lastSentAtMillis: number | null;
+}>;
+
+/** `file_states` の共有解除状態の更新パラメータ。 */
+export type FileShareStatusUpdate =
+  | Readonly<{ fileId: string; shareStatus: 'REVOKED'; revokedAt: Date; expected?: FileShareExpected }>
+  | Readonly<{ fileId: string; shareStatus: 'REVOKE_FAILED'; expected?: FileShareExpected }>;
+
+/** {@link FileShareStore.updateFileShareStatus} の戻り値。 */
+export type FileShareUpdateResult =
+  'updated' | 'already_revoked' | 'already_revoke_failed' | 'not_public' | 'stale' | 'missing';
+
+/** {@link FileShareStore.canRevokeFile} のパラメータ。 */
+export type CanRevokeFileParams = Readonly<{
+  fileId: string;
+  invoiceKey: string;
+  expected: FileShareExpected;
+  excludeRequestId?: string;
+}>;
+
+/**
+ * `file_states` の共有解除状態を更新するストア（Phase 5 の訂正版旧ファイル解除・Phase 6 の日次解除バッチで共有）。
+ */
+export type FileShareStore = Readonly<{
+  /**
+   * 1 つのトランザクション内で `file_states/{fileId}` と `invoice_locks`（`key_<invoiceKey>`・`file_<fileId>`）を読み、
+   * 共有解除に進んでよいか判定する。
+   * - `invoice_locks` に破損ロックまたは他依頼（`owner !== excludeRequestId`）の未終了・読取不能ロックがあれば `false`。
+   * - `file_states/{fileId}` が存在しない・`shareStatus` が `'PUBLIC'` でも `'REVOKE_FAILED'` でもない・`expected`（`lastRequestId`・`lastSentAtMillis`）と不一致なら `false`。
+   * - すべて満たせば `true`。
+   *
+   * @param params - {@link CanRevokeFileParams}。
+   * @returns 共有解除してよければ `true`。
+   * @throws {FileStateSchemaError} `fileId`・`invoiceKey` または既存の `file_states` が契約に合わないとき。
+   * @throws {Error} Firestore の時間切れ・通信失敗のとき。
+   */
+  canRevokeFile: (params: CanRevokeFileParams) => Promise<boolean>;
+  /**
+   * 既存の `file_states/{fileId}` の共有状態を `'REVOKED'` または `'REVOKE_FAILED'` に更新する（送信履歴項目は維持する）。
+   * - 文書が存在しない場合は `'missing'` を返す。
+   * - `expected` 指定時に `lastRequestId` または `lastSentAt` が変化していれば上書きせず `'stale'` を返す。
+   * - すでに `'REVOKED'` の場合は上書きせず `'already_revoked'` を返す。
+   * - 既存が `'PRIVATE'` の場合は書込せず `'not_public'` を返す。
+   * - 既存が `'REVOKE_FAILED'` かつ更新先も `'REVOKE_FAILED'` の場合は書込を省略し `'already_revoke_failed'` を返す。
+   *
+   * @param params - 対象ファイル ID と更新後の共有状態（および任意の事前条件）。
+   * @returns 更新結果（{@link FileShareUpdateResult}）。
+   * @throws {FileStateSchemaError} ファイル ID または既存文書が {@link FileStateSchema} に合わないとき。
+   * @throws {Error} Firestore の時間切れ・通信失敗のとき。
+   */
+  updateFileShareStatus: (params: FileShareStatusUpdate) => Promise<FileShareUpdateResult>;
+}>;
+
 /** 送信のタスクの、状態のストア。 */
 export type SendStore = Readonly<{
   /**
@@ -209,7 +266,107 @@ export type SendStore = Readonly<{
    * @throws {Error} 文書がない・許可された状態でない、または Firestore の時間切れ・通信失敗のとき。
    */
   markLogRecorded: (requestId: string) => Promise<void>;
+  /**
+   * 1 つのトランザクション内で `file_states/{fileId}` と `invoice_locks` を検証し、共有解除してよいか判定する（{@link FileShareStore.canRevokeFile}）。
+   */
+  canRevokeFile: FileShareStore['canRevokeFile'];
+  /**
+   * 既存の `file_states/{fileId}` の共有状態を `'REVOKED'` または `'REVOKE_FAILED'` に更新する（{@link FileShareStore.updateFileShareStatus}）。
+   */
+  updateFileShareStatus: FileShareStore['updateFileShareStatus'];
 }>;
+
+/** 既存の `file_states` スナップショットを検証して読み取る。存在しなければ `undefined`、契約違反または ID 不一致は {@link FileStateSchemaError}。 */
+function parseExistingFileState(snap: DocumentSnapshot | undefined, expectedFileId: string): FileState | undefined {
+  if (!snap?.exists) return undefined;
+  const parsed = FileStateSchema.safeParse(snap.data());
+  if (!parsed.success || parsed.data.fileId !== expectedFileId) throw new FileStateSchemaError();
+  return parsed.data;
+}
+
+/**
+ * {@link FileShareStore} を生成する。Phase 5 の訂正版旧ファイル解除および Phase 6 の日次解除バッチで利用する。
+ *
+ * @param db - 使用する Firestore クライアントインスタンス。
+ * @param clockOrOptions - 現在時刻関数または {@link FirestoreStoreOptions}。
+ * @returns {@link FileShareStore} 実装オブジェクト。
+ */
+export function createFileShareStore(
+  db: Firestore,
+  clockOrOptions?: (() => Date) | FirestoreStoreOptions
+): FileShareStore {
+  const { transactionTimeoutMs } = resolveStoreConfig(clockOrOptions);
+
+  const canRevokeFile: FileShareStore['canRevokeFile'] = async params => {
+    if (!DRIVE_FILE_ID_PATTERN.test(params.fileId) || !INVOICE_KEY_PATTERN.test(params.invoiceKey)) {
+      throw new FileStateSchemaError();
+    }
+    const fileRef = db.collection(FILE_STATES_COLLECTION).doc(params.fileId);
+    const lockRefs = lockIdsOf([params]).map(id => db.collection(INVOICE_LOCKS_COLLECTION).doc(id));
+    return runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
+      const [fileSnap, ...locks] = await Promise.all([tx.get(fileRef), ...lockRefs.map(lockRef => tx.get(lockRef))]);
+      const existing = parseExistingFileState(fileSnap, params.fileId);
+      if (
+        existing === undefined ||
+        (existing.shareStatus !== 'PUBLIC' && existing.shareStatus !== 'REVOKE_FAILED') ||
+        existing.lastRequestId !== params.expected.lastRequestId ||
+        (existing.lastSentAt?.toMillis() ?? null) !== params.expected.lastSentAtMillis
+      ) {
+        return false;
+      }
+      const heldBy = locks.map(lock => (lock.exists ? lockOwnerOf(lock.data()) : undefined));
+      if (locks.some((lock, index) => lock.exists && heldBy[index] === undefined)) {
+        return false;
+      }
+      const owners = [
+        ...new Set(heldBy.filter((owner): owner is string => owner !== undefined && owner !== params.excludeRequestId))
+      ];
+      if (owners.length === 0) return true;
+      const lookups = await Promise.all(
+        owners.map(async owner =>
+          toApprovalLookup(await tx.get(db.collection(APPROVAL_REQUESTS_COLLECTION).doc(owner)), owner)
+        )
+      );
+      return !lookups.some(lookup => lookup.kind !== 'found' || !FINISHED_STATUSES.has(lookup.request.status));
+    });
+  };
+
+  const updateFileShareStatus: FileShareStore['updateFileShareStatus'] = async params => {
+    if (!DRIVE_FILE_ID_PATTERN.test(params.fileId)) throw new FileStateSchemaError();
+    const fileRef = db.collection(FILE_STATES_COLLECTION).doc(params.fileId);
+    return runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
+      const existing = parseExistingFileState(await tx.get(fileRef), params.fileId);
+      if (existing === undefined) return 'missing';
+      if (
+        params.expected !== undefined &&
+        (existing.lastRequestId !== params.expected.lastRequestId ||
+          (existing.lastSentAt?.toMillis() ?? null) !== params.expected.lastSentAtMillis)
+      ) {
+        return 'stale';
+      }
+      if (existing.shareStatus === 'REVOKED') return 'already_revoked';
+      if (existing.shareStatus === 'PRIVATE') return 'not_public';
+      if (existing.shareStatus === 'REVOKE_FAILED' && params.shareStatus === 'REVOKE_FAILED') {
+        return 'already_revoke_failed';
+      }
+      const next =
+        params.shareStatus === 'REVOKED'
+          ? FileStateSchema.parse({
+              ...existing,
+              shareStatus: 'REVOKED',
+              revokedAt: Timestamp.fromDate(params.revokedAt)
+            })
+          : FileStateSchema.parse({
+              ...existing,
+              shareStatus: 'REVOKE_FAILED'
+            });
+      tx.set(fileRef, next);
+      return 'updated';
+    });
+  };
+
+  return { canRevokeFile, updateFileShareStatus };
+}
 
 /**
  * {@link SendStore} を生成する。
@@ -220,6 +377,7 @@ export type SendStore = Readonly<{
  */
 export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | FirestoreStoreOptions): SendStore {
   const { clock, transactionTimeoutMs } = resolveStoreConfig(clockOrOptions);
+  const { canRevokeFile, updateFileShareStatus } = createFileShareStore(db, clockOrOptions);
 
   const requestRef = (requestId: string) => {
     assertValidEventId(requestId);
@@ -277,14 +435,6 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
     existing !== undefined && (existing.shareStatus === 'PUBLIC' || existing.shareStatus === 'REVOKE_FAILED')
       ? existing.shareExpiresAt
       : null;
-
-  /** 既存の `file_states` スナップショットを検証して読み取る。存在しなければ `undefined`、契約違反または ID 不一致は {@link FileStateSchemaError}。 */
-  const parseExistingFileState = (snap: DocumentSnapshot | undefined, expectedFileId: string) => {
-    if (!snap?.exists) return undefined;
-    const parsed = FileStateSchema.safeParse(snap.data());
-    if (!parsed.success || parsed.data.fileId !== expectedFileId) throw new FileStateSchemaError();
-    return parsed.data;
-  };
 
   const patchSend = (guard: LeaseGuard, patch: SendPatch): Promise<'saved' | 'lease_lost'> =>
     transaction(async tx => {
@@ -579,6 +729,8 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
     saveSent,
     markSent,
     markNotified: markFailed('notifiedAt'),
-    markLogRecorded: markFailed('logRecordedAt')
+    markLogRecorded: markFailed('logRecordedAt'),
+    canRevokeFile,
+    updateFileShareStatus
   };
 }

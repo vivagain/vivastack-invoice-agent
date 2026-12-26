@@ -22,11 +22,20 @@ const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const indexOfLetters = (letters: string): number =>
   [...letters].reduce((total, letter) => total * 26 + letter.charCodeAt(0) - 64, 0) - 1;
 
+/** A1 記法（`send_logs!M2` など）を 0 始まりの行・列番号に戻す。 */
+function parseCellRange(range: string): { rowIndex: number; colIndex: number } {
+  const cell = range.slice('send_logs!'.length);
+  const match = /^([A-Z]+)(\d+)$/.exec(cell);
+  if (!match?.[1] || !match[2]) throw new Error(`unexpected range: ${range}`);
+  return { rowIndex: Number(match[2]) - 1, colIndex: indexOfLetters(match[1]) };
+}
+
 /** メモリ上の `send_logs`。見出しの並びを変えられ、すべての呼び出しの範囲を残す。 */
 function fakeSheet(header: readonly string[] = SEND_LOG_HEADERS, existing: string[][] = []) {
   const rows: string[][] = [[...header], ...existing];
   const ranges: string[] = [];
   const appends: { range: string; valueInputOption: string; values: string[][] }[] = [];
+  const batchUpdates: { valueInputOption: string; data: { range: string; values: string[][] }[] }[] = [];
   const state = { failAppendAfterWriting: false };
   const client: SendLogSheetsClient = {
     spreadsheets: {
@@ -52,11 +61,24 @@ function fakeSheet(header: readonly string[] = SEND_LOG_HEADERS, existing: strin
           rows.push(...requestBody.values.map(row => [...row]));
           if (state.failAppendAfterWriting) throw new Error('Google Sheets request timeout');
           return {};
+        },
+        batchUpdate: async ({ requestBody }) => {
+          batchUpdates.push({ valueInputOption: requestBody.valueInputOption, data: requestBody.data });
+          for (const item of requestBody.data) {
+            ranges.push(item.range);
+            const { rowIndex, colIndex } = parseCellRange(item.range);
+            const row = rows[rowIndex];
+            if (row !== undefined) {
+              while (row.length <= colIndex) row.push('');
+              row[colIndex] = item.values[0]?.[0] ?? '';
+            }
+          }
+          return {};
         }
       }
     }
   };
-  return { client, rows, ranges, appends, state };
+  return { client, rows, ranges, appends, batchUpdates, state };
 }
 
 function setup(sheet = fakeSheet()) {
@@ -546,9 +568,168 @@ describe('time limit', () => {
       spreadsheetId: 'sheet-1',
       logger,
       timeoutMs: 10,
-      sheetsClient: { spreadsheets: { values: { get: hang, batchGet: hang, append: hang } } }
+      sheetsClient: { spreadsheets: { values: { get: hang, batchGet: hang, append: hang, batchUpdate: hang } } }
     });
 
     await expect(writer.record(request, FAILED)).rejects.toThrow('timeout');
+  });
+});
+
+describe('updating share_status and revoked_at in send_logs (Task 17 / Phase 6)', () => {
+  const makeRow = (patch: Partial<Record<(typeof SEND_LOG_HEADERS)[number], string>>): string[] => {
+    const row = new Array<string>(SEND_LOG_HEADERS.length).fill('');
+    for (const [key, value] of Object.entries(patch)) {
+      row[COLUMN(key as (typeof SEND_LOG_HEADERS)[number])] = value;
+    }
+    return row;
+  };
+
+  test('updates only PUBLIC/REVOKE_FAILED rows for REVOKED and only PUBLIC rows for REVOKE_FAILED in a single RAW batchUpdate', async () => {
+    const existing = [
+      // row 2 (index 1): old-1 PUBLIC -> REVOKED + revoked_at
+      makeRow({ request_id: 'Req1', drive_file_id: 'old-1', share_status: 'PUBLIC', share_expires_at: '2026-11-14' }),
+      // row 3 (index 2): old-1 PRIVATE -> untouched
+      makeRow({ request_id: 'Req0', drive_file_id: 'old-1', share_status: 'PRIVATE' }),
+      // row 4 (index 3): old-1 REVOKED -> untouched (preserves existing revoked_at)
+      makeRow({
+        request_id: 'ReqPrev',
+        drive_file_id: 'old-1',
+        share_status: 'REVOKED',
+        revoked_at: '2026-10-01T10:00:00+09:00'
+      }),
+      // row 5 (index 4): old-1 REVOKE_FAILED -> REVOKED + revoked_at
+      makeRow({ request_id: 'Req2', drive_file_id: 'old-1', share_status: 'REVOKE_FAILED' }),
+      // row 6 (index 5): other-1 PUBLIC -> untouched
+      makeRow({ request_id: 'Req1', drive_file_id: 'other-1', share_status: 'PUBLIC' }),
+      // row 7 (index 6): old-2 PUBLIC -> REVOKE_FAILED (no revoked_at)
+      makeRow({ request_id: 'Req1', drive_file_id: 'old-2', share_status: 'PUBLIC' }),
+      // row 8 (index 7): old-2 REVOKE_FAILED -> untouched when updating to REVOKE_FAILED
+      makeRow({ request_id: 'Req0', drive_file_id: 'old-2', share_status: 'REVOKE_FAILED' })
+    ];
+    const s = setup(fakeSheet(SEND_LOG_HEADERS, existing));
+
+    await s.writer.updateShareStatuses([
+      { fileId: 'old-1', shareStatus: 'REVOKED', revokedAt: '2026-10-15T11:01:00+09:00' },
+      { fileId: 'old-2', shareStatus: 'REVOKE_FAILED' }
+    ]);
+
+    expect(s.batchUpdates).toHaveLength(1);
+    expect(s.batchUpdates[0]?.valueInputOption).toBe('RAW');
+    expect(s.ranges).toEqual([
+      'send_logs!1:1',
+      'send_logs!E:E',
+      'send_logs!M:M',
+      'send_logs!M2',
+      'send_logs!O2',
+      'send_logs!M5',
+      'send_logs!O5',
+      'send_logs!M7'
+    ]);
+    expect(rowOf(s.rows[1], 'share_status')).toBe('REVOKED');
+    expect(rowOf(s.rows[1], 'revoked_at')).toBe('2026-10-15T11:01:00+09:00');
+    expect(rowOf(s.rows[2], 'share_status')).toBe('PRIVATE');
+    expect(rowOf(s.rows[3], 'share_status')).toBe('REVOKED');
+    expect(rowOf(s.rows[3], 'revoked_at')).toBe('2026-10-01T10:00:00+09:00');
+    expect(rowOf(s.rows[4], 'share_status')).toBe('REVOKED');
+    expect(rowOf(s.rows[4], 'revoked_at')).toBe('2026-10-15T11:01:00+09:00');
+    expect(rowOf(s.rows[5], 'share_status')).toBe('PUBLIC');
+    expect(rowOf(s.rows[6], 'share_status')).toBe('REVOKE_FAILED');
+    expect(rowOf(s.rows[6], 'revoked_at')).toBe('');
+    expect(rowOf(s.rows[7], 'share_status')).toBe('REVOKE_FAILED');
+  });
+
+  test('finds columns dynamically when header is shuffled and past Z (AA, AB)', async () => {
+    const shuffled = [...Array.from({ length: 26 }, (_, i) => `pad${i}`), ...[...SEND_LOG_HEADERS].reverse()];
+    const row = new Array<string>(shuffled.length).fill('');
+    row[shuffled.indexOf('drive_file_id')] = 'old-1';
+    row[shuffled.indexOf('share_status')] = 'PUBLIC';
+    const s = setup(fakeSheet(shuffled, [row]));
+
+    await s.writer.updateShareStatuses([
+      { fileId: 'old-1', shareStatus: 'REVOKED', revokedAt: '2026-10-15T11:01:00+09:00' }
+    ]);
+
+    expect(s.batchUpdates).toHaveLength(1);
+    expect(s.rows[1]?.[shuffled.indexOf('share_status')]).toBe('REVOKED');
+    expect(s.rows[1]?.[shuffled.indexOf('revoked_at')]).toBe('2026-10-15T11:01:00+09:00');
+    expect(s.ranges.every(r => r.startsWith('send_logs!'))).toBe(true);
+  });
+
+  test('skips Sheets calls when updates is empty, and skips batchUpdate when no rows match', async () => {
+    const s = setup(fakeSheet(SEND_LOG_HEADERS, []));
+    await s.writer.updateShareStatuses([]);
+    expect(s.ranges).toEqual([]);
+
+    await s.writer.updateShareStatuses([
+      { fileId: 'old-1', shareStatus: 'REVOKED', revokedAt: '2026-10-15T11:01:00+09:00' }
+    ]);
+    expect(s.batchUpdates).toEqual([]);
+  });
+
+  test('throws SendLogSchemaError and does not call batchUpdate when header is invalid', async () => {
+    const s = setup(fakeSheet(SEND_LOG_HEADERS.filter(name => name !== 'revoked_at')));
+
+    await expect(
+      s.writer.updateShareStatuses([
+        { fileId: 'old-1', shareStatus: 'REVOKED', revokedAt: '2026-10-15T11:01:00+09:00' }
+      ])
+    ).rejects.toBeInstanceOf(SendLogSchemaError);
+    expect(s.batchUpdates).toEqual([]);
+  });
+
+  test('enforces timeout on updateShareStatuses', async () => {
+    const hang = () => new Promise<never>(() => {});
+    const { logger } = createCapturingLogger();
+    const writer = createSendLogWriter({
+      spreadsheetId: 'sheet-1',
+      logger,
+      timeoutMs: 10,
+      sheetsClient: { spreadsheets: { values: { get: hang, batchGet: hang, append: hang, batchUpdate: hang } } }
+    });
+
+    await expect(
+      writer.updateShareStatuses([{ fileId: 'old-1', shareStatus: 'REVOKED', revokedAt: '2026-10-15T11:01:00+09:00' }])
+    ).rejects.toThrow('timeout');
+  });
+
+  test('prioritizes REVOKED over REVOKE_FAILED on duplicate fileId, trims cells, and throws SendLogSchemaError on invalid valueRanges length', async () => {
+    const existing = [
+      makeRow({ request_id: 'Req1', drive_file_id: ' old-1 ', share_status: ' PUBLIC ' }),
+      makeRow({ request_id: 'Req2', drive_file_id: 'old-2', share_status: 'PUBLIC' })
+    ];
+    const s = setup(fakeSheet(SEND_LOG_HEADERS, existing));
+
+    await s.writer.updateShareStatuses([
+      { fileId: 'old-1', shareStatus: 'REVOKED', revokedAt: '2026-10-15T11:01:00+09:00' },
+      { fileId: 'old-1', shareStatus: 'REVOKE_FAILED' },
+      { fileId: 'old-2', shareStatus: 'REVOKE_FAILED' },
+      { fileId: 'old-2', shareStatus: 'REVOKED', revokedAt: '2026-10-15T11:02:00+09:00' }
+    ]);
+
+    expect(rowOf(s.rows[1], 'share_status')).toBe('REVOKED');
+    expect(rowOf(s.rows[1], 'revoked_at')).toBe('2026-10-15T11:01:00+09:00');
+    expect(rowOf(s.rows[2], 'share_status')).toBe('REVOKED');
+    expect(rowOf(s.rows[2], 'revoked_at')).toBe('2026-10-15T11:02:00+09:00');
+
+    const { logger } = createCapturingLogger();
+    const badWriter = createSendLogWriter({
+      spreadsheetId: 'sheet-1',
+      logger,
+      sheetsClient: {
+        spreadsheets: {
+          values: {
+            get: async () => ({ data: { values: [[...SEND_LOG_HEADERS]] } }),
+            batchGet: async () => ({ data: { valueRanges: [{ values: [] }] } }),
+            append: async () => ({}),
+            batchUpdate: async () => ({})
+          }
+        }
+      }
+    });
+    await expect(
+      badWriter.updateShareStatuses([
+        { fileId: 'old-1', shareStatus: 'REVOKED', revokedAt: '2026-10-15T11:01:00+09:00' }
+      ])
+    ).rejects.toBeInstanceOf(SendLogSchemaError);
   });
 });

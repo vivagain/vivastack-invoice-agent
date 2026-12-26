@@ -50,7 +50,7 @@ const FIRESTORE_CALL_LIMIT_MS = 2000;
  * 余裕（4 秒）を足したもの（55 秒）。送信（`sendDraft` 15 秒 + `saveSent` 2 回 4 秒 + 確認・保存 4 秒 = 23 秒）も、
  * 確定拒否後の削除（15 秒 + 保存）も、この内に収まる。残りが足りなければ、始めずに 503 にして、排他を外す。
  */
-const OUTWARD_RESERVE_MS = 3 * DRIVE_SHARE_CALL_TIMEOUT_MS + 3 * FIRESTORE_CALL_LIMIT_MS + 4000;
+export const OUTWARD_RESERVE_MS = 3 * DRIVE_SHARE_CALL_TIMEOUT_MS + 3 * FIRESTORE_CALL_LIMIT_MS + 4000;
 /**
  * 送信前の照合（履歴の読み直しと Drive の確認）の全体の上限。処理の期限（240 秒）から、続く操作の分（{@link OUTWARD_RESERVE_MS}）と、
  * 確認・保存の Firestore の呼び出し分（20 秒）を引く（165 秒）。
@@ -114,7 +114,7 @@ export type SendRunnerDeps = Readonly<{
   concludeSent: (
     request: ApprovalRequest,
     leaseToken: string,
-    options: { logDraftUnconfirmed?: boolean; finalAttempt?: boolean }
+    options: { logDraftUnconfirmed?: boolean; finalAttempt?: boolean; deadline: Date }
   ) => Promise<SendOutcome>;
 }>;
 
@@ -536,7 +536,8 @@ export async function runClaimedSend(
     state.outcomeUnclear = false;
     const outcome = await concludeSent(savedResult.request, leaseToken, {
       logDraftUnconfirmed: true,
-      finalAttempt: false
+      finalAttempt: false,
+      deadline
     });
     if (outcome === 'sent') state.leaseHeld = false;
     return outcome;
@@ -571,7 +572,8 @@ export async function runClaimedSend(
     if (state.phase === 'SENT_SAVED') {
       // 送信成功後は 45 分を過ぎていても記録と知らせだけを行う
       const outcome = await concludeSent({ ...request, send }, leaseToken, {
-        finalAttempt: send.attempts >= MAX_ROLLBACK_ATTEMPTS
+        finalAttempt: send.attempts >= MAX_ROLLBACK_ATTEMPTS,
+        deadline
       });
       if (outcome === 'sent') state.leaseHeld = false;
       return outcome;

@@ -626,7 +626,8 @@ function setupWithRealSendLog(
         append: async ({ requestBody }) => {
           rows.push(...requestBody.values.map(r => [...r]));
           return {};
-        }
+        },
+        batchUpdate: async () => ({})
       }
     }
   };
