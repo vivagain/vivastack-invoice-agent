@@ -898,6 +898,17 @@ Gmail の下書きを作り、消して終える（`CHECKING` → `DRAFTED` → 
 - R2-6：`draftCreateAttempts` は、確実に作られていない失敗（400・403・429）でも多めに数えることを、計画に書いた。
 - スライス 10 への引き継ぎ：送信に成功したときも、`draftCreateAttempts` が ID の数より多ければ、残った下書きの可能性を知らせる（今は `FAILED`・`SEND_UNKNOWN` のときだけ。R2-3）。
 
+### `dev` の実機での確認（2026-12-26）
+
+スライス 8 のマージの後、main の `7da3b15` を `dev` にデプロイし、テスト用の取引先のプレビュー（PDF 2 件）で、ユーザーが「承認して送信」を 1 回押した。結果は計画どおり。
+
+- `FAILED`・`send_not_ready`（INFO）で終わり、スレッドに「準備中」の知らせが 1 回出た。`/internal/tasks/send` は 200（5.3 秒）、`attempts` は 1、再試行なし。WARNING・ERROR はなかった。
+- 本物の Gmail で、下書きの作成と削除が成功した（`draftCreateAttempts` は 1、`draftDeleteAttemptedAt` と `draftDeletedAt` あり）。下書きの ID の形も、コードの検査に合っていた。
+- `shareExpiresAt` は承認日の 30 日後。排他なし、`invoice_locks` は 0 件、送信のキューは空だった。
+- `send_logs` は 1 ファイル 1 行で 2 行増えた（`PRIVATE`）。PDF 2 件に `anyone` の権限はなく、宛先にメールは届かなかった。
+- ログに、宛先・会社名・ファイル名・認証情報・下書きの ID は出ていなかった。
+- 未確認：送信元の受信箱の画面、認可切れ（V-15。スライス 13）、`SEND_UNKNOWN` と下書きが残る場合（自動テストだけ）。
+
 ## スライス 9（2026-12-26、ブランチ `feat/phase-5-s9`）
 
 ### 概要
