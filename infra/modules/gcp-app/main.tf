@@ -139,13 +139,13 @@ resource "google_cloud_tasks_queue" "app" {
 # after the first one (the third retry).
 # One task at a time, so that two sends never overlap.
 #
-# No desired_state: the default is RUNNING. Write "PAUSED" only to stop sends in an emergency
+# desired_state is RUNNING in normal operation. Write "PAUSED" only to stop sends in an emergency
 # (infra/README.md 11), and write "RUNNING" to start them again. Do not only delete the line. The PR that writes
 # "PAUSED" must also change the check of desired_state in tests/module.tftest.hcl (it fails on "PAUSED").
 resource "google_cloud_tasks_queue" "send" {
   name          = "${local.name_prefix}-send"
   location      = var.region
-  desired_state = "PAUSED"
+  desired_state = "RUNNING"
 
   retry_config {
     max_attempts       = 5

@@ -343,8 +343,8 @@ run "dev_send_queue" {
   }
 
   assert {
-    condition     = google_cloud_tasks_queue.send.desired_state == "PAUSED"
-    error_message = "The send queue is PAUSED for the stop test in dev (infra/README.md 11). The PR that starts it again changes this check back to != \"PAUSED\"."
+    condition     = google_cloud_tasks_queue.send.desired_state != "PAUSED"
+    error_message = "The send queue must not be PAUSED in the merged code. Null and RUNNING pass. The PR that pauses it in an emergency changes this check too (infra/README.md 11)."
   }
 
   # The app queue keeps its own limits: a revoke batch relies on its 20 minutes.
