@@ -9,6 +9,7 @@ import { describe, expect, test, vi } from 'vitest';
 import type { DecisionTaskPayload } from '../../src/domain/slack-interaction.ts';
 import { createDecisionService } from '../../src/services/decision-service.ts';
 import { createDecisionStore, type DecisionStore } from '../../src/services/decision-store.ts';
+import type { ApprovalRequest } from '../../src/services/firestore.ts';
 import type { PostEphemeralParams, UpdateMessageParams } from '../../src/services/slack-poster.ts';
 import {
   APPROVE_CODE,
@@ -54,6 +55,7 @@ function setup(
   options: {
     wrapStore?: (store: DecisionStore, db: ReturnType<typeof createFakeFirestore>) => DecisionStore;
     updateMessage?: (params: UpdateMessageParams) => Promise<void>;
+    record?: () => Promise<void>;
   } = {}
 ) {
   const fake = createFakeFirestore(docs, { serialTransactions: true });
@@ -63,17 +65,21 @@ function setup(
     await options.updateMessage?.(params);
   });
   const postEphemeral = vi.fn(async (_params: PostEphemeralParams) => {});
+  const recordRejection = vi.fn(async (_request: ApprovalRequest) => {
+    await options.record?.();
+  });
   const service = createDecisionService({
     decisionStore: options.wrapStore?.(realStore, fake) ?? realStore,
     slackPoster: { postEphemeral, updateMessage, postThreadMessage: unexpectedApprovalCall },
     enqueueSendTask: unexpectedApprovalCall,
+    recordRejection,
     approvers: { kind: 'users', userIds: [APPROVER, OTHER_APPROVER] },
     logger,
     clock: () => NOW
   });
   const logged = () => lines.map(line => JSON.parse(line) as Record<string, unknown>);
   const replies = () => postEphemeral.mock.calls.map(([params]) => params.text);
-  return { ...fake, service, updateMessage, postEphemeral, lines, logged, replies };
+  return { ...fake, service, updateMessage, postEphemeral, recordRejection, lines, logged, replies };
 }
 
 describe('TC-FR-07-04: a rejection changes the status and nothing else', () => {
@@ -293,5 +299,105 @@ describe('a document made before the notice field (the existing PENDING of dev)'
 
     expect(await s.service.handleDecision(reject())).toBe('reject_confirmed');
     expect(s.docs.get(PATH)?.notifiedAt).toEqual(Timestamp.fromDate(NOW));
+  });
+});
+
+describe('the record in send_logs and the display are independent of each other (TC-FR-12-02)', () => {
+  test('records the rejection once, and saves that it was recorded', async () => {
+    const s = setup();
+
+    expect(await s.service.handleDecision(reject())).toBe('reject_confirmed');
+
+    expect(s.recordRejection).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: REQUEST_ID }));
+    expect(s.docs.get(PATH)).toMatchObject({
+      status: 'REJECTED',
+      notifiedAt: Timestamp.fromDate(NOW),
+      logRecordedAt: Timestamp.fromDate(NOW)
+    });
+  });
+
+  test('keeps the rejection and the display when the record fails, and the retry only records', async () => {
+    let failing = true;
+    const s = setup(undefined, {
+      record: async () => {
+        if (failing) throw new Error('Sheets said Example CLS Co');
+      }
+    });
+
+    const first = await s.service.handleDecision(reject());
+    expect(first).toBe('retryable_error');
+    expect(s.docs.get(PATH)).toMatchObject({
+      status: 'REJECTED',
+      notifiedAt: Timestamp.fromDate(NOW),
+      logRecordedAt: null
+    });
+    expect(s.logged()).toContainEqual(expect.objectContaining({ message: 'decision.log_failed', severity: 'WARNING' }));
+
+    failing = false;
+    const retried = await s.service.handleDecision(reject());
+
+    expect(retried).toBe('reject_confirmed');
+    expect(s.updateMessage).toHaveBeenCalledOnce();
+    expect(s.recordRejection).toHaveBeenCalledTimes(2);
+    expect(s.docs.get(PATH)?.logRecordedAt).toEqual(Timestamp.fromDate(NOW));
+    expect(s.lines.join('\n')).not.toContain('Example CLS Co');
+  });
+
+  test('records even when the display fails, and the retry only replaces the display', async () => {
+    let failing = true;
+    const s = setup(undefined, {
+      updateMessage: async () => {
+        if (failing) throw new Error('socket hang up');
+      }
+    });
+
+    expect(await s.service.handleDecision(reject())).toBe('retryable_error');
+    expect(s.docs.get(PATH)).toMatchObject({ notifiedAt: null, logRecordedAt: Timestamp.fromDate(NOW) });
+
+    failing = false;
+    expect(await s.service.handleDecision(reject())).toBe('reject_confirmed');
+    expect(s.recordRejection).toHaveBeenCalledOnce();
+    expect(s.docs.get(PATH)?.notifiedAt).toEqual(Timestamp.fromDate(NOW));
+  });
+
+  test('does not change the decision when the record cannot be saved (logRecordedAt)', async () => {
+    const s = setup(undefined, {
+      wrapStore: store => ({
+        ...store,
+        markLogRecorded: async () => Promise.reject(new Error('Firestore operation timeout'))
+      })
+    });
+
+    expect(await s.service.handleDecision(reject())).toBe('retryable_error');
+    expect(s.docs.get(PATH)).toMatchObject({
+      status: 'REJECTED',
+      approvedBy: APPROVER,
+      notifiedAt: Timestamp.fromDate(NOW)
+    });
+  });
+
+  test('records a rejection that was finished before the record existed (notice done, no logRecordedAt) when the same person presses again', async () => {
+    const before = approvalRequest({
+      status: 'REJECTED',
+      approvedBy: APPROVER,
+      notifiedAt: Timestamp.fromDate(NOW),
+      files: [approvalFile('VS26-1031-01_CLS.pdf')]
+    });
+    const s = setup(initialDocs(before));
+
+    expect(await s.service.handleDecision(reject())).toBe('reject_confirmed');
+
+    expect(s.updateMessage).not.toHaveBeenCalled();
+    expect(s.recordRejection).toHaveBeenCalledOnce();
+  });
+
+  test('says "already rejected" and does nothing more when both are done', async () => {
+    const done = Timestamp.fromDate(NOW);
+    const s = setup(
+      initialDocs(approvalRequest({ status: 'REJECTED', approvedBy: APPROVER, notifiedAt: done, logRecordedAt: done }))
+    );
+
+    expect(await s.service.handleDecision(reject())).toBe('rejected');
+    expect(s.recordRejection).not.toHaveBeenCalled();
   });
 });

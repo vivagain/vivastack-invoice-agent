@@ -25,7 +25,7 @@ export const EXPIRES_AT = new Date('2026-10-18T01:00:00.000Z');
  * @returns {@link ApprovalRequest} の `files` の要素。
  */
 export const approvalFile = (fileName: string): ApprovalRequest['files'][number] => ({
-  fileId: `id-${fileName}`,
+  fileId: `id-${fileName.replaceAll('.', '-')}`,
   fileName,
   webViewLink: null,
   invoiceKey: '26-1031-1_cls',
@@ -58,6 +58,7 @@ export const approvalRequest = (patch: Partial<ApprovalRequest> = {}): ApprovalR
   requestedBy: 'U0000002',
   approvedBy: null,
   notifiedAt: null,
+  logRecordedAt: null,
   send: null,
   status: 'PENDING',
   customer: {
@@ -70,7 +71,7 @@ export const approvalRequest = (patch: Partial<ApprovalRequest> = {}): ApprovalR
   targetMonth: '2026-10',
   approveCodeHash: hashApprovalCode(APPROVE_CODE),
   rejectCodeHash: hashApprovalCode(REJECT_CODE),
-  files: [],
+  files: [approvalFile('VS26-1031-01_CLS.pdf')],
   previewEstimatedExpiresAt: '2026-11-14',
   createdAt: Timestamp.fromDate(CREATED_AT),
   expiresAt: Timestamp.fromDate(EXPIRES_AT),
@@ -88,6 +89,7 @@ export const sendState = (
   attempts: 0,
   startedAt: Timestamp.fromDate(new Date('2026-10-15T02:00:00.000Z')),
   failureReason: null,
+  changedFileIds: [],
   ...patch
 });
 

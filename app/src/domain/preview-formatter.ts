@@ -399,6 +399,12 @@ function buildDecisionSummary(
 }
 
 /**
+ * 知らせの箇条書きの 1 行（ファイル名など、依頼の値を 1 行にして、Slack の `mrkdwn` 用にエスケープする）。
+ * @param value 表示する値 @returns `• ` で始まる 1 行
+ */
+export const bulletOf = (value: string): string => `• ${inline(value)}`;
+
+/**
  * 拒否した後に、プレビューの投稿を書き換える内容（要約）を生成する。ファイル名は {@link MAX_SUMMARY_FILES} 件までで、超えた分は件数だけ出す。
  * @param input 拒否した人・会社名・対象月・ファイル名 @returns Slack の書き換えペイロード
  */

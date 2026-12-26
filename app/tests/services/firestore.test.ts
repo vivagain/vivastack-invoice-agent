@@ -462,6 +462,23 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       expect(invalid.success).toBe(false);
     });
 
+    test('files: an empty list is refused (it would pass the check before sending)', () => {
+      expect(ApprovalRequestSchema.safeParse(stored({})).success).toBe(true);
+      expect(ApprovalRequestSchema.safeParse({ ...stored({}), files: [] }).success).toBe(false);
+    });
+
+    test('logRecordedAt: a document without it (made before the field) is accepted as null; a Timestamp is kept', () => {
+      const { logRecordedAt: _none, ...without } = { ...stored({}), logRecordedAt: undefined };
+
+      const missing = ApprovalRequestSchema.safeParse(without);
+      const given = ApprovalRequestSchema.safeParse({ ...without, logRecordedAt: NOW_TS });
+      const invalid = ApprovalRequestSchema.safeParse({ ...without, logRecordedAt: 'yesterday' });
+
+      expect(missing.success && missing.data.logRecordedAt).toBeNull();
+      expect(given.success && given.data.logRecordedAt).toEqual(NOW_TS);
+      expect(invalid.success).toBe(false);
+    });
+
     test('send: a document without it is accepted as null; a valid state is kept; a wrong phase or counter is refused', () => {
       const { send: _none, ...without } = { ...stored({}), send: undefined };
       const state = {
@@ -479,7 +496,7 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       const noStart = ApprovalRequestSchema.safeParse({ ...without, send: { ...state, startedAt: null } });
 
       expect(missing.success && missing.data.send).toBeNull();
-      expect(given.success && given.data.send).toEqual({ ...state, failureReason: null });
+      expect(given.success && given.data.send).toEqual({ ...state, failureReason: null, changedFileIds: [] });
       expect([phase.success, counter.success, noStart.success]).toEqual([false, false, false]);
     });
 
@@ -618,6 +635,7 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       previewMessageTs: null,
       approvedBy: null,
       notifiedAt: null,
+      logRecordedAt: null,
       send: null,
       targetMonth: '2026-10',
       approveCodeHash: 'a'.repeat(64),

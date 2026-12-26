@@ -99,6 +99,13 @@ export type DecisionStore = Readonly<{
    * @throws {Error} 文書がない、または `REJECTED` でないとき、または Firestore の時間切れ・通信失敗のとき（タスクの再試行に任せる）。
    */
   markNotified: (requestId: string) => Promise<void>;
+  /**
+   * `send_logs` に記録できた日時（`logRecordedAt`）を保存する。すでにあれば何もしない（最初の日時を残す）。
+   *
+   * @param requestId - 承認依頼の ID（文書 ID）。
+   * @throws {Error} 文書がない、または `REJECTED` でないとき、または Firestore の時間切れ・通信失敗のとき（タスクの再試行に任せる）。
+   */
+  markLogRecorded: (requestId: string) => Promise<void>;
 }>;
 
 /** zod の issue のパスを、`a.0.b` の形の名前にする。重複を除き、`MAX_PROBLEMS` 件までにする。 */
@@ -193,7 +200,8 @@ export function createDecisionStore(
           leaseUntil: null,
           attempts: 0,
           startedAt: now,
-          failureReason: null
+          failureReason: null,
+          changedFileIds: []
         },
         updatedAt: now
       });
@@ -202,17 +210,26 @@ export function createDecisionStore(
     });
   }
 
-  async function markNotified(requestId: string): Promise<void> {
-    const ref = requestRef(requestId);
-    await runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
-      const snap = await tx.get(ref);
-      const data = snap.data();
-      if (!snap.exists || data?.status !== 'REJECTED') throw new Error('approval request is not rejected');
-      if (data.notifiedAt instanceof Timestamp) return;
-      const now = Timestamp.fromDate(clock());
-      tx.update(ref, { notifiedAt: now, updatedAt: now });
-    });
-  }
+  /** 拒否した依頼に、日時の項目（`notifiedAt`・`logRecordedAt`）を 1 度だけ保存する。すでにあれば最初の日時を残す。 */
+  const markRejection =
+    (field: 'notifiedAt' | 'logRecordedAt') =>
+    async (requestId: string): Promise<void> => {
+      const ref = requestRef(requestId);
+      await runTransactionWithTimeout(db, transactionTimeoutMs, async tx => {
+        const snap = await tx.get(ref);
+        const data = snap.data();
+        if (!snap.exists || data?.status !== 'REJECTED') throw new Error('approval request is not rejected');
+        if (data[field] instanceof Timestamp) return;
+        const now = Timestamp.fromDate(clock());
+        tx.update(ref, { [field]: now, updatedAt: now });
+      });
+    };
 
-  return { getApprovalRequest, confirmRejection, confirmApproval, markNotified };
+  return {
+    getApprovalRequest,
+    confirmRejection,
+    confirmApproval,
+    markNotified: markRejection('notifiedAt'),
+    markLogRecorded: markRejection('logRecordedAt')
+  };
 }

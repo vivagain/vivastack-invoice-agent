@@ -49,13 +49,15 @@ function setup(
     getApprovalRequest,
     confirmRejection: unexpected,
     confirmApproval: unexpected,
-    markNotified: unexpected
+    markNotified: unexpected,
+    markLogRecorded: unexpected
   };
   const postEphemeral = vi.fn(options.postEphemeral ?? (async (_params: PostEphemeralParams) => {}));
   const service = createDecisionService({
     decisionStore,
     slackPoster: { postEphemeral, updateMessage: unexpected, postThreadMessage: unexpected },
     enqueueSendTask: unexpected,
+    recordRejection: async () => {},
     approvers: options.approvers ?? { kind: 'users', userIds: [APPROVER] },
     logger,
     clock: () => options.now ?? BEFORE_EXPIRY
@@ -291,7 +293,8 @@ describe('the clock', () => {
         getApprovalRequest: async () => ({ kind: 'found', request: expired }),
         confirmRejection: async () => Promise.reject(new Error('unexpected')),
         confirmApproval: async () => Promise.reject(new Error('unexpected')),
-        markNotified: async () => Promise.reject(new Error('unexpected'))
+        markNotified: async () => Promise.reject(new Error('unexpected')),
+        markLogRecorded: async () => Promise.reject(new Error('unexpected'))
       },
       slackPoster: {
         postEphemeral,
@@ -299,6 +302,7 @@ describe('the clock', () => {
         postThreadMessage: async () => Promise.reject(new Error('unexpected'))
       },
       enqueueSendTask: async () => Promise.reject(new Error('unexpected')),
+      recordRejection: async () => {},
       approvers: { kind: 'anyone' },
       logger
     });

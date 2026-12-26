@@ -1,0 +1,214 @@
+/**
+ * @module services/send-log
+ * `send_logs` タブへの記録（FR-12。Phase 5 のスライス 6）。拒否と失敗を、ファイルごとに 1 行で追記する。
+ * `send_logs` は人が読むための監査用の台帳で、判定の正本は Firestore である（書き換えても動作は変わらない）。
+ * まれに、同じ `request_id`・`drive_file_id` の行が重なることがある（拒否・中止の記録が同時に 2 つ走ったとき）。1 件として読み、判定には使わない。
+ *
+ * - 1 通分の行をまとめて 1 回で追記する。追記の前に、`request_id`・`drive_file_id` の列だけを読み直し、ない組だけを書く
+ *   （追記の応答が時間切れでも書けていることがあるので、やり直しで行を増やさない）。行番号は保存しない。
+ * - 読み書きの範囲は、コードに固定した `send_logs!` で始まるものだけにする。列は 1 行目の見出しから決め、足りなければ書かずに ERROR にする。
+ * - 書き込みは `RAW`（`=` で始まる会社名などを数式にしない）。
+ */
+import { auth, sheets } from '@googleapis/sheets';
+import type { Logger } from '../utils/logger.ts';
+import { runWithTimeout } from '../utils/timeout.ts';
+import type { ApprovalRequest } from './firestore.ts';
+
+/** Sheets の読み書きの OAuth スコープ。Sheets の権限はファイル単位なので、範囲は {@link TAB} で固定する。 */
+export const SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
+
+/** `send_logs` タブの 1 行目の見出し（`infra/README.md` の手順 9 と同じ）。 */
+export const SEND_LOG_HEADERS = [
+  'request_id',
+  'target_month',
+  'customer_id',
+  'company_name',
+  'drive_file_id',
+  'file_name',
+  'to_emails',
+  'cc_emails',
+  'requested_by',
+  'approved_by',
+  'send_status',
+  'sent_at',
+  'share_status',
+  'share_expires_at',
+  'revoked_at',
+  'gmail_message_id',
+  'note'
+] as const;
+
+type Header = (typeof SEND_LOG_HEADERS)[number];
+
+/** 記録する結果。`note` は固定の理由（`send.failureReason`）。拒否では空。 */
+export type SendLogEntry = Readonly<{ status: 'REJECTED' | 'FAILED'; note: string }>;
+
+const TAB = 'send_logs!';
+const TIMEOUT_MESSAGE = 'Google Sheets request timeout';
+const DEFAULT_TIMEOUT_MS = 15_000;
+/** 追記するときに、表の先頭を探す起点。 */
+const APPEND_RANGE = `${TAB}A1`;
+
+/** `send_logs` の 1 行目が、必要な見出しを 1 つずつ持っていないことを表すエラー。値は含めない。 */
+export class SendLogSchemaError extends Error {
+  constructor() {
+    super('Invalid send_logs header');
+    this.name = 'SendLogSchemaError';
+  }
+}
+
+/** テスト差し替え用の Sheets API 最小クライアント型。 */
+export type SendLogSheetsClient = Readonly<{
+  spreadsheets: Readonly<{
+    values: Readonly<{
+      get: (
+        params: { spreadsheetId: string; range: string },
+        options?: { timeout?: number; signal?: AbortSignal }
+      ) => Promise<{ data: { values?: unknown[][] | null | undefined } }>;
+      batchGet: (
+        params: { spreadsheetId: string; ranges: string[] },
+        options?: { timeout?: number; signal?: AbortSignal }
+      ) => Promise<{ data: { valueRanges?: { values?: unknown[][] | null | undefined }[] | null | undefined } }>;
+      append: (
+        params: {
+          spreadsheetId: string;
+          range: string;
+          valueInputOption: 'RAW';
+          insertDataOption: 'INSERT_ROWS';
+          requestBody: { values: string[][] };
+        },
+        options?: { timeout?: number; signal?: AbortSignal }
+      ) => Promise<unknown>;
+    }>;
+  }>;
+}>;
+
+/** {@link createSendLogWriter} の設定。 */
+export type SendLogWriterOptions = Readonly<{
+  spreadsheetId: string;
+  logger: Logger;
+  /** 1 回の呼び出しの上限（ミリ秒、既定 15 秒）。 */
+  timeoutMs?: number;
+  /** テスト用の Sheets クライアント差し替え。 */
+  sheetsClient?: SendLogSheetsClient;
+}>;
+
+/** `send_logs` への記録。 */
+export type SendLogWriter = Readonly<{
+  /**
+   * 依頼の結果を、ファイルごとに 1 行で追記する。すでに同じ `request_id`・`drive_file_id` の行があれば、その組は書かない。
+   *
+   * @param request - 承認依頼（宛先・ファイル・依頼者・承認者を読む）。
+   * @param entry - 結果（`REJECTED`・`FAILED`）と固定の理由。
+   * @throws {SendLogSchemaError} 見出しが足りない・重複している（何も書かない。ERROR を残す）。
+   * @throws {Error} 時間切れ・Sheets の通信失敗（書けたかは不明。もう一度呼べば、組を読み直して、足りない分だけを書く）。
+   */
+  record: (request: ApprovalRequest, entry: SendLogEntry) => Promise<void>;
+}>;
+
+/** 列の番号（0 始まり）を、A1 表記の列の文字にする。 */
+const columnLetter = (index: number): string =>
+  (index < 26 ? '' : columnLetter(Math.floor(index / 26) - 1)) + String.fromCharCode(65 + (index % 26));
+
+/** `request_id`・`drive_file_id` の組を、重複の判定に使うキーにする。 */
+const pairKey = (requestId: string, fileId: string): string => `${requestId}\u0000${fileId}`;
+
+const isHeader = (name: string): name is Header => (SEND_LOG_HEADERS as readonly string[]).includes(name);
+
+/** 以前から公開が残っているファイルだけ、その状態と期限を出す（このスライスでは、公開も解除もしていない）。 */
+function shareOf(
+  file: ApprovalRequest['files'][number]
+): Pick<Record<Header, string>, 'share_status' | 'share_expires_at'> {
+  const remains = file.shareStatus === 'PUBLIC' || file.shareStatus === 'REVOKE_FAILED';
+  return {
+    share_status: remains ? file.shareStatus : 'PRIVATE',
+    share_expires_at: remains ? (file.shareExpiresAt ?? '') : ''
+  };
+}
+
+/** 記録する行（見出し → 値）。拒否では、承認者の列は空にする（`approvedBy` は拒否した人で、承認した人ではない）。 */
+function toRecords(request: ApprovalRequest, entry: SendLogEntry): Record<Header, string>[] {
+  return request.files.map(file => ({
+    request_id: request.requestId,
+    target_month: request.targetMonth,
+    customer_id: request.customer.customerId,
+    company_name: request.customer.companyName,
+    drive_file_id: file.fileId,
+    file_name: file.fileName,
+    to_emails: request.customer.toEmails.join(','),
+    cc_emails: request.customer.ccEmails.join(','),
+    requested_by: request.requestedBy,
+    approved_by: entry.status === 'REJECTED' ? '' : (request.approvedBy ?? ''),
+    send_status: entry.status,
+    sent_at: '',
+    ...shareOf(file),
+    revoked_at: '',
+    gmail_message_id: '',
+    note: entry.note
+  }));
+}
+
+/**
+ * `send_logs` への記録 {@link SendLogWriter} を生成する。
+ *
+ * @param options - スプレッドシート ID・ロガー・上限・クライアント差し替え。
+ * @returns {@link SendLogWriter} の実装。
+ */
+export function createSendLogWriter(options: SendLogWriterOptions): SendLogWriter {
+  const { spreadsheetId, logger, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
+  const client: SendLogSheetsClient =
+    options.sheetsClient ?? sheets({ version: 'v4', auth: new auth.GoogleAuth({ scopes: [SHEETS_SCOPE] }) });
+
+  /** 時間の上限を付けて呼ぶ（認証の待ちや応答の読み込みにも効く）。 */
+  const limited = <T>(call: (callOptions: { timeout: number; signal: AbortSignal }) => Promise<T>): Promise<T> =>
+    runWithTimeout(timeoutMs, TIMEOUT_MESSAGE, signal => call({ timeout: timeoutMs, signal }));
+
+  /** 1 行目の見出し。必要な見出しが 1 つずつなければ、何も書かずに止める（余分な列は残す）。 */
+  async function readHeader(): Promise<readonly string[]> {
+    const { data } = await limited(callOptions =>
+      client.spreadsheets.values.get({ spreadsheetId, range: `${TAB}1:1` }, callOptions)
+    );
+    const header = (data.values?.[0] ?? []).map(cell => String(cell ?? '').trim());
+    if (!SEND_LOG_HEADERS.every(name => header.filter(cell => cell === name).length === 1)) {
+      logger.error('send_log.header_invalid', { component: 'sheets', outcome: 'error' });
+      throw new SendLogSchemaError();
+    }
+    return header;
+  }
+
+  /** すでに書かれている `request_id`・`drive_file_id` の組。 */
+  async function readRecordedPairs(header: readonly string[]): Promise<ReadonlySet<string>> {
+    const letters = (['request_id', 'drive_file_id'] as const).map(name => columnLetter(header.indexOf(name)));
+    const { data } = await limited(callOptions =>
+      client.spreadsheets.values.batchGet(
+        { spreadsheetId, ranges: letters.map(letter => `${TAB}${letter}:${letter}`) },
+        callOptions
+      )
+    );
+    const [requestIds = [], fileIds = []] = (data.valueRanges ?? []).map(range => range.values ?? []);
+    return new Set(requestIds.map((cell, row) => pairKey(String(cell[0] ?? ''), String(fileIds[row]?.[0] ?? ''))));
+  }
+
+  async function record(request: ApprovalRequest, entry: SendLogEntry): Promise<void> {
+    const header = await readHeader();
+    const recorded = await readRecordedPairs(header);
+    const rows = toRecords(request, entry)
+      .filter(row => !recorded.has(pairKey(row.request_id, row.drive_file_id)))
+      .map(row => header.map(name => (isHeader(name) ? row[name] : '')));
+    if (rows.length === 0) return;
+    await limited(callOptions =>
+      client.spreadsheets.values.append(
+        {
+          spreadsheetId,
+          range: APPEND_RANGE,
+          valueInputOption: 'RAW',
+          insertDataOption: 'INSERT_ROWS',
+          requestBody: { values: rows }
+        },
+        callOptions
+      )
+    );
+  }
+
+  return { record };
+}
