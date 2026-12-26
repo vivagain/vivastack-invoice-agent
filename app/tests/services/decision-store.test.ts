@@ -1,6 +1,6 @@
 import { Timestamp } from '@google-cloud/firestore';
 import { describe, expect, test, vi } from 'vitest';
-import type { DecisionExamination } from '../../src/services/decision-examination.ts';
+import type { ApprovalExamination, RejectionExamination } from '../../src/services/decision-examination.ts';
 import { createDecisionStore, type DecisionLookup } from '../../src/services/decision-store.ts';
 import { approvalRequest, REQUEST_ID } from '../approval-request-fixture.ts';
 import { createFakeFirestore } from '../fake-firestore.ts';
@@ -121,14 +121,14 @@ describe('createDecisionStore.getApprovalRequest', () => {
 
 const NOW = new Date('2026-10-15T02:00:00.000Z');
 const USER = 'U0000001';
-const OUTCOME_REPLY: DecisionExamination = {
+const OUTCOME_REPLY: RejectionExamination = {
   kind: 'reply',
   reason: 'rejected',
   log: { level: 'info', event: 'decision.already_handled', outcome: 'already_handled' }
 };
 
 /** 保存された文書が `PENDING` なら確定し、それ以外は返事にする、単純な判定。 */
-const examinePending = (lookup: DecisionLookup): DecisionExamination =>
+const examinePending = (lookup: DecisionLookup): RejectionExamination =>
   lookup.kind === 'found' && lookup.request.status === 'PENDING'
     ? { kind: 'proceed', action: 'reject', request: lookup.request }
     : OUTCOME_REPLY;
@@ -171,7 +171,7 @@ describe('createDecisionStore.confirmRejection', () => {
 
   test.each([
     ['a reply', OUTCOME_REPLY],
-    ['a redisplay', { kind: 'redisplay', request: approvalRequest() } as DecisionExamination]
+    ['a redisplay', { kind: 'redisplay', request: approvalRequest() } as RejectionExamination]
   ])('writes nothing and returns the judgement when it is %s', async (_name, judgement) => {
     const stored = approvalRequest({ status: 'REJECTED', approvedBy: USER });
     const { db, docs } = createFakeFirestore({ [PATH]: stored });
@@ -195,7 +195,9 @@ describe('createDecisionStore.confirmRejection', () => {
         requestId: REQUEST_ID,
         userId: USER,
         examine: lookup =>
-          lookup.kind === 'found' ? { kind: 'proceed', action: 'approve', request: lookup.request } : OUTCOME_REPLY
+          (lookup.kind === 'found'
+            ? { kind: 'proceed', action: 'approve', request: lookup.request }
+            : OUTCOME_REPLY) as unknown as RejectionExamination
       })
     ).rejects.toThrow('not a rejection');
     expect(docs.get(PATH)).toEqual(stored);
@@ -245,7 +247,7 @@ describe('createDecisionStore.confirmRejection', () => {
     const missing = createFakeFirestore();
     const broken = createFakeFirestore({ [PATH]: { ...withoutFiles, status: 'PENDING' } });
     const seen: DecisionLookup[] = [];
-    const examine = (lookup: DecisionLookup): DecisionExamination => {
+    const examine = (lookup: DecisionLookup): RejectionExamination => {
       seen.push(lookup);
       return OUTCOME_REPLY;
     };
@@ -336,5 +338,82 @@ describe('createDecisionStore.markNotified', () => {
       'approval request is not rejected'
     );
     expect(docs).toEqual(before);
+  });
+});
+
+describe('createDecisionStore.confirmApproval', () => {
+  const REPLY: ApprovalExamination = {
+    kind: 'reply',
+    reason: 'processing',
+    log: { level: 'info', event: 'decision.already_handled', outcome: 'already_handled' }
+  };
+
+  test.each([
+    ['a reply', REPLY],
+    ['a resume', { kind: 'resume', request: approvalRequest() } as ApprovalExamination]
+  ])('writes nothing, and takes no lock, when the judgement is %s', async (_name, judgement) => {
+    const { db, docs } = createFakeFirestore({ [PATH]: approvalRequest() });
+
+    const result = await createDecisionStore(db, () => NOW).confirmApproval({
+      requestId: REQUEST_ID,
+      userId: USER,
+      examine: () => judgement
+    });
+
+    expect(result).toBe(judgement);
+    expect([...docs.keys()]).toEqual([PATH]);
+    expect(docs.get(PATH)).toEqual(approvalRequest());
+  });
+
+  test('writes nothing and throws when the judgement lets a rejection proceed (it is not an approval)', async () => {
+    const { db, docs } = createFakeFirestore({ [PATH]: approvalRequest({ files: [] }) });
+
+    await expect(
+      createDecisionStore(db, () => NOW).confirmApproval({
+        requestId: REQUEST_ID,
+        userId: USER,
+        examine: lookup =>
+          (lookup.kind === 'found'
+            ? { kind: 'proceed', action: 'reject', request: lookup.request }
+            : REPLY) as unknown as ApprovalExamination
+      })
+    ).rejects.toThrow('not an approval');
+    expect(docs.get(PATH)?.status).toBe('PENDING');
+    expect([...docs.keys()]).toEqual([PATH]);
+  });
+
+  test('re-reads the document in the transaction, and approves a request with no file without any lock', async () => {
+    const { db, docs } = createFakeFirestore({ [PATH]: approvalRequest({ files: [] }) });
+    const examine = vi.fn(
+      (lookup: DecisionLookup): ApprovalExamination =>
+        lookup.kind === 'found' ? { kind: 'proceed', action: 'approve', request: lookup.request } : REPLY
+    );
+
+    const result = await createDecisionStore(db, () => NOW).confirmApproval({
+      requestId: REQUEST_ID,
+      userId: USER,
+      examine
+    });
+
+    expect(result.kind).toBe('proceed');
+    expect(examine).toHaveBeenCalledExactlyOnceWith({ kind: 'found', request: approvalRequest({ files: [] }) });
+    expect(docs.get(PATH)).toMatchObject({ status: 'PROCESSING', approvedBy: USER });
+    expect([...docs.keys()]).toEqual([PATH]);
+  });
+
+  test('refuses a request id that cannot be a document id, and lets a timeout out', async () => {
+    const { db } = createFakeFirestore();
+    const slow = {
+      collection: () => ({ doc: () => ({}) }),
+      runTransaction: () => new Promise(() => {})
+    } as unknown as typeof db;
+    const params = { userId: USER, examine: () => REPLY };
+
+    await expect(createDecisionStore(db).confirmApproval({ ...params, requestId: '__x__' })).rejects.toThrow(
+      'Invalid eventId'
+    );
+    await expect(
+      createDecisionStore(slow, { transactionTimeoutMs: 10 }).confirmApproval({ ...params, requestId: REQUEST_ID })
+    ).rejects.toThrow(/timeout/i);
   });
 });

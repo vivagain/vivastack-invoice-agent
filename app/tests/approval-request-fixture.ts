@@ -58,6 +58,7 @@ export const approvalRequest = (patch: Partial<ApprovalRequest> = {}): ApprovalR
   requestedBy: 'U0000002',
   approvedBy: null,
   notifiedAt: null,
+  send: null,
   status: 'PENDING',
   customer: {
     customerId: 'CLS',
@@ -76,3 +77,31 @@ export const approvalRequest = (patch: Partial<ApprovalRequest> = {}): ApprovalR
   updatedAt: Timestamp.fromDate(CREATED_AT),
   ...patch
 });
+
+/** 承認の確定の直後の `send`（排他なし・排他を取れた回数 0）。 */
+export const sendState = (
+  patch: Partial<NonNullable<ApprovalRequest['send']>> = {}
+): NonNullable<ApprovalRequest['send']> => ({
+  phase: 'CHECKING',
+  leaseToken: null,
+  leaseUntil: null,
+  attempts: 0,
+  startedAt: Timestamp.fromDate(new Date('2026-10-15T02:00:00.000Z')),
+  failureReason: null,
+  ...patch
+});
+
+/**
+ * 承認が確定した（`PROCESSING`）依頼。ファイルは 2 件（請求書のキーは同じ、ファイル ID は別）。
+ *
+ * @param patch - 上書きする項目。
+ * @returns {@link ApprovalRequest}。
+ */
+export const processingRequest = (patch: Partial<ApprovalRequest> = {}): ApprovalRequest =>
+  approvalRequest({
+    status: 'PROCESSING',
+    approvedBy: 'U0000001',
+    files: [approvalFile('VS26-1031-01_CLS.pdf'), approvalFile('VS26-1031-02_CLS.pdf')],
+    send: sendState(),
+    ...patch
+  });

@@ -1,6 +1,6 @@
 /**
  * @module services/tasks-rest
- * Cloud Tasks の REST API で `prepare`・`decision` タスクを作る。Slack の受け口を速く起動させるため、Google のライブラリを使わない。
+ * Cloud Tasks の REST API で `prepare`・`decision`・`send` タスクを作る。Slack の受け口を速く起動させるため、Google のライブラリを使わない。
  */
 import { assertValidEventId } from '../domain/event-id.ts';
 import type { DecisionTaskPayload } from '../domain/slack-interaction.ts';
@@ -10,6 +10,8 @@ const TASKS_API = 'https://cloudtasks.googleapis.com/v2';
 const TOKEN_URL = 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
 const DEFAULT_TIMEOUT_MS = 2000;
 const DISPATCH_DEADLINE = '180s';
+/** 送信のタスクの期限。1 回の処理の上限（300 秒）に合わせる。 */
+const SEND_DISPATCH_DEADLINE = '300s';
 const TOKEN_EXPIRY_MARGIN_MS = 60_000;
 const UNAUTHORIZED = 401;
 const CONFLICT = 409;
@@ -22,6 +24,12 @@ export type EnqueuePrepareTask = (payload: PrepareTaskPayload) => Promise<Enqueu
 
 /** `decision` タスク（承認・拒否のボタンの操作）を投入する関数。失敗したら例外を投げる。 */
 export type EnqueueDecisionTask = (payload: DecisionTaskPayload) => Promise<void>;
+
+/** `send` タスク（承認の確定の後の送信）を投入する関数。名前は `send-<requestId>`。同じ依頼のタスクがすでにあれば `duplicate`。失敗したら例外を投げる。 */
+export type EnqueueSendTask = (payload: SendTaskPayload) => Promise<EnqueueResult>;
+
+/** `send` タスクの本文。宛先・ファイル・承認者は含めず、本体が Firestore から読む（D3）。 */
+export type SendTaskPayload = Readonly<{ requestId: string }>;
 
 /** {@link TaskRequestError} の、失敗した段階。 */
 export type TaskRequestErrorCode = 'token_failed' | 'create_task_failed';
@@ -69,6 +77,8 @@ export type RestTaskEnqueuerOptions = Readonly<{
 export type RestTaskEnqueuer = Readonly<{
   enqueuePrepareTask: EnqueuePrepareTask;
   enqueueDecisionTask: EnqueueDecisionTask;
+  /** `…-send` のキューに投入する（`queue` に送信のキューを渡したときだけ使う）。 */
+  enqueueSendTask: EnqueueSendTask;
   /** トークンを先に取り始める。待たず、失敗しても例外を投げない（次の投入が取り直す）。 */
   prefetchToken: () => void;
 }>;
@@ -148,8 +158,9 @@ async function withinDeadline<T>(start: () => Promise<T>, signal: AbortSignal): 
 }
 
 /**
- * Cloud Run のサービスアカウントで `prepare`・`decision` タスクを投入するクライアントを生成する。
+ * Cloud Run のサービスアカウントで `prepare`・`decision`・`send` タスクを投入するクライアントを生成する。キューごとに 1 つ作り、そのキューに合う関数だけを使う。
  * `prepare` は、タスクの名前に `event_id` を使うので、Slack が再送したイベントは `duplicate` になる。
+ * `send` は、名前を `send-<requestId>` にする。同じ依頼のタスクが 2 つ動かないので、再試行で投入し直しても `duplicate` になり、成功と同じに扱える。
  * `decision` は、名前を付けない（同じ名前を先に使われると、本物の操作が重複として消えるため。押した人ごとの操作は、本体が判定する）。
  *
  * @param options - キュー・送信先・OIDC のアカウントの設定。
@@ -178,11 +189,16 @@ export function createRestTaskEnqueuer(options: RestTaskEnqueuerOptions): RestTa
    * 本体の `path` に POST するタスクを作る。`taskId` があれば名前にして、同じ名前のタスクを `duplicate` にする。
    * 名前がなければ、毎回新しいタスクになる。
    */
-  async function enqueueTask(path: string, payload: unknown, taskId?: string): Promise<EnqueueResult> {
+  async function enqueueTask(
+    path: string,
+    payload: unknown,
+    taskId?: string,
+    dispatchDeadline = DISPATCH_DEADLINE
+  ): Promise<EnqueueResult> {
     const signal = AbortSignal.timeout(timeoutMs);
     const task = {
       ...(taskId !== undefined && { name: `${parent}/tasks/${taskId}` }),
-      dispatchDeadline: DISPATCH_DEADLINE,
+      dispatchDeadline,
       httpRequest: {
         httpMethod: 'POST',
         url: `${options.serviceUrl}${path}`,
@@ -213,9 +229,15 @@ export function createRestTaskEnqueuer(options: RestTaskEnqueuerOptions): RestTa
     await enqueueTask('/internal/tasks/decision', payload);
   };
 
+  const enqueueSendTask: EnqueueSendTask = async payload => {
+    assertValidEventId(payload.requestId);
+    return enqueueTask('/internal/tasks/send', payload, `send-${payload.requestId}`, SEND_DISPATCH_DEADLINE);
+  };
+
   return {
     enqueuePrepareTask,
     enqueueDecisionTask,
+    enqueueSendTask,
     prefetchToken: () => {
       token.get().catch(() => undefined);
     }

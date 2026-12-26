@@ -24,6 +24,7 @@ function setup(
   const {
     enqueuePrepareTask: enqueue,
     enqueueDecisionTask: enqueueDecision,
+    enqueueSendTask: enqueueSend,
     prefetchToken
   } = createRestTaskEnqueuer({
     projectId: 'p-1',
@@ -39,6 +40,7 @@ function setup(
   return {
     enqueue,
     enqueueDecision,
+    enqueueSend,
     prefetchToken,
     fetchImpl,
     callsTo,
@@ -225,6 +227,55 @@ describe('createRestTaskEnqueuer', () => {
 
       expect(callsTo(TOKEN_URL)).toHaveLength(2);
       expect(callsTo(TASKS_URL)).toHaveLength(2);
+    });
+  });
+
+  describe('enqueueSendTask', () => {
+    test('names the task send-<requestId>, with only the request id, and gives it the 300 seconds of one run', async () => {
+      const { enqueueSend, callsTo } = setup(() => Response.json({}));
+
+      expect(await enqueueSend({ requestId: 'Ev0001' })).toBe('created');
+
+      const { task } = JSON.parse(String(callsTo(TASKS_URL)[0]?.[1]?.body));
+      expect(task).toMatchObject({
+        name: `${QUEUE}/tasks/send-Ev0001`,
+        dispatchDeadline: '300s',
+        httpRequest: {
+          httpMethod: 'POST',
+          url: 'https://app.example.com/internal/tasks/send',
+          oidcToken: { serviceAccountEmail: 'tasks@p-1.iam.gserviceaccount.com', audience: 'https://app.example.com' }
+        }
+      });
+      expect(JSON.parse(Buffer.from(task.httpRequest.body, 'base64').toString('utf8'))).toEqual({
+        requestId: 'Ev0001'
+      });
+    });
+
+    test('reports a task of the same name as a duplicate, so that a retried approval succeeds', async () => {
+      const { enqueueSend } = setup(() => Response.json({ error: { status: 'ALREADY_EXISTS' } }, { status: 409 }));
+
+      expect(await enqueueSend({ requestId: 'Ev0001' })).toBe('duplicate');
+    });
+
+    test('does not take an aborted conflict (also 409) for a duplicate', async () => {
+      const { enqueueSend } = setup(() => Response.json({ error: { status: 'ABORTED' } }, { status: 409 }));
+
+      await expect(enqueueSend({ requestId: 'Ev0001' })).rejects.toMatchObject({ code: 'create_task_failed' });
+    });
+
+    test('refuses an invalid request id before any request', async () => {
+      const { enqueueSend, fetchImpl } = setup(() => Response.json({}));
+
+      await expect(enqueueSend({ requestId: '../x' })).rejects.toThrow();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    });
+
+    test('keeps the 180 seconds of the prepare and decision tasks', async () => {
+      const { enqueue, callsTo } = setup(() => Response.json({}));
+
+      await enqueue(payload);
+
+      expect(JSON.parse(String(callsTo(TASKS_URL)[0]?.[1]?.body)).task.dispatchDeadline).toBe('180s');
     });
   });
 });

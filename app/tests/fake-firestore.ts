@@ -1,6 +1,6 @@
 /**
  * @module tests/fake-firestore
- * Firestore のトランザクションと `getAll`、1 文書の読み取り（`doc(id).get()`）、1 項目の `in` の検索（`collection().where(field, 'in', values).get()`）だけを模した、
+ * Firestore のトランザクション（読み取り・`set`・`update`・`delete`）と `getAll`、1 文書の読み取り（`doc(id).get()`）、1 項目の `in` の検索（`collection().where(field, 'in', values).get()`）だけを模した、
  * メモリ上のテスト用クライアント。複数のテストで共有する。
  */
 import type { Firestore } from '@google-cloud/firestore';
@@ -39,7 +39,7 @@ export function createFakeFirestore(
 
   /** トランザクションの関数を 1 回呼ぶ。書いたものは、関数が終わってから返す（反映は呼び出し側）。 */
   const attempt = async <T>(fn: (tx: unknown) => Promise<T>) => {
-    const staged = new Map<string, StoredDoc>();
+    const staged = new Map<string, StoredDoc | null>();
     const tx = {
       get: async (ref: { path: string }) => {
         const data = docs.get(ref.path);
@@ -50,6 +50,9 @@ export function createFakeFirestore(
       },
       set: (ref: { path: string }, data: StoredDoc) => {
         staged.set(ref.path, { ...data });
+      },
+      delete: (ref: { path: string }) => {
+        staged.set(ref.path, null);
       },
       update: (ref: { path: string }, patch: StoredDoc) => {
         const current = staged.get(ref.path) ?? docs.get(ref.path);
@@ -73,7 +76,8 @@ export function createFakeFirestore(
     }
     const { result, staged } = await attempt(fn);
     for (const [key, value] of staged.entries()) {
-      docs.set(key, value);
+      if (value === null) docs.delete(key);
+      else docs.set(key, value);
     }
     return result;
   };

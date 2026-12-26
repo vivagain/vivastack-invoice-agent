@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { createApp, type InternalAppRoutes } from '../src/app.ts';
 import { createInternalDecisionHandler } from '../src/handlers/internal-decision.ts';
 import { createInternalPrepareHandler } from '../src/handlers/internal-prepare.ts';
+import { createInternalSendHandler } from '../src/handlers/internal-send.ts';
 import { createInternalOidcAuth } from '../src/utils/oidc-auth.ts';
 import { createCapturingLogger } from './helpers.ts';
 
@@ -273,25 +274,28 @@ describe('/internal/* protection and routing', () => {
       prepareService: { handlePrepareTask },
       logger
     });
-    const handleDecision = vi.fn(async () => 'not_available' as const);
+    const handleDecision = vi.fn(async () => 'invalid' as const);
     const decisionHandler = createInternalDecisionHandler({
       allowedChannelId: 'C0000001',
       decisionService: { handleDecision },
       logger
     });
+    const handleSend = vi.fn(async () => 'failed' as const);
+    const sendHandler = createInternalSendHandler({ sendService: { handleSend }, logger });
     const app = createApp(logger, VERSION, addRoutes, {
       oidcAuth,
       prepareOidcAuth,
       prepareHandler,
       decisionOidcAuth,
-      decisionHandler
+      decisionHandler,
+      sendHandler
     });
     const server = await new Promise<ReturnType<Express['listen']>>(resolve => {
       const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
     });
     servers.push(server);
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    return { base, lines, handlePrepareTask, handleDecision };
+    return { base, lines, handlePrepareTask, handleDecision, handleSend };
   }
 
   test('denies /internal/tasks/prepare by default even when internal routes are omitted', async () => {
@@ -557,7 +561,7 @@ describe('/internal/* protection and routing', () => {
 
       const accepted = await call(base, '/internal/tasks/decision', INTAKE_JWT);
       expect(accepted.status).toBe(200);
-      expect(await accepted.json()).toEqual({ status: 'not_available' });
+      expect(await accepted.json()).toEqual({ status: 'invalid' });
       expect(handleDecision).toHaveBeenCalledOnce();
 
       const tasks = await call(base, '/internal/tasks/decision', VALID_JWT);
@@ -569,14 +573,15 @@ describe('/internal/* protection and routing', () => {
       expect(handleDecision).toHaveBeenCalledOnce();
     });
 
-    test('keeps prepare open to both accounts and a route for send closed to the intake account', async () => {
-      const { base, handlePrepareTask, handleDecision } = await serveWithInternal();
+    test('keeps prepare open to both accounts and send closed to the intake account', async () => {
+      const { base, handlePrepareTask, handleDecision, handleSend } = await serveWithInternal();
 
       expect((await call(base, '/internal/tasks/prepare', INTAKE_JWT, 'POST', PREPARE_BODY_OF_TEST)).status).toBe(200);
       expect((await call(base, '/internal/tasks/prepare', VALID_JWT, 'POST', PREPARE_BODY_OF_TEST)).status).toBe(200);
       expect((await call(base, '/internal/tasks/send', INTAKE_JWT)).status).toBe(403);
       expect(handlePrepareTask).toHaveBeenCalledTimes(2);
       expect(handleDecision).not.toHaveBeenCalled();
+      expect(handleSend).not.toHaveBeenCalled();
     });
 
     test('checks the account before it reads the body, and keeps the body small', async () => {
@@ -598,7 +603,6 @@ describe('/internal/* protection and routing', () => {
       ['a double slash at the start', 'POST', '//internal/tasks/decision', 404, 404],
       ['a percent-encoded letter', 'POST', '/internal/tasks/%64ecision', 403, 404],
       ['a percent-encoded prefix', 'POST', '/%69nternal/tasks/decision', 404, 404],
-      ['the send route', 'POST', '/internal/tasks/send', 403, 404],
       ['the GET method', 'GET', '/internal/tasks/decision', 403, 404],
       ['the PUT method', 'PUT', '/internal/tasks/decision', 403, 404],
       ['the DELETE method', 'DELETE', '/internal/tasks/decision', 403, 404],
@@ -621,6 +625,55 @@ describe('/internal/* protection and routing', () => {
       expect((await call(base, '/internal/tasks/decision', INTAKE_JWT, 'OPTIONS')).status).toBe(403);
       expect((await call(base, '/internal/tasks/decision', VALID_JWT, 'OPTIONS')).status).toBe(404);
       expect(handleDecision).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('/internal/tasks/send (the send task)', () => {
+    const SEND_BODY = JSON.stringify({ requestId: 'Ev123' });
+    const call = (base: string, path: string, token: string | undefined, method = 'POST', body = SEND_BODY) =>
+      fetch(`${base}${path}`, {
+        method,
+        headers: {
+          connection: 'close',
+          'content-type': 'application/json',
+          ...(token !== undefined && { authorization: `Bearer ${token}` })
+        },
+        ...(method === 'POST' ? { body } : {})
+      });
+
+    test('lets only the tasks account call send; the intake account and others get 403, no token gets 401', async () => {
+      const { base, handleSend } = await serveWithInternal();
+
+      const accepted = await call(base, '/internal/tasks/send', VALID_JWT);
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toEqual({ status: 'failed' });
+      expect(handleSend).toHaveBeenCalledExactlyOnceWith('Ev123');
+
+      expect((await call(base, '/internal/tasks/send', INTAKE_JWT)).status).toBe(403);
+      expect((await call(base, '/internal/tasks/send', OTHER_JWT)).status).toBe(403);
+      expect((await call(base, '/internal/tasks/send', undefined)).status).toBe(401);
+      expect(handleSend).toHaveBeenCalledOnce();
+    });
+
+    test('checks the account before it reads the body', async () => {
+      const { base, handleSend } = await serveWithInternal();
+
+      expect((await call(base, '/internal/tasks/send', INTAKE_JWT, 'POST', '{invalid-json')).status).toBe(403);
+      expect((await call(base, '/internal/tasks/send', VALID_JWT, 'POST', 'x'.repeat(5000))).status).toBe(413);
+      expect(handleSend).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['a trailing slash', 'POST', '/internal/tasks/send/'],
+      ['another case', 'POST', '/internal/tasks/SEND'],
+      ['the GET method', 'GET', '/internal/tasks/send']
+    ])('does not run the handler for %s, even for the tasks account', async (_name, method, path) => {
+      const { base, handleSend } = await serveWithInternal();
+
+      const response = await call(base, path, VALID_JWT, method);
+
+      expect(response.status).toBe(404);
+      expect(handleSend).not.toHaveBeenCalled();
     });
   });
 });

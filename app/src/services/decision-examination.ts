@@ -15,15 +15,7 @@ import type { ApprovalRequest } from './firestore.ts';
 
 /** 本人に返した理由。`/internal/tasks/decision` の応答の `status` にもなる。 */
 export type DecisionReply =
-  | 'invalid'
-  | 'processing'
-  | 'sent'
-  | 'rejected'
-  | 'failed'
-  | 'send_unknown'
-  | 'expired'
-  | 'not_approver'
-  | 'not_available';
+  'invalid' | 'processing' | 'sent' | 'rejected' | 'failed' | 'send_unknown' | 'expired' | 'not_approver' | 'locked';
 
 /**
  * 承認依頼の読み取り結果。
@@ -43,19 +35,41 @@ export type DecisionLogEntry = Readonly<{
   problems?: readonly string[];
 }>;
 
-/**
- * 操作の判定の結果。
- * - `reply`：本人だけに `reason` の返事を出す。状態は変えない。`threadTs` は、返事を出すスレッド（別のチャンネルのときなど、使えないときはない）。
- * - `proceed`：①〜⑤をすべて通った。依頼は `PENDING`（確定してよい）。`action` は、確かめた操作の種類（確定する側が、操作の種類を取り違えないための印）。
- * - `redisplay`：①②を通り、`REJECTED` で、押した人が拒否した人と同じで、結果の表示（`notifiedAt`）がまだ済んでいない。表示だけをやり直す。
- */
-export type DecisionExamination =
-  | Readonly<{ kind: 'reply'; reason: DecisionReply; threadTs?: string | undefined; log: DecisionLogEntry }>
-  | Readonly<{ kind: 'proceed'; action: DecisionTaskPayload['action']; request: ApprovalRequest }>
-  | Readonly<{ kind: 'redisplay'; request: ApprovalRequest }>;
+/** 返事を出す判定の結果。`threadTs` は、返事を出すスレッド（別のチャンネルのときなど、使えないときはない）。 */
+type ReplyExamination = Readonly<{
+  kind: 'reply';
+  reason: DecisionReply;
+  threadTs?: string | undefined;
+  log: DecisionLogEntry;
+}>;
 
-/** 返事を出す判定の結果。 */
-type ReplyExamination = Extract<DecisionExamination, { kind: 'reply' }>;
+/** ①〜⑤をすべて通った。依頼は `PENDING`（確定してよい）。`action` は、確かめた操作の種類（確定する側が、操作の種類を取り違えないための印）。 */
+type ProceedExamination<Action extends DecisionTaskPayload['action']> = Readonly<{
+  kind: 'proceed';
+  action: Action;
+  request: ApprovalRequest;
+}>;
+
+/**
+ * 拒否の判定の結果。`reply`（本人だけに返事を出す。状態は変えない）・`proceed`（確定してよい）・
+ * `redisplay`（①②を通り、`REJECTED` で、押した人が拒否した人と同じで、結果の表示（`notifiedAt`）がまだ済んでいない。表示だけをやり直す）。
+ */
+export type RejectionExamination =
+  ReplyExamination | ProceedExamination<'reject'> | Readonly<{ kind: 'redisplay'; request: ApprovalRequest }>;
+
+/**
+ * 承認の判定の結果。`reply`・`proceed` のほかに、
+ * `resume`（①②を通り、`PROCESSING` で、押した人が承認した人と同じで、送信のタスクがまだ動いていない。確定は済んでいるので、その後の表示・知らせ・投入をやり直す）。
+ */
+export type ApprovalExamination =
+  ReplyExamination | ProceedExamination<'approve'> | Readonly<{ kind: 'resume'; request: ApprovalRequest }>;
+
+/** 操作の判定の結果。 */
+export type DecisionExamination = RejectionExamination | ApprovalExamination;
+
+/** 操作の種類で狭めた、検証済みの操作。 */
+export type RejectionPayload = DecisionTaskPayload & Readonly<{ action: 'reject' }>;
+export type ApprovalPayload = DecisionTaskPayload & Readonly<{ action: 'approve' }>;
 
 /** 判定に使う、操作に依らない条件。 */
 export type ExaminationContext = Readonly<{
@@ -65,9 +79,13 @@ export type ExaminationContext = Readonly<{
   now: Date;
 }>;
 
+/** 操作を受け付けない状態（`PENDING` 以外）。 */
+type DecidedStatus = Exclude<ApprovalRequest['status'], 'PENDING'>;
+
 /** `PENDING` 以外の状態に返す理由。`POSTING`（投稿の確定前）は、押せるはずがないので無効とする。 */
-const REPLY_BY_STATUS: Readonly<Record<Exclude<ApprovalRequest['status'], 'PENDING'>, DecisionReply>> = {
+const REPLY_BY_STATUS: Readonly<Record<DecidedStatus, DecisionReply>> = {
   POSTING: 'invalid',
+  // 送信の成功を保存した後（`SENT_SAVED`）は、`replyForStatus` が `sent` にする
   PROCESSING: 'processing',
   SENT: 'sent',
   REJECTED: 'rejected',
@@ -75,6 +93,10 @@ const REPLY_BY_STATUS: Readonly<Record<Exclude<ApprovalRequest['status'], 'PENDI
   SEND_UNKNOWN: 'send_unknown',
   EXPIRED: 'expired'
 };
+
+/** `PENDING` 以外の状態に返す理由。送信の成功を保存した後の `PROCESSING` は「送信済み」。 */
+const replyForStatus = (request: ApprovalRequest, status: DecidedStatus): DecisionReply =>
+  status === 'PROCESSING' && request.send?.phase === 'SENT_SAVED' ? 'sent' : REPLY_BY_STATUS[status];
 
 const isApprover = (approvers: ApproverPolicy, userId: string): boolean =>
   approvers.kind === 'anyone' || approvers.userIds.includes(userId);
@@ -134,7 +156,7 @@ function checkStatus(
   if (request.status !== 'PENDING') {
     return {
       kind: 'reply',
-      reason: REPLY_BY_STATUS[request.status],
+      reason: replyForStatus(request, request.status),
       threadTs,
       log: { level: 'info', event: 'decision.already_handled', outcome: 'already_handled' }
     };
@@ -169,13 +191,35 @@ const isRedisplayOfRejection = (request: ApprovalRequest, payload: DecisionTaskP
   request.notifiedAt === null;
 
 /**
+ * 承認の確定の後、送信のタスクの投入をやり直す場合か。条件は、`PROCESSING`・押したのが承認・承認した人と押した人が同じ・
+ * 送信がまだ始まっていない（`CHECKING` で、排他を取れた回数が 0）、のすべて。
+ * 投入の失敗の再試行と、同じ人がもう一度押した場合を区別できないので、どちらも表示・知らせ・投入のやり直し（投入は、同じ名前なら重複で成功）にする。
+ */
+const isResumeOfApproval = (request: ApprovalRequest, payload: DecisionTaskPayload): boolean =>
+  request.status === 'PROCESSING' &&
+  payload.action === 'approve' &&
+  request.approvedBy === payload.userId &&
+  request.send?.phase === 'CHECKING' &&
+  request.send.attempts === 0;
+
+/**
  * 操作を、保存済みの文書（の読み取り結果）に対して確かめる。副作用はない。同じ入力には同じ結果を返す。
  *
  * @param lookup - 文書の読み取り結果。
  * @param payload - 検証済みの操作（承認コードの平文を含む。結果にも含めない）。
  * @param context - 承認者と現在時刻。
- * @returns 返事・確定してよい（`proceed`）・表示のやり直し（`redisplay`）のどれか。
+ * @returns 拒否なら返事・確定してよい（`proceed`）・表示のやり直し（`redisplay`）、承認なら返事・`proceed`・表示と知らせと投入のやり直し（`resume`）。
  */
+export function examineDecision(
+  lookup: DecisionLookup,
+  payload: RejectionPayload,
+  context: ExaminationContext
+): RejectionExamination;
+export function examineDecision(
+  lookup: DecisionLookup,
+  payload: ApprovalPayload,
+  context: ExaminationContext
+): ApprovalExamination;
 export function examineDecision(
   lookup: DecisionLookup,
   payload: DecisionTaskPayload,
@@ -185,5 +229,11 @@ export function examineDecision(
   if (checked.kind === 'reply') return checked;
   const { request } = checked;
   if (isRedisplayOfRejection(request, payload)) return { kind: 'redisplay', request };
-  return checkStatus(request, payload, context) ?? { kind: 'proceed', action: payload.action, request };
+  if (isResumeOfApproval(request, payload)) return { kind: 'resume', request };
+  return (
+    checkStatus(request, payload, context) ??
+    (payload.action === 'approve'
+      ? { kind: 'proceed', action: 'approve', request }
+      : { kind: 'proceed', action: 'reject', request })
+  );
 }

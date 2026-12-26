@@ -344,6 +344,30 @@ export const FileStateSchema = z
 /** 検証済みの `file_states` 文書。 */
 export type FileState = z.infer<typeof FileStateSchema>;
 
+/** 送信の途中の段階（`send.phase`）。このスライスで動くのは `CHECKING` だけ。 */
+export const SEND_PHASES = ['CHECKING', 'DRAFTED', 'PUBLISHING', 'SENDING', 'SENT_SAVED', 'ROLLING_BACK'] as const;
+
+/**
+ * `approval_requests` の `send`（送信の状態。承認が確定したときに作る）。後のスライスが足す項目（`draftId` など）は、ここでは読まない。
+ * 書き換えるときは、文書の元の `send` を広げて、この型にない項目を消さないこと。
+ *
+ * - `leaseToken`・`leaseUntil`: 実行の排他（330 秒）。誰も持っていなければ `null`。
+ * - `attempts`: 排他を**取れた**回数（Cloud Tasks のヘッダの回数は使わない）。
+ * - `startedAt`: 承認を確定して `PROCESSING` にした日時。45 分の規則の起点。
+ * - `failureReason`: 中止の固定の理由コード（`FAILED` のとき）。
+ */
+export const SendStateSchema = z.object({
+  phase: z.enum(SEND_PHASES),
+  leaseToken: z.string().nullable(),
+  leaseUntil: timestampSchema.nullable(),
+  attempts: z.number().int().nonnegative(),
+  startedAt: timestampSchema,
+  failureReason: z.string().nullable().default(null)
+});
+
+/** 検証済みの `send`。 */
+export type SendState = z.infer<typeof SendStateSchema>;
+
 /**
  * `approval_requests/{requestId}`（`requestId === eventId`）の正本契約。
  * Phase 5・6 が承認・失効の対象にするのは `PENDING` のみ。`POSTING` は Slack 投稿の前に作り、投稿の確定後に `PENDING` へ進める。
@@ -353,6 +377,8 @@ export type FileState = z.infer<typeof FileStateSchema>;
  *
  * `approvedBy`: 操作（承認または拒否）を確定した人。`REJECTED` では、拒否した人を指す（承認した人ではない）。
  *   承認者として読むのは、承認が確定した状態（`PROCESSING`・`SENT`・`FAILED`・`SEND_UNKNOWN`）のときだけにし、状態を見ずに承認者として扱わない。
+ *
+ * `send`: 送信の状態（{@link SendStateSchema}）。承認が確定する前（`POSTING`・`PENDING`・`REJECTED`・`EXPIRED`）は `null`。項目がなければ `null` として読む。
  *
  * `notifiedAt`: 結果の表示（拒否では、プレビューを「拒否しました」に替えること）が済んだ日時。済んでいなければ `null`。
  *   この項目ができる前に作られた文書（`dev` の `PENDING`）にはないので、なくても契約に合い、`null` として読む。新しい文書は `null` で作る。
@@ -374,6 +400,7 @@ export const ApprovalRequestSchema = z.object({
   requestedBy: z.string(),
   approvedBy: z.string().nullable(),
   notifiedAt: timestampSchema.nullable().default(null),
+  send: SendStateSchema.nullable().default(null),
   status: z.enum(['POSTING', 'PENDING', 'PROCESSING', 'SENT', 'REJECTED', 'FAILED', 'EXPIRED', 'SEND_UNKNOWN']),
   customer: z.object({
     customerId: z.string(),
@@ -417,7 +444,7 @@ export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 /** {@link ApprovalStore.beginApprovalPosting} に渡す、ストアが状態・時刻を補う前の承認依頼。 */
 export type ApprovalRequestDraft = Omit<
   ApprovalRequest,
-  'status' | 'previewMessageTs' | 'approvedBy' | 'notifiedAt' | 'createdAt' | 'expiresAt' | 'updatedAt'
+  'status' | 'previewMessageTs' | 'approvedBy' | 'notifiedAt' | 'send' | 'createdAt' | 'expiresAt' | 'updatedAt'
 >;
 
 /** 送信履歴の参照と、承認依頼の投稿前後の保存を行うストア。更新はすべて `prepare` 実行リースを検証する。 */
@@ -561,6 +588,7 @@ export function createApprovalStore(
           previewMessageTs: null,
           approvedBy: null,
           notifiedAt: null,
+          send: null,
           createdAt: nowTs,
           expiresAt: Timestamp.fromMillis(now.getTime() + APPROVAL_TTL_MS),
           updatedAt: nowTs

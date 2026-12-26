@@ -9,6 +9,7 @@ import { createApp } from './app.ts';
 import { ConfigError, loadConfig } from './config/env.ts';
 import { createInternalDecisionHandler } from './handlers/internal-decision.ts';
 import { createInternalPrepareHandler } from './handlers/internal-prepare.ts';
+import { createInternalSendHandler } from './handlers/internal-send.ts';
 import { createDecisionService } from './services/decision-service.ts';
 import { createDecisionStore } from './services/decision-store.ts';
 import { createDriveFolderReader, createReadonlyDriveClient } from './services/drive.ts';
@@ -16,8 +17,11 @@ import { createDriveContentHasher } from './services/drive-content.ts';
 import { createApprovalStore, createFirestoreDb, createPrepareStore } from './services/firestore.ts';
 import { createGeminiExtractor } from './services/gemini.ts';
 import { createPrepareService } from './services/prepare-service.ts';
+import { createSendService } from './services/send-service.ts';
+import { createSendStore } from './services/send-store.ts';
 import { createCustomerSheetReader } from './services/sheets.ts';
 import { createSlackPoster } from './services/slack-poster.ts';
+import { createRestTaskEnqueuer } from './services/tasks-rest.ts';
 import { createLogger, type Logger } from './utils/logger.ts';
 import { createInternalOidcAuth, verifyRuntimeProjectId } from './utils/oidc-auth.ts';
 
@@ -37,6 +41,9 @@ export async function closeResources(closables: readonly (() => Promise<void>)[]
     }
   }
 }
+
+/** 送信のタスクの投入の制限時間。ボタンの操作は受け口が先に 200 を返しているので、受け口（2 秒）より長く待ってよい。 */
+const SEND_ENQUEUE_TIMEOUT_MS = 10_000;
 
 const defaultLogger = createLogger();
 
@@ -82,7 +89,25 @@ async function start(): Promise<void> {
   const decisionService = createDecisionService({
     decisionStore: createDecisionStore(db),
     slackPoster,
+    enqueueSendTask: createRestTaskEnqueuer({
+      projectId: config.gcpProjectId,
+      location: config.gcpRegion,
+      queue: config.cloudTasksSendQueue,
+      serviceUrl: config.serviceUrl,
+      serviceAccountEmail: config.tasksInvokerSaEmail,
+      timeoutMs: SEND_ENQUEUE_TIMEOUT_MS
+    }).enqueueSendTask,
     approvers: config.approvers,
+    logger: defaultLogger
+  });
+  const sendHandler = createInternalSendHandler({
+    sendService: createSendService({
+      sendStore: createSendStore(db),
+      slackPoster,
+      approvers: config.approvers,
+      recipients: config.recipients,
+      logger: defaultLogger
+    }),
     logger: defaultLogger
   });
   const decisionHandler = createInternalDecisionHandler({
@@ -102,7 +127,8 @@ async function start(): Promise<void> {
     prepareOidcAuth,
     prepareHandler,
     decisionOidcAuth,
-    decisionHandler
+    decisionHandler,
+    sendHandler
   }).listen(config.port, error => {
     if (error) return exitOnCrash(error);
     defaultLogger.info('server.started', {

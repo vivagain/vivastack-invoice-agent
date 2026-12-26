@@ -996,12 +996,13 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 
 ## 12. 途中で止まった送信の片付け
 
-**Phase 5 のスライス 5〜8 の間に起こる場合だけを書いている。**この間は、公開も送信も起きないので、残るのは `PROCESSING` の依頼とロックだけである（スライス 8 では、下書きも残る）。公開が絡む場合はスライス 9、送信が絡む場合はスライス 10 が、実装した名前で書き足す。項目の名前は、スライス 5 を実装した後に、実際の名前と突き合わせて直す。
+**Phase 5 のスライス 5〜8 の間に起こる場合だけを書いている。**この間は、公開も送信も起きないので、残るのは `PROCESSING` の依頼とロックだけである（スライス 8 では、下書きも残る）。公開が絡む場合はスライス 9、送信が絡む場合はスライス 10 が、実装した名前で書き足す。項目の名前（`send.startedAt`・`send.leaseUntil`・`invoice_locks` の持ち主（文書の `requestId`）・タスク名 `send-<依頼の ID>`）は、スライス 5 の実装と突き合わせて確かめた（2026-12-26）。
 
 **探し方：** `approval_requests` で、`status` が `PROCESSING` で、`send.startedAt` が 45 分より前の依頼。
 
 **始めてよい条件（すべて満たすとき）：**
 
+- `approval_requests/<依頼の ID>` の `send.phase` が `CHECKING` である（下書きが絡む段階は、スライス 8 以降が手順と一緒に広げる。それまでは、下のスクリプトが必ず断る）。
 - `approval_requests/<依頼の ID>` の `send.startedAt` から 45 分以上たっている。
 - `send.leaseUntil` が過ぎている。
 - 送信のキューに、`send-<依頼の ID>` のタスクがない。
@@ -1010,12 +1011,92 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
   gcloud tasks list --queue vivastack-invoice-dev-send --location asia-northeast1 --project vivastack-invoice-dev-518512 --format='value(name)'
   ```
 
-急ぐときに省けるのは、45 分だけである。タスクがないことと、`send.leaseUntil` が過ぎていることは省けない。タスクがあれば先に消し（11 の④の 1）、`leaseUntil` が過ぎるのを待つ。
+急ぐときに省けるのは、45 分だけである（環境変数 `SKIP_AGE_CHECK=1` を明示したときだけ、スクリプトが 45 分を確かめない）。`send.phase` が `CHECKING` であること、タスクがないこと、`send.leaseUntil` が過ぎていることは省けない。タスクがあれば先に消し（11 の④の 1）、`leaseUntil` が過ぎるのを待つ。
 
 **直し方：**
 
 1. （スライス 8 以降）その依頼の下書きを、送信元の Gmail で消す。`send.draftId` の下書きである。消す前に、送られていないことを「送信済み」で確かめる。
-2. 依頼の `status` を `FAILED` にする。
-3. その依頼が持つロックだけを消す（`invoice_locks` で、持ち主がその依頼のもの。請求書のキーの `key_…` と、ファイルの `file_…`）。ほかの依頼のロックは消さない。
+2. 依頼を `FAILED` にし、その依頼が持つロックを消す。**1 つのトランザクションで行う。**ロックを確かめてから消すまでの間に、別の依頼が引き継ぐ（終わった依頼のロックは引き継げる）ことがあるため、Console で 1 件ずつ消さない。次を実行すると、トランザクションの中で、依頼が `PROCESSING` で `send.phase` が `CHECKING` で、排他が切れていて、`send.startedAt` から 45 分以上たっている（`SKIP_AGE_CHECK=1` のときだけ、この 45 分は確かめない）ことと、各ロックの持ち主がその依頼であることを確かめ、そうでなければ何も書かずに例外で止まる。ほかの依頼のロックは消さない。実行するには、`gcloud auth application-default login` の済んだ手元の環境が要る。
+
+   ```bash
+   cd app && REQ=<依頼の ID> node --input-type=module <<'EOF'
+   import { Firestore, Timestamp } from '@google-cloud/firestore';
+   const db = new Firestore({ projectId: 'vivastack-invoice-dev-518512', databaseId: 'vivastack-invoice-dev-db' });
+   const id = process.env.REQ;
+   const ref = db.collection('approval_requests').doc(id);
+   const released = await db.runTransaction(async tx => {
+     const request = await tx.get(ref);
+     const { status, send, files = [] } = request.data() ?? {};
+     if (status !== 'PROCESSING' || !send) throw new Error('not a PROCESSING request');
+     if (send.phase !== 'CHECKING') throw new Error('send.phase is not CHECKING (a later slice handles the other phases)');
+     if (send.leaseUntil && send.leaseUntil.toMillis() > Date.now()) throw new Error('the lease has not expired');
+     const skipAgeCheck = process.env.SKIP_AGE_CHECK === '1';
+     if (!skipAgeCheck && !(send.startedAt && Date.now() - send.startedAt.toMillis() >= 45 * 60_000)) {
+       throw new Error('less than 45 minutes since send.startedAt');
+     }
+     const names = new Set(files.flatMap(f => [`key_${f.invoiceKey}`, `file_${f.fileId}`]));
+     const refs = [...names].map(name => db.collection('invoice_locks').doc(name));
+     const locks = await Promise.all(refs.map(r => tx.get(r)));
+     const mine = refs.filter((_, i) => locks[i].data()?.requestId === id);
+     tx.update(ref, {
+       status: 'FAILED',
+       send: { ...send, leaseToken: null, leaseUntil: null, failureReason: 'manual_cleanup' },
+       updatedAt: Timestamp.now()
+     });
+     for (const r of mine) tx.delete(r);
+     return mine.length;
+   });
+   console.log(`FAILED; released ${released} lock(s)`);
+   process.exit(0);
+   EOF
+   ```
+
+   `failureReason` の `manual_cleanup` は、手で片付けた印である。`notifiedAt` は空のままなので、送信のタスクが残っていれば、知らせを出して終わる（先にタスクを消してあれば、何も起きない）。
 
 **原則：** 下書き → 共有 → Firestore の順に片付ける。Firestore を手で直すのは、`dev` でも、先にユーザーの了承を得てから行う。直した後は、その依頼のスレッドに「送信されずに終わった」と書く（プレビューの表示は変わらないため）。同じ請求書は、もう一度メンションして、新しい依頼として始める。
+
+### 持ち主の分からないロックの片付け
+
+**気づき方：** 承認を押した人に「同じ請求書を送信中か、前の送信が終わっていません」と返り続け、`decision.locked` が **ERROR** で、`problems` が `["unknown_owner"]` のログが出る（`in_progress` は WARNING で、持ち主が処理中なので、そのうち終わる）。ERROR なので、警告が鳴る。ログの `request_id` が、断られた依頼である。
+
+```bash
+gcloud logging read 'jsonPayload.message="decision.locked" AND severity=ERROR' --project vivastack-invoice-dev-518512 --freshness 1d --format='value(jsonPayload.request_id)'
+```
+
+`unknown_owner` は、ロックの持ち主の依頼の文書がない・契約に合わない、またはロックに正しい `requestId` がない、という意味である。このロックは引き継がれないので、人が片付けるまで、同じ請求書は断られ続ける。
+
+**直し方：** 断られた依頼（`PENDING`）のファイルから、ロックの文書名（`key_<請求書のキー>` と `file_<ファイル ID>`）を求め、**1 つのトランザクションで**、各ロックの持ち主の依頼の文書が本当にない（またはロックに正しい `requestId` がない）ことを確かめ、そのロックだけを消す。次のスクリプトがこれを行う。
+
+- 持ち主の文書があるロックが 1 つでもあれば（契約に合わないだけのもの、処理中のもの、すでに終わったもの）、何も消さずに例外で止まる。人が文書の中身を調べて、直すか、処理が終わるのを待つ。
+- 消せるロックが 1 つもなければ、例外で止まる。
+- 断られた依頼が `PENDING` でなければ、止まる。
+
+```bash
+cd app && REFUSED=<断られた依頼の ID> node --input-type=module <<'EOF'
+import { Firestore } from '@google-cloud/firestore';
+const db = new Firestore({ projectId: 'vivastack-invoice-dev-518512', databaseId: 'vivastack-invoice-dev-db' });
+const refusedId = process.env.REFUSED;
+const ref = db.collection('approval_requests').doc(refusedId);
+const validId = v => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v) && !/^__.*__$/.test(v);
+const removed = await db.runTransaction(async tx => {
+  const request = await tx.get(ref);
+  const { status, files = [] } = request.data() ?? {};
+  if (status !== 'PENDING') throw new Error('the refused request is not PENDING');
+  const names = new Set(files.flatMap(f => [`key_${f.invoiceKey}`, `file_${f.fileId}`]));
+  const lockRefs = [...names].map(name => db.collection('invoice_locks').doc(name));
+  const locks = await Promise.all(lockRefs.map(r => tx.get(r)));
+  const owners = locks.map(lock => (lock.exists ? lock.data()?.requestId : undefined));
+  const ownerIds = [...new Set(owners.filter(owner => validId(owner) && owner !== refusedId))];
+  const ownerDocs = await Promise.all(ownerIds.map(owner => tx.get(db.collection('approval_requests').doc(owner))));
+  if (ownerDocs.some(doc => doc.exists)) throw new Error('a lock has an owner document: inspect it by hand');
+  const orphans = lockRefs.filter((_, i) => locks[i].exists && owners[i] !== refusedId);
+  if (orphans.length === 0) throw new Error('no lock without an owner');
+  for (const r of orphans) tx.delete(r);
+  return orphans.length;
+});
+console.log(`removed ${removed} lock(s) without an owner`);
+process.exit(0);
+EOF
+```
+
+消した後、断られた人にもう一度承認を押してもらう。先にユーザーの了承を得ることは、上の原則と同じである。

@@ -82,3 +82,16 @@ ${files}
 ${input.signature}`;
   return { subject, body };
 }
+
+/**
+ * 送信先の宛先（To と CC）を、小文字にそろえ、重複を除いた 1 つの配列にする。許可リストの検査と、メールの組み立ての両方がこの配列を使う
+ * （検査した宛先と、送る宛先が食い違わないため）。
+ *
+ * @param customer - `approval_requests` に保存した、To と CC。
+ * @returns 小文字・重複なしの宛先（To の順、CC の順）。
+ */
+export function collectRecipients(
+  customer: Readonly<{ toEmails: readonly string[]; ccEmails: readonly string[] }>
+): string[] {
+  return [...new Set([...customer.toEmails, ...customer.ccEmails].map(email => email.trim().toLowerCase()))];
+}

@@ -45,6 +45,10 @@ const initialDocs = (request: StoredDoc = approvalRequest()): Record<string, Sto
   'slack_events/EvPrev001': { prepareState: 'DONE', replyMessageTs: PREVIEW_TS }
 });
 
+/** 拒否では呼ばれないもの。呼ばれたら失敗させる。 */
+const unexpectedApprovalCall = async (): Promise<never> =>
+  Promise.reject(new Error('must not be called in a rejection'));
+
 function setup(
   docs: Record<string, StoredDoc> = initialDocs(approvalRequest({ files: [approvalFile('VS26-1031-01_CLS.pdf')] })),
   options: {
@@ -61,7 +65,8 @@ function setup(
   const postEphemeral = vi.fn(async (_params: PostEphemeralParams) => {});
   const service = createDecisionService({
     decisionStore: options.wrapStore?.(realStore, fake) ?? realStore,
-    slackPoster: { postEphemeral, updateMessage },
+    slackPoster: { postEphemeral, updateMessage, postThreadMessage: unexpectedApprovalCall },
+    enqueueSendTask: unexpectedApprovalCall,
     approvers: { kind: 'users', userIds: [APPROVER, OTHER_APPROVER] },
     logger,
     clock: () => NOW

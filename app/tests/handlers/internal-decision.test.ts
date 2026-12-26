@@ -37,7 +37,7 @@ const VALID_PAYLOAD = {
 
 async function serveDecision(handleImpl?: DecisionService['handleDecision']) {
   const { logger, lines } = createCapturingLogger();
-  const handleDecision = vi.fn(handleImpl ?? (async () => 'not_available' as const));
+  const handleDecision = vi.fn(handleImpl ?? (async () => 'invalid' as const));
   const app = express();
   app.use('/internal', express.json({ limit: '8kb' }));
   app.post(
@@ -66,11 +66,11 @@ describe('createInternalDecisionHandler', () => {
     const response = await post(VALID_PAYLOAD);
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ status: 'not_available' });
+    expect(await response.json()).toEqual({ status: 'invalid' });
     expect(handleDecision).toHaveBeenCalledExactlyOnceWith(VALID_PAYLOAD);
   });
 
-  test.each(['reject_confirmed', 'rejected', 'invalid', 'expired', 'not_available'] as const)(
+  test.each(['reject_confirmed', 'approve_confirmed', 'rejected', 'invalid', 'expired', 'locked'] as const)(
     'answers 200 for the outcome %s',
     async outcome => {
       const { post } = await serveDecision(async () => outcome);

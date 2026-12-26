@@ -534,7 +534,7 @@ export class FileStateSchemaError extends Error {
 | 2 | 4〜6 | ボタンを押すと、本人に返事が出る（無効・承認者でない・失効・処理済み）。正しい承認・拒否には「まだ使えません」と返す | 約 600 行・14 ファイル | `feat/phase-5-s2` | complete | #46 |
 | 3 | 7 | 拒否が完了する | 約 200 行・6 ファイル | `feat/phase-5-s3` | complete | #47 |
 | 4 | 8・9 | 送信のキュー・投入の権限・警告・承認者・署名の入れ物・手順書（infra だけ。Gmail のトークンに依存しない） | 約 80 行・6 ファイル | `feat/phase-5-s4` | complete | #48 |
-| 5 | 10・11 | 承認が確定し、送信のタスクが 1 回だけ動く。宛先が許可リストになければ中止する。通っても、送らずに `FAILED`（準備中）で終える | 約 560 行・14 ファイル | `feat/phase-5-s5` | in-progress | - |
+| 5 | 10・11 | 承認が確定し、送信のタスクが 1 回だけ動く。宛先が許可リストになければ中止する。通っても、送らずに `FAILED`（準備中）で終える | 約 560 行・14 ファイル | `feat/phase-5-s5` | complete | - |
 | 6 | 12・13 | 履歴と PDF を照合し、違えば中止して知らせる。拒否と失敗を `send_logs` に残す | 約 500 行・8 ファイル | `feat/phase-5-s6` | pending | - |
 | 7 | 19 | Gmail と署名の秘密の値を、本体が読めるようにする（infra だけ） | 約 70 行・5 ファイル | `feat/phase-5-s7` | complete | #51 |
 | 8 | 14 | 下書きを作り、消して終える。認証切れを、公開の前に検知する | 約 450 行・10 ファイル | `feat/phase-5-s8` | pending | - |
@@ -783,10 +783,10 @@ export class FileStateSchemaError extends Error {
 #### Task 10: 承認の確定
 
 - **ACTION**: 承認で `PROCESSING` にし、送信のタスクを作る。
-- **IMPLEMENT**: Task 5 の①〜⑤を通ったら、同じトランザクションで、全ファイルの請求書のキーとファイル ID のロック（D7）を取り、`PROCESSING`・`approvedBy`・`send`（`phase: 'CHECKING'`・`startedAt`・`attempts: 0`）を書く。ロックの持ち主が終わった依頼なら引き継ぎ、`PROCESSING` なら「同じ請求書を送信中か、前の送信が終わっていません」と本人に出して `PENDING` のままにする。その後、`enqueueSendTask`（名前 `send-<requestId>`、`…-tasks` の署名、期限 300 秒）で投入し、表示を「承認済み・送信中」に替え、「<@承認者> の承認で送信を始めます」とスレッドに投稿する。
+- **IMPLEMENT**: Task 5 の①〜⑤を通ったら、同じトランザクションで、全ファイルの請求書のキーとファイル ID のロック（D7）を取り、`PROCESSING`・`approvedBy`・`send`（`phase: 'CHECKING'`・`startedAt`・`attempts: 0`）を書く。ロックの持ち主が終わった依頼なら引き継ぎ、`PROCESSING` なら「同じ請求書を送信中か、前の送信が終わっていません」と本人に出して `PENDING` のままにする。その後、`enqueueSendTask`（名前 `send-<requestId>`、`…-tasks` の署名、期限 300 秒）で投入し、表示を「承認済み・送信中」に替え、「<@承認者> の承認で送信を始めます」とスレッドに投稿する（2026-12-26 に、順番を「表示 → 投稿 → 投入」に変更。スライス 5 の R1-1・R1-2）。
 - **MIRROR**: `enqueuePrepareTask`（`ALREADY_EXISTS` は成功）
 - **IMPORTS**: `Config` に `cloudTasksSendQueue` を足す
-- **GOTCHA**: 保存の後に投入が失敗したら 503。再試行では、コードの検査を通った後に、`PROCESSING` で同じ承認者なら投入だけをやり直す。Firestore のトランザクションは、書き込みの前にすべて読む。投稿の失敗では、投入を取り消さない。
+- **GOTCHA**: 保存の後に投入が失敗したら 503。再試行では、コードの検査を通った後に、`PROCESSING` で同じ承認者なら、確定はせずに、表示・投稿・投入をやり直す。Firestore のトランザクションは、書き込みの前にすべて読む。投稿の失敗では、投入を取り消さない。
 - **VALIDATE**: TC-FR-07-03（同時の 2 回の承認で、投入は 1 つ）。同じ請求書の 2 つの依頼、名前を変えた同じファイルの 2 つの依頼は、片方だけ進む
 
 #### Task 11: `/internal/tasks/send` の骨組み
@@ -820,7 +820,7 @@ export class FileStateSchemaError extends Error {
 - **MIRROR**: `createDriveFolderReader`（時間切れ・最小のクライアント型）
 - **IMPORTS**: `sanitizeDriveUrl`・`escapeMrkdwn`（表示するとき）
 - **GOTCHA**: 照合できない一時的な失敗は 503。404・契約に合わない応答は中止。`file_states` は書かない（中止した依頼を送信済みとして扱わない。TC-FR-08-11）。
-- **VALIDATE**: TC-FR-08-07・09・10・11。呼ぶ Drive の操作が `files.get` だけ。中止のログは WARNING（タスク 11 の表）
+- **VALIDATE**: TC-FR-08-07・09・10・11。呼ぶ Drive の操作が `files.get` だけ。中止のログは WARNING（タスク 11 の表）。ロックを引き継いだ後に、前の送信より前に作った古いプレビューを承認すると、`lastRequestId` の不一致で中止する（スライス 5 の R1-11）
 
 #### Task 13: `send_logs` への記録
 
@@ -870,6 +870,7 @@ export class FileStateSchemaError extends Error {
   - `gmail.ts`：`getProfile`・`drafts.create`・`get`・`delete`。認証切れは、トークンの更新の `invalid_grant` と、Gmail の 401 とする。`invalid_grant` は公式の資料の値で、**V-15（スライス 12）の実際の値と違えば直す。**
   - 「戻す順番」のうち、下書きを消すところ（表の「送信を試みていない」の行）。`GMAIL_CREDENTIALS`（タスク 19 の JSON。Zod で形を検査し、エラーに値を出さない）と `MAIL_SIGNATURE` を必須にする。
   - 送信用のメールでは、全ファイルの URL と署名を必須にする。`buildInvoiceEmail` はプレビューのために `url: null` を受け取れるので、欠けたまま呼ぶと「（承認・公開後に発行）」入りのメールが取引先に届く。型で分けるか、欠けていたら例外にする。本文に入れる社名・担当者名の改行は、空白にする（スライス 1 のレビューの R1-13・R1-14）。
+  - 許可リストの検査に使った宛先と、メールの宛先を同じにする。`collectRecipients`（`invoice-email.ts`）は To と CC を 1 つの配列で返すので、正規化した To と CC を分けて返す形に変え、`To`・`Cc` のヘッダはその値だけから作る。ヘッダの宛先がすべて、検査した宛先に含まれることをテストで固定する（スライス 5 の R1-10）。
 - **MIRROR**: `scripts/phase-1/gmail-draft-check.js:67-175`
 - **IMPORTS**: `import { gmail } from '@googleapis/gmail';`（新しい依存。2026-12-25 の最新は 22.2.0）
 - **GOTCHA**: 見出しに入る値の改行を断る（宛先を足されないように）。`draftDeleteAttemptedAt` は、**今回の呼び出しの前に読んだ値**で判定する。今回保存した値を見ると、人が送った下書きまで「自分で消した」と誤る。トークンの更新の 5xx・時間切れは、認証切れにしない。必須の変数を足すので、`ci.yml`・`.env.example`・`tests/helpers.ts` も変える。
