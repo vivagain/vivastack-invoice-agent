@@ -191,16 +191,17 @@ describe('TC-FR-07-03: an approval makes the request PROCESSING, takes the locks
     'src/services/decision-store.ts',
     'src/services/decision-examination.ts',
     'src/services/send-service.ts',
+    'src/services/send-runner.ts',
     'src/services/send-store.ts',
     'src/handlers/internal-send.ts'
   ])(
     '%s imports nothing of Drive, Gmail, Sheets or the Google libraries (only the types and errors of the contracts)',
     file => {
       const source = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
-      // 照合と記録の部品は、型だけを import する（実体は `index.ts` が渡す。Google のライブラリは、サービスからは読まない）。Gmail は、契約（`gmail-contract.ts`）だけ
+      // 照合と記録の部品は、型だけを import する（実体は `index.ts` が渡す。Google のライブラリは、サービスからは読まない）。Gmail と Drive 共有は、契約（`*-contract.ts`）だけ
       const imports = [...source.matchAll(/^import (type )?[^;]*?from '([^']+)'/gms)]
         .filter(match => !(match[1] !== undefined && /\/(drive-files|send-log)\.ts$/.test(match[2] ?? '')))
-        .filter(match => !/\/gmail-contract\.ts$/.test(match[2] ?? ''))
+        .filter(match => !/\/(gmail|drive-share)-contract\.ts$/.test(match[2] ?? ''))
         .map(match => match[2] ?? '');
 
       expect(imports.length).toBeGreaterThan(0);

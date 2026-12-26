@@ -116,10 +116,12 @@ describe('the first run: a draft is made from the saved values, and (until slice
     expect(body.startsWith('Example  CLS\nTaro Yamada 様\n')).toBe(true);
   });
 
-  test('has no code that changes the permissions of Drive or sends a draft (slices 9 and 10)', () => {
-    const source = readFileSync(new URL('../../src/services/send-service.ts', import.meta.url), 'utf8');
+  test('has no code that sends a draft yet (slice 10)', () => {
+    const serviceSource = readFileSync(new URL('../../src/services/send-service.ts', import.meta.url), 'utf8');
+    const runnerSource = readFileSync(new URL('../../src/services/send-runner.ts', import.meta.url), 'utf8');
 
-    expect(source).not.toMatch(/permissions|drive-share|sendDraft|drafts\.send/);
+    expect(serviceSource).not.toMatch(/sendDraft|drafts\.send/);
+    expect(runnerSource).not.toMatch(/sendDraft|drafts\.send/);
   });
 
   test('calls Gmail three times in all: the sender, one draft, and the delete of it', async () => {
@@ -342,7 +344,7 @@ describe('resuming from DRAFTED: the checks are made again, then the draft is ro
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('failed');
 
-    expect(s.checkFiles).toHaveBeenCalledOnce();
+    expect(s.checkFiles).toHaveBeenCalledTimes(2);
     expect(s.createDraft).not.toHaveBeenCalled();
     expect(s.getSenderAddress).not.toHaveBeenCalled();
     expect(s.deleteDraft).toHaveBeenCalledExactlyOnceWith('draft-1');
@@ -631,7 +633,7 @@ describe('the limit of runs depends on the step', () => {
     );
   });
 
-  test.each(['PUBLISHING', 'SENDING', 'SENT_SAVED'] as const)(
+  test.each(['SENDING', 'SENT_SAVED'] as const)(
     '%s is still not run: ERROR, abandoned, lease released',
     async phase => {
       const s = setup(processingRequest({ send: sendState({ phase, attempts: 1, draftId: 'draft-1' }) }));
@@ -683,12 +685,12 @@ describe('a request that is more than 45 minutes old', () => {
 });
 
 describe('the check just before something that reaches outside (the lease and the 240 seconds)', () => {
-  test('does not make a draft when less than 40 seconds are left after the check: 503, with the lease released', async () => {
+  test('does not make a draft when less than 55 seconds are left after the check: 503, with the lease released', async () => {
     let clockNow = NOW;
     const s = setup(undefined, {
       now: () => clockNow,
       checkFiles: async () => {
-        clockNow = new Date(NOW.getTime() + 201_000);
+        clockNow = new Date(NOW.getTime() + 186_000);
         return [];
       }
     });
@@ -701,12 +703,12 @@ describe('the check just before something that reaches outside (the lease and th
     expect(s.logged()).toContainEqual(expect.objectContaining({ message: 'send.lease_lost' }));
   });
 
-  test('makes the draft when 41 seconds are left', async () => {
+  test('makes the draft when 56 seconds are left', async () => {
     let clockNow = NOW;
     const s = setup(undefined, {
       now: () => clockNow,
       checkFiles: async () => {
-        clockNow = new Date(NOW.getTime() + 199_000);
+        clockNow = new Date(NOW.getTime() + 184_000);
         return [];
       }
     });
@@ -755,16 +757,16 @@ describe('the time of the 4th run: ending ends before the 240 seconds', () => {
   const timesOutAfter = (ms: number) => () =>
     new Promise<never>((_resolve, reject) => setTimeout(() => reject(new GmailError('failed')), ms));
 
-  test('a check that ends just before its limit (180 s), then a sender call that times out (15 s): FAILED is saved at about 195 s', async () => {
+  test('a check that ends just before its limit (165 s), then a sender call that times out (15 s): FAILED is saved at about 180 s', async () => {
     vi.useFakeTimers({ now: NOW });
     const s = setup(fourth(), {
       now: () => new Date(),
-      checkFiles: () => new Promise(resolve => setTimeout(() => resolve([]), 179_999)),
+      checkFiles: () => new Promise(resolve => setTimeout(() => resolve([]), 164_999)),
       gmail: { getSenderAddress: timesOutAfter(15_000) }
     });
     const result = s.service.handleSend(REQUEST_ID);
 
-    await vi.advanceTimersByTimeAsync(179_999 + 15_000);
+    await vi.advanceTimersByTimeAsync(164_999 + 15_000);
 
     expect(await result).toBe('failed');
     expect(s.docs.get(PATH)).toMatchObject({ status: 'FAILED', send: { failureReason: 'retries_exhausted' } });
@@ -776,12 +778,12 @@ describe('the time of the 4th run: ending ends before the 240 seconds', () => {
     vi.useFakeTimers({ now: NOW });
     const s = setup(fourth(), {
       now: () => new Date(),
-      checkFiles: () => new Promise(resolve => setTimeout(() => resolve([]), 179_999)),
+      checkFiles: () => new Promise(resolve => setTimeout(() => resolve([]), 164_999)),
       gmail: { createDraft: timesOutAfter(15_000) }
     });
     const result = s.service.handleSend(REQUEST_ID);
 
-    await vi.advanceTimersByTimeAsync(179_999 + 15_000);
+    await vi.advanceTimersByTimeAsync(164_999 + 15_000);
 
     expect(await result).toBe('failed');
     expect(s.docs.get(PATH)).toMatchObject({ status: 'FAILED', send: { failureReason: 'retries_exhausted' } });
@@ -790,16 +792,19 @@ describe('the time of the 4th run: ending ends before the 240 seconds', () => {
     expect(s.record).toHaveBeenCalledOnce();
   });
 
-  test('a rollback after a long check: the delete that times out at about 195 s ends with a 503 that releases the lease', async () => {
+  test('a rollback after a long check: the delete that times out at about 180 s ends with a 503 that releases the lease', async () => {
     vi.useFakeTimers({ now: NOW });
     const s = setup(drafted({ attempts: 1 }), {
       now: () => new Date(),
-      checkFiles: () => new Promise(resolve => setTimeout(() => resolve([]), 179_999)),
+      checkFiles: () =>
+        new Promise(resolve =>
+          setTimeout(() => resolve([{ fileId: 'id-VS26-1031-01_CLS-pdf', problem: 'content_changed' }]), 164_999)
+        ),
       gmail: { deleteDraft: timesOutAfter(15_000) }
     });
     const result = s.service.handleSend(REQUEST_ID);
 
-    await vi.advanceTimersByTimeAsync(179_999 + 15_000);
+    await vi.advanceTimersByTimeAsync(164_999 + 15_000);
 
     expect(await result).toBe('retryable_error');
     expect(s.docs.get(PATH)).toMatchObject({ status: 'PROCESSING', send: { phase: 'ROLLING_BACK', leaseToken: null } });

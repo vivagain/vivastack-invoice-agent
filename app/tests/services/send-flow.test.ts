@@ -76,7 +76,7 @@ describe('the send task for an approved request (only the skeleton: nothing is s
     expect(s.queryCalls).toEqual([
       expect.objectContaining({ collection: 'file_states', field: 'invoiceKey', op: 'in' })
     ]);
-    expect(s.checkFiles).toHaveBeenCalledOnce();
+    expect(s.checkFiles).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -526,13 +526,13 @@ describe('a request that the task has nothing to do with', () => {
   });
 
   test('ends with an ERROR and releases the lease for a phase that this slice does not run', async () => {
-    const s = setup(processingRequest({ send: sendState({ phase: 'PUBLISHING', attempts: 1 }) }));
+    const s = setup(processingRequest({ send: sendState({ phase: 'SENDING', attempts: 1 }) }));
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('abandoned');
 
     expect(s.docs.get(PATH)).toMatchObject({
       status: 'PROCESSING',
-      send: { phase: 'PUBLISHING', leaseToken: null, attempts: 2 }
+      send: { phase: 'SENDING', leaseToken: null, attempts: 2 }
     });
     expect(s.logged()).toContainEqual(
       expect.objectContaining({ message: 'send.unsupported_phase', severity: 'ERROR' })

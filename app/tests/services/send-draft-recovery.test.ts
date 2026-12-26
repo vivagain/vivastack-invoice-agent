@@ -276,13 +276,13 @@ describe('the time of the 4th run with the extra save (R1-2)', () => {
     vi.useRealTimers();
   });
 
-  test('every Firestore call takes 2 s, the check ends at 180 s, the sender takes 15 s and the draft call times out: FAILED is saved before 240 s', async () => {
+  test('every Firestore call takes 2 s, the check ends at 165 s, the sender takes 15 s and the draft call times out: FAILED is saved before 240 s', async () => {
     vi.useFakeTimers({ now: NOW });
     const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
     let endedAt = 0;
     const s = setup(processingRequest({ send: sendState({ attempts: 3 }) }), {
       now: () => new Date(),
-      checkFiles: () => new Promise(resolve => setTimeout(() => resolve([]), 179_999)),
+      checkFiles: () => new Promise(resolve => setTimeout(() => resolve([]), 164_999)),
       gmail: {
         getSenderAddress: async () => {
           await sleep(14_999);

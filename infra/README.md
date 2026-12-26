@@ -943,7 +943,7 @@ gh workflow run deploy-prod.yml --ref v1.0.0 -f confirm=prod
 
 誤った宛先に送りそうなとき、公開したままのリンクが見つかったとき、トークンが漏れたかもしれないときの手順。**①〜④の順に行い、再開（④）は最後にする。**
 
-Gmail と公開と送信は、まだ実装していない（Phase 5 のスライス 8 以降）。「スライス 8 以降」「スライス 9 以降」と印のある項目は、実装した名前（Secret Manager の入れ物・Drive の操作・`approval_requests` の項目）と突き合わせてから使う。スライス 8 より前は、①と④だけでよい。
+Gmail と公開は実装済み（Phase 5 のスライス 8・9）で、送信は未実装（スライス 10）である。「スライス 10 以降」に当たる部分はない。下の②・③は実装した項目名（Secret Manager の入れ物、`permissions.list`・`delete`、`approval_requests` の `send.files`、`file_states`）に合わせて書いている。
 
 `P` と `Q` は、手順のたびに入れる。`dev` の値は次のとおり。
 
@@ -973,10 +973,12 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 - Secret Manager の版を無効にするだけでは止まらない。動いているインスタンスは、起動時に読んだ値を持っているため。
 - 漏えいの疑いがあるときは、OAuth のクライアントのシークレットも作り直す（[人]。Google Cloud の「API とサービス」の「認証情報」）。
 
-**③ 公開の総点検（スライス 9 以降）。** ②では、公開したリンクは止まらない。次の両方を行う。
+**③ 公開の総点検（スライス 9 以降）。** ②では、公開したリンクは止まらない。次の手順で確かめて戻す。
 
-1. Firestore の `file_states`（`file_states/{driveFileId}` の独立したコレクション。`approval_requests` の項目ではない）で、`shareStatus` が `REVOKE_FAILED` の文書と、止めたい送信の `PUBLIC` の文書を探す。
-2. Drive の請求書のフォルダで、「リンクを知っている全員」で共有されているファイルを探し、共有を解除する。人が共有したものも含めて、持ち主に確かめてから解除する。
+1. Firestore の `file_states`（`file_states/{driveFileId}` の独立したコレクション。`approval_requests` の項目ではない）で、`shareStatus` が `REVOKE_FAILED` の文書と、止めたい送信の `PUBLIC` の文書を探す。止めたい依頼が `approval_requests` に残っていれば、`send.files`（`{ fileId, wasPublic }`）と `send.revokeFailedFileIds` も確かめる。
+2. 対象のファイルについて、Drive API の `permissions.list`（`pageSize=100`、`nextPageToken` がある間はページ送りして全件読む）で `type=anyone` の権限を探し、`type=anyone` だけを `permissions.delete` で消して、削除後にもう一度 `permissions.list`（同じく全ページ）を呼んで `anyone` がなくなっていることを確かめる。ただし、`send.files` で `wasPublic` が `true` のファイル（以前の送信で `PUBLIC` だったもの、人が共有したもの、親フォルダから継承したもの）は消さずに残す。
+3. Drive の請求書のフォルダ全体（`旧版` フォルダを含む）で、`type=anyone` の権限が残っていないかを総点検する。人が共有したものも含めて、持ち主に確かめてから解除する。
+4. 最後に `file_states/{driveFileId}` の `shareStatus`（および `revokedAt`）を実際の Drive の状態に合わせる（解除したものは `REVOKED`・`revokedAt`、解除できなかったものは `REVOKE_FAILED`。`lastSentAt` などの送信履歴の項目は変えない。一度も送信されておらず公開も残っていないファイルには文書を作らない。未送信ファイルの文書を `REVOKE_FAILED` で新規作成するときは、`FileStateSchema` の必須 10 項目 `fileId`・`fileName`・`invoiceKey`・`lastSentAt: null`・`lastSendStatus: null`・`lastSentSha256: null`・`shareStatus: 'REVOKE_FAILED'`・`shareExpiresAt: null`・`revokedAt: null`・`lastRequestId: null` をすべて揃える）。
 
 **④ 再開の確認（最後の項目）。**
 
@@ -997,13 +999,13 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 
 ## 12. 途中で止まった送信の片付け
 
-**Phase 5 のスライス 5〜8 の間に起こる場合だけを書いている。**この間は、公開も送信も起きないので、残るのは `PROCESSING` の依頼とロックと、スライス 8 から Gmail の下書きだけである。公開が絡む場合はスライス 9、送信が絡む場合はスライス 10 が、実装した名前で書き足す。項目の名前（`send.startedAt`・`send.leaseUntil`・`invoice_locks` の持ち主（文書の `requestId`）・タスク名 `send-<依頼の ID>`）は、スライス 5 の実装と突き合わせて確かめた（2026-12-26）。下書きの項目（`send.draftId`・`send.draftDeleteAttemptedAt`・`send.draftDeletedAt`・`send.phase` の `DRAFTED`・`ROLLING_BACK`）は、スライス 8 の実装の名前である。
+**Phase 5 のスライス 5〜9 の間に起こる場合を書いている。**この間は、送信そのもの（`SENDING`・`SENT_SAVED`）は起きないので、残るのは `PROCESSING` の依頼・ロック・Gmail の下書き（スライス 8 以降）・Drive の公開（スライス 9 以降）である。送信が絡む場合はスライス 10 が、実装した名前で書き足す。項目の名前（`send.startedAt`・`send.leaseUntil`・`invoice_locks` の持ち主（文書の `requestId`）・タスク名 `send-<依頼の ID>`）は、スライス 5 の実装と突き合わせて確かめた（2026-12-26）。下書きの項目（`send.draftId`・`send.draftDeleteAttemptedAt`・`send.draftDeletedAt`・`send.phase` の `DRAFTED`・`ROLLING_BACK`）はスライス 8 の実装の名前、公開の項目（`send.phase` の `PUBLISHING`・`send.files`（`{ fileId, wasPublic }`）・`send.revokeFailedFileIds`・`file_states/{driveFileId}` の `shareStatus`）はスライス 9 の実装の名前である。
 
 **探し方：** `approval_requests` で、`status` が `PROCESSING` で、`send.startedAt` が 45 分より前の依頼。
 
 **始めてよい条件（すべて満たすとき）：**
 
-- `approval_requests/<依頼の ID>` の `send.phase` が `CHECKING`・`DRAFTED`・`ROLLING_BACK` のどれかである（`PUBLISHING`・`SENDING`・`SENT_SAVED` は、スライス 9・10 が手順と一緒に広げる。それまでは、下のスクリプトが必ず断る）。
+- `approval_requests/<依頼の ID>` の `send.phase` が `CHECKING`・`DRAFTED`・`PUBLISHING`・`ROLLING_BACK` のどれかである（`SENDING`・`SENT_SAVED` は、スライス 10 が手順と一緒に広げる。それまでは、下のスクリプトが必ず断る）。
 - `approval_requests/<依頼の ID>` の `send.startedAt` から 45 分以上たっている。
 - `send.leaseUntil` が過ぎている。
 - 送信のキューに、`send-<依頼の ID>` のタスクがない。
@@ -1012,16 +1014,21 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
   gcloud tasks list --queue vivastack-invoice-dev-send --location asia-northeast1 --project vivastack-invoice-dev-518512 --format='value(name)'
   ```
 
-急ぐときに省けるのは、45 分だけである（環境変数 `SKIP_AGE_CHECK=1` を明示したときだけ、スクリプトが 45 分を確かめない）。`send.phase` が上の 3 つのどれかであること、タスクがないこと、`send.leaseUntil` が過ぎていることは省けない。タスクがあれば先に消し（11 の④の 1）、`leaseUntil` が過ぎるのを待つ。
+急ぐときに省けるのは、45 分だけである（環境変数 `SKIP_AGE_CHECK=1` を明示したときだけ、スクリプトが 45 分を確かめない）。`send.phase` が上の 4 つのどれかであること、タスクがないこと、`send.leaseUntil` が過ぎていることは省けない。タスクがあれば先に消し（11 の④の 1）、`leaseUntil` が過ぎるのを待つ。
 
 **直し方：**
 
-1. （スライス 8 以降）その依頼の下書きを、送信元の Gmail で消す。まず、送られていないことを「送信済み」で確かめる（スライス 8 では、送るコードがないので、人が送らない限り送られない）。
-   - `send.draftId` がある（`send.phase` が `DRAFTED`・`ROLLING_BACK`）ときは、その下書きである。Gmail の下書きの一覧から、その ID の下書きを開いて消す（ID は、画面・ログ・レポートに貼らない）。`send.draftDeletedAt` があれば、消えているはずなので、一覧に残っていないことだけを確かめる。
+1. （スライス 8 以降）その依頼の下書きを、送信元の Gmail で消す。まず、送られていないことを「送信済み」で確かめる（スライス 9 までは、送るコードがないので、人が送らない限り送られない）。
+   - `send.draftId` がある（`send.phase` が `DRAFTED`・`PUBLISHING`・`ROLLING_BACK`）ときは、その下書きである。Gmail の下書きの一覧から、その ID の下書きを開いて消す（ID は、画面・ログ・レポートに貼らない）。`send.draftDeletedAt` があれば、消えているはずなので、一覧に残っていないことだけを確かめる。
    - `send.draftId` がない（`send.phase` が `CHECKING`）ときも、下書きを作った直後に落ちて、ID を保存できていないものが残っていることがある。下書きの一覧に、この依頼の件名（`請求書送付・VivaStack（<対象月>）`。`dev` は先頭に `[DEV]`）の下書きがあれば、送られていないことを確かめて消す。
    - 下書きを作る呼び出しが時間切れになった、または ID を保存できなかったときは、`send.draftId` がなくても（あっても別の下書きが）残っていることがある。`send.draftCreateAttempts` が、保存できた ID の数（`send.draftId` があれば 1、なければ 0）より多ければ、その可能性がある。このとき、終わりの知らせ（スレッド）に「下書きが残っている可能性があります」と出て、ログに `send.draft_unconfirmed`（WARNING）が出る。知らせが出たら、上と同じく件名で探して、送られていないことを確かめて消す。
    - 下書きを消せずに終わった依頼（認可が切れているとき）は、スレッドに「下書きが残っています」と出る。認可をやり直してから（9-5）、同じように消す。
-2. 依頼を `FAILED` にし、その依頼が持つロックを消す。**1 つのトランザクションで行う。**ロックを確かめてから消すまでの間に、別の依頼が引き継ぐ（終わった依頼のロックは引き継げる）ことがあるため、Console で 1 件ずつ消さない。次を実行すると、トランザクションの中で、依頼が `PROCESSING` で `send.phase` が `CHECKING`・`DRAFTED`・`ROLLING_BACK` のどれかで、排他が切れていて、`send.startedAt` から 45 分以上たっている（`SKIP_AGE_CHECK=1` のときだけ、この 45 分は確かめない）ことと、各ロックの持ち主がその依頼であることを確かめ、そうでなければ何も書かずに例外で止まる。ほかの依頼のロックは消さない。実行するには、`gcloud auth application-default login` の済んだ手元の環境が要る。
+2. （スライス 9 以降）`send.phase` が `PUBLISHING` または `ROLLING_BACK` で `send.files` があるときは、公開したファイルの共有を戻す。**ただし、`send.failureReason` が `draft_missing` の場合は、下の「送られたかが分からない依頼（`SEND_UNKNOWN`）」の手順どおり、送信元の Gmail の「送信済み」で未送信を確認できるまで共有を解除しない**（すでに送信済みなら、相手がリンクを開くため）。
+   - 対象は `send.files` のうち `wasPublic` が `false` のファイルだけである。**`wasPublic` が `true` のファイル（以前の送信で `PUBLIC` だったもの、人が共有したもの、親フォルダから継承したもの）は消さずに残す。**
+   - 対象ファイルごとに Drive API の `permissions.list`（`pageSize=100`、`nextPageToken` がある間はページ送りして全件読む）で `type=anyone` の権限 ID を調べ、`type=anyone` だけを `permissions.delete` で消して、削除後にもう一度 `permissions.list`（同じく全ページ）を呼んで `anyone` がないことを確かめる。
+   - あわせて、Drive の請求書のフォルダ全体（`旧版` フォルダを含む）に意図しない `anyone` が残っていないかを総点検する。
+   - 最後に `file_states/{driveFileId}` の `shareStatus`（および `revokedAt`）を実際の Drive の状態に合わせる（`send.revokeFailedFileIds` にあったものなどを解除できたら `REVOKED`・`revokedAt`、解除できなければ `REVOKE_FAILED`。`lastSentAt` などの送信履歴の項目は変えない。一度も送信されておらず公開も残っていないファイルには文書を作らない。未送信ファイルの文書を `REVOKE_FAILED` で新規作成するときは、`FileStateSchema` の必須 10 項目 `fileId`・`fileName`・`invoiceKey`・`lastSentAt: null`・`lastSendStatus: null`・`lastSentSha256: null`・`shareStatus: 'REVOKE_FAILED'`・`shareExpiresAt: null`・`revokedAt: null`・`lastRequestId: null` をすべて揃える）。なお、手動で共有解除に失敗したまま手順 3 へ進み、かつ送信のタスクがキューに残っている場合、`approval_requests` の `send.revokeFailedFileIds` を更新していないと、残タスクが `send_logs` を書く際に `PRIVATE` として記録し得るため、必要に応じて `send.revokeFailedFileIds`（または `send_logs` の行）も合わせる。
+3. 依頼を `FAILED` にし、その依頼が持つロックを消す。**1 つのトランザクションで行う。**ロックを確かめてから消すまでの間に、別の依頼が引き継ぐ（終わった依頼のロックは引き継げる）ことがあるため、Console で 1 件ずつ消さない。次を実行すると、トランザクションの中で、依頼が `PROCESSING` で `send.phase` が `CHECKING`・`DRAFTED`・`PUBLISHING`・`ROLLING_BACK` のどれかで、排他が切れていて、`send.startedAt` から 45 分以上たっている（`SKIP_AGE_CHECK=1` のときだけ、この 45 分は確かめない）ことと、各ロックの持ち主がその依頼であることを確かめ、そうでなければ何も書かずに例外で止まる。ほかの依頼のロックは消さない。実行するには、`gcloud auth application-default login` の済んだ手元の環境が要る。
 
    ```bash
    cd app && REQ=<依頼の ID> node --input-type=module <<'EOF'
@@ -1033,7 +1040,10 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
      const request = await tx.get(ref);
      const { status, send, files = [] } = request.data() ?? {};
      if (status !== 'PROCESSING' || !send) throw new Error('not a PROCESSING request');
-     if (!['CHECKING', 'DRAFTED', 'ROLLING_BACK'].includes(send.phase)) throw new Error('send.phase is not CHECKING, DRAFTED or ROLLING_BACK (a later slice handles the other phases)');
+     if (!['CHECKING', 'DRAFTED', 'PUBLISHING', 'ROLLING_BACK'].includes(send.phase)) throw new Error('send.phase is not CHECKING, DRAFTED, PUBLISHING or ROLLING_BACK (a later slice handles the other phases)');
+     if (send.failureReason === 'draft_missing' && process.env.ALLOW_DRAFT_MISSING !== '1') {
+       throw new Error('send.failureReason is draft_missing (check Gmail Sent first, then set ALLOW_DRAFT_MISSING=1)');
+     }
      if (send.leaseUntil && send.leaseUntil.toMillis() > Date.now()) throw new Error('the lease has not expired');
      const skipAgeCheck = process.env.SKIP_AGE_CHECK === '1';
      if (!skipAgeCheck && !(send.startedAt && Date.now() - send.startedAt.toMillis() >= 45 * 60_000)) {
@@ -1058,7 +1068,7 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 
    `failureReason` の `manual_cleanup` は、手で片付けた印である。`notifiedAt` と `logRecordedAt` は空のままなので、送信のタスクが残っていれば、知らせを出し、`send_logs` に記録（`note` は `manual_cleanup`）して終わる（先にタスクを消してあれば、何も起きない。`send_logs` には、必要なら手で 1 行足す）。
 
-**送られたかが分からない依頼（`SEND_UNKNOWN`）：** 戻す途中で下書きが見つからず、人が送った可能性があるときの終わりである（スレッドに知らせが出る。ロックは外れている）。送信元の Gmail の「送信済み」で、この請求書のメールがないかを確かめる。届いていなければ、もう一度メンションして依頼し直す。届いていれば、依頼し直さない。`file_states` への記録はスライス 10 から行うので、それまでは、依頼し直してもプレビューに警告が出ず、二重に送ることになる。`send.failureReason` が `draft_missing` のまま `PROCESSING` で残った依頼も、下の手順で `FAILED` にする前に、同じように「送信済み」を確かめる（手順は `failureReason` を `manual_cleanup` で上書きするので、この印は消える）。
+**送られたかが分からない依頼（`SEND_UNKNOWN`）：** 戻す途中で下書きが見つからず、人が送った可能性があるときの終わりである（スレッドに知らせが出る。ロックは外れている）。送信元の Gmail の「送信済み」で、この請求書のメールがないかを確かめる。届いていなければ、もう一度メンションして依頼し直す。届いていれば、依頼し直さない。`file_states` への記録はスライス 10 から行うので、それまでは、依頼し直してもプレビューに警告が出ず、二重に送ることになる。`send.failureReason` が `draft_missing` のまま `PROCESSING` で残った依頼も、上の手順で `FAILED` にする前に、同じように「送信済み」を確かめる（確認後に `ALLOW_DRAFT_MISSING=1` を付けて実行する。手順は `failureReason` を `manual_cleanup` で上書きするので、この印は消える）。
 
 **原則：** 下書き → 共有 → Firestore の順に片付ける。Firestore を手で直すのは、`dev` でも、先にユーザーの了承を得てから行う。直した後は、その依頼のスレッドに「送信されずに終わった」と書く（プレビューの表示は変わらないため）。同じ請求書は、もう一度メンションして、新しい依頼として始める。
 

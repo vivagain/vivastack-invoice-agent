@@ -95,6 +95,8 @@ export const sendState = (
   draftCreateAttempts: 0,
   draftDeleteAttemptedAt: null,
   draftDeletedAt: null,
+  files: null,
+  revokeFailedFileIds: [],
   ...patch
 });
 

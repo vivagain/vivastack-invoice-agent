@@ -11,6 +11,9 @@ import { assertValidEventId } from '../domain/event-id.ts';
 import { toApprovalLookup } from './decision-store.ts';
 import {
   type ApprovalRequest,
+  DRIVE_FILE_ID_PATTERN,
+  FileStateSchema,
+  FileStateSchemaError,
   type FirestoreStoreOptions,
   resolveStoreConfig,
   runTransactionWithTimeout,
@@ -20,6 +23,7 @@ import {
 import { INVOICE_LOCKS_COLLECTION, lockIdsOf, lockOwnerOf } from './invoice-locks.ts';
 
 const APPROVAL_REQUESTS_COLLECTION = 'approval_requests';
+const FILE_STATES_COLLECTION = 'file_states';
 
 /** 実行の排他の長さ。1 リクエストの上限（300 秒）より長くする。延長はしない。 */
 export const SEND_LEASE_MS = 330_000;
@@ -51,6 +55,9 @@ export type SendClaim =
   /** 文書がない・契約に合わない・`PROCESSING` なのに `send` がない（何も書かない。再試行しても変わらない）。値は含めず、項目の名前だけ。 */
   | Readonly<{ kind: 'unusable'; problems: readonly string[] }>;
 
+/** 各ファイルの、公開する前の公開状態（`send.files`）。 */
+export type SendFileShareState = Readonly<{ fileId: string; wasPublic: boolean }>;
+
 /** {@link SendStore.failAndUnlock} の引数。 */
 export type FailAndUnlockParams = Readonly<{
   requestId: string;
@@ -60,6 +67,10 @@ export type FailAndUnlockParams = Readonly<{
   reason: SendFailureReason;
   /** 照合で違いが見つかったファイルの ID（`files_changed` のとき）。`send.changedFileIds` に保存する。 */
   changedFileIds?: readonly string[];
+  /** 戻す途中で共有の解除に失敗したファイルの ID。`file_states` を `REVOKE_FAILED` にする（送信履歴の項目は変えない）。 */
+  revokeFailedFileIds?: readonly string[];
+  /** 戻す途中で共有を解除できたファイルの ID。既存の `file_states` が `REVOKE_FAILED` なら `REVOKED`・`revokedAt` に戻す。 */
+  revokedFileIds?: readonly string[];
   /** 処理の期限（排他を取ってから 240 秒）。過ぎていれば何も書かない。 */
   deadline: Date;
   /** 終わりの状態（既定 `FAILED`）。送られたかが分からないときだけ `SEND_UNKNOWN`。 */
@@ -86,8 +97,10 @@ export type SendPatch = Readonly<{
   draftCreateAttempts?: number;
   draftDeleteAttempted?: true;
   draftDeleted?: true;
+  files?: readonly SendFileShareState[];
   failureReason?: SendFailureReason;
   changedFileIds?: readonly string[];
+  revokeFailedFileIds?: readonly string[];
 }>;
 
 /** 送信のタスクの、状態のストア。 */
@@ -220,12 +233,16 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
       const lookup = toApprovalLookup(snap, guard.requestId);
       const now = clock();
       if (lookup.kind !== 'found' || !holdsLease(lookup.request, guard, now)) return 'lease_lost';
-      const { draftDeleteAttempted, draftDeleted, changedFileIds, ...plain } = patch;
+      const { draftDeleteAttempted, draftDeleted, changedFileIds, files, revokeFailedFileIds, ...plain } = patch;
       tx.update(ref, {
         send: {
           ...snap.data()?.send,
           ...plain,
           ...(changedFileIds !== undefined && { changedFileIds: [...changedFileIds] }),
+          ...(files !== undefined && {
+            files: files.map(file => ({ fileId: file.fileId, wasPublic: file.wasPublic }))
+          }),
+          ...(revokeFailedFileIds !== undefined && { revokeFailedFileIds: [...revokeFailedFileIds] }),
           ...(draftDeleteAttempted && { draftDeleteAttemptedAt: Timestamp.fromDate(now) }),
           ...(draftDeleted && { draftDeletedAt: Timestamp.fromDate(now) })
         },
@@ -255,7 +272,16 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
       const { request } = lookup;
       if (!holdsLease(request, params, now)) return 'lease_lost';
       const lockRefs = lockIdsOf(request.files).map(id => db.collection(INVOICE_LOCKS_COLLECTION).doc(id));
-      const locks = await Promise.all(lockRefs.map(lockRef => tx.get(lockRef)));
+      const revokeFailedIds = [...new Set(params.revokeFailedFileIds ?? [])];
+      const revokedIds = [...new Set(params.revokedFileIds ?? [])].filter(id => !revokeFailedIds.includes(id));
+      const trackedFileIds = [...new Set([...revokeFailedIds, ...revokedIds])];
+      if (!trackedFileIds.every(id => DRIVE_FILE_ID_PATTERN.test(id))) throw new FileStateSchemaError();
+      const fileStateRefs = trackedFileIds.map(id => db.collection(FILE_STATES_COLLECTION).doc(id));
+      const [locks, fileStateSnaps] = await Promise.all([
+        Promise.all(lockRefs.map(lockRef => tx.get(lockRef))),
+        Promise.all(fileStateRefs.map(fileRef => tx.get(fileRef)))
+      ]);
+      const nowTs = Timestamp.fromDate(now);
       tx.update(ref, {
         status: params.status ?? 'FAILED',
         send: {
@@ -263,14 +289,53 @@ export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | F
           leaseToken: null,
           leaseUntil: null,
           failureReason: params.reason,
-          ...(params.changedFileIds !== undefined && { changedFileIds: [...params.changedFileIds] })
+          ...(params.changedFileIds !== undefined && { changedFileIds: [...params.changedFileIds] }),
+          ...(params.revokeFailedFileIds !== undefined && {
+            revokeFailedFileIds: revokeFailedIds
+          })
         },
-        updatedAt: Timestamp.fromDate(now)
+        updatedAt: nowTs
       });
       locks.forEach((lock, index) => {
         const lockRef = lockRefs[index];
         if (lockRef !== undefined && lockOwnerOf(lock.data()) === params.requestId) tx.delete(lockRef);
       });
+      const fileSnapById = new Map(trackedFileIds.map((id, i) => [id, fileStateSnaps[i]]));
+      for (const fileId of revokeFailedIds) {
+        const fileRef = db.collection(FILE_STATES_COLLECTION).doc(fileId);
+        const existing = fileSnapById.get(fileId);
+        if (existing?.exists) {
+          tx.update(fileRef, { shareStatus: 'REVOKE_FAILED' });
+          continue;
+        }
+        const reqFile = request.files.find(file => file.fileId === fileId);
+        if (reqFile !== undefined) {
+          tx.set(
+            fileRef,
+            FileStateSchema.parse({
+              fileId: reqFile.fileId,
+              fileName: reqFile.fileName,
+              invoiceKey: reqFile.invoiceKey,
+              lastSentAt: null,
+              lastSendStatus: null,
+              lastSentSha256: null,
+              shareStatus: 'REVOKE_FAILED',
+              shareExpiresAt: null,
+              revokedAt: null,
+              lastRequestId: null
+            })
+          );
+        }
+      }
+      for (const fileId of revokedIds) {
+        const existing = fileSnapById.get(fileId);
+        if (existing?.exists && existing.data()?.shareStatus === 'REVOKE_FAILED') {
+          tx.update(db.collection(FILE_STATES_COLLECTION).doc(fileId), {
+            shareStatus: 'REVOKED',
+            revokedAt: nowTs
+          });
+        }
+      }
       return 'failed';
     });
 

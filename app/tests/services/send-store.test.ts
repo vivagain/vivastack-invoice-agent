@@ -5,6 +5,7 @@
  */
 import { Timestamp } from '@google-cloud/firestore';
 import { describe, expect, test } from 'vitest';
+import { FileStateSchemaError } from '../../src/services/firestore.ts';
 import { createSendStore, type LeaseGuard } from '../../src/services/send-store.ts';
 import { processingRequest, REQUEST_ID, sendState } from '../approval-request-fixture.ts';
 import { createFakeFirestore, type StoredDoc } from '../fake-firestore.ts';
@@ -175,13 +176,15 @@ describe('ending with SEND_UNKNOWN', () => {
 });
 
 describe('a request saved before these items existed', () => {
-  test('is read with no share date, no draft and no delete time (so the first run starts from scratch)', async () => {
+  test('is read with no share date, no draft, no delete time, no files and no revokeFailedFileIds', async () => {
     const {
       shareExpiresAt: _a,
       draftId: _b,
       draftCreateAttempts: _e,
       draftDeleteAttemptedAt: _c,
       draftDeletedAt: _d,
+      files: _f,
+      revokeFailedFileIds: _g,
       ...old
     } = sendState({
       attempts: 0
@@ -197,8 +200,173 @@ describe('a request saved before these items existed', () => {
         draftId: null,
         draftCreateAttempts: 0,
         draftDeleteAttemptedAt: null,
-        draftDeletedAt: null
+        draftDeletedAt: null,
+        files: null,
+        revokeFailedFileIds: []
       }
     });
+  });
+});
+
+describe('Slice 9: files (wasPublic) and REVOKE_FAILED updates in failAndUnlock', () => {
+  test('patchSend saves files (wasPublic) and revokeFailedFileIds while keeping other fields', async () => {
+    const s = setup();
+
+    const result = await s.store.patchSend(guard(), {
+      phase: 'PUBLISHING',
+      files: [
+        { fileId: 'id-VS26-1031-01_CLS-pdf', wasPublic: false },
+        { fileId: 'id-VS26-1031-02_CLS-pdf', wasPublic: true }
+      ]
+    });
+
+    expect(result).toBe('saved');
+    expect(s.docs.get(PATH)).toMatchObject({
+      send: {
+        phase: 'PUBLISHING',
+        files: [
+          { fileId: 'id-VS26-1031-01_CLS-pdf', wasPublic: false },
+          { fileId: 'id-VS26-1031-02_CLS-pdf', wasPublic: true }
+        ]
+      }
+    });
+  });
+
+  test('failAndUnlock creates file_states with REVOKE_FAILED and null history for a never-sent file', async () => {
+    const s = setup();
+
+    const result = await s.store.failAndUnlock({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      reason: 'retries_exhausted',
+      deadline: guard().deadline,
+      revokeFailedFileIds: ['id-VS26-1031-01_CLS-pdf']
+    });
+
+    expect(result).toBe('failed');
+    expect(s.docs.get(PATH)).toMatchObject({
+      status: 'FAILED',
+      send: { revokeFailedFileIds: ['id-VS26-1031-01_CLS-pdf'] }
+    });
+    expect(s.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toEqual({
+      fileId: 'id-VS26-1031-01_CLS-pdf',
+      fileName: 'VS26-1031-01_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: null,
+      lastSendStatus: null,
+      lastSentSha256: null,
+      shareStatus: 'REVOKE_FAILED',
+      shareExpiresAt: null,
+      revokedAt: null,
+      lastRequestId: null
+    });
+  });
+
+  test('failAndUnlock updates only shareStatus to REVOKE_FAILED when file_states already exists (keeps history)', async () => {
+    const existing = {
+      fileId: 'id-VS26-1031-01_CLS-pdf',
+      fileName: 'VS26-1031-01_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(STARTED),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'c'.repeat(64),
+      shareStatus: 'REVOKED',
+      shareExpiresAt: '2026-11-01',
+      revokedAt: Timestamp.fromDate(STARTED),
+      lastRequestId: 'EvOld01'
+    };
+    const fake = createFakeFirestore({
+      [PATH]: leased(),
+      ...initialLocks(),
+      'file_states/id-VS26-1031-01_CLS-pdf': existing
+    });
+    const store = createSendStore(fake.db, () => NOW);
+
+    await store.failAndUnlock({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      reason: 'send_not_ready',
+      deadline: guard().deadline,
+      revokeFailedFileIds: ['id-VS26-1031-01_CLS-pdf']
+    });
+
+    expect(fake.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toEqual({
+      ...existing,
+      shareStatus: 'REVOKE_FAILED'
+    });
+  });
+
+  test('failAndUnlock updates an earlier REVOKE_FAILED to REVOKED when revokedFileIds includes it, and does not create docs for never-sent files', async () => {
+    const existingRevokeFailed = {
+      fileId: 'id-VS26-1031-01_CLS-pdf',
+      fileName: 'VS26-1031-01_CLS.pdf',
+      invoiceKey: '26-1031-1_cls',
+      lastSentAt: Timestamp.fromDate(STARTED),
+      lastSendStatus: 'SENT',
+      lastSentSha256: 'c'.repeat(64),
+      shareStatus: 'REVOKE_FAILED',
+      shareExpiresAt: '2026-11-01',
+      revokedAt: null,
+      lastRequestId: 'EvOld01'
+    };
+    const fake = createFakeFirestore({
+      [PATH]: leased(),
+      ...initialLocks(),
+      'file_states/id-VS26-1031-01_CLS-pdf': existingRevokeFailed
+    });
+    const store = createSendStore(fake.db, () => NOW);
+
+    await store.failAndUnlock({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      reason: 'send_not_ready',
+      deadline: guard().deadline,
+      revokedFileIds: ['id-VS26-1031-01_CLS-pdf', 'id-VS26-1031-02_CLS-pdf']
+    });
+
+    expect(fake.docs.get('file_states/id-VS26-1031-01_CLS-pdf')).toEqual({
+      ...existingRevokeFailed,
+      shareStatus: 'REVOKED',
+      revokedAt: Timestamp.fromDate(NOW)
+    });
+    expect(fake.docs.has('file_states/id-VS26-1031-02_CLS-pdf')).toBe(false);
+  });
+
+  test('failAndUnlock deduplicates revokeFailedFileIds written to send and rejects invalid fileId in trackedFileIds', async () => {
+    const dedup = setup();
+    await dedup.store.failAndUnlock({
+      requestId: REQUEST_ID,
+      leaseToken: TOKEN,
+      reason: 'retries_exhausted',
+      deadline: guard().deadline,
+      revokeFailedFileIds: ['id-VS26-1031-01_CLS-pdf', 'id-VS26-1031-01_CLS-pdf']
+    });
+    expect(dedup.docs.get(PATH)).toMatchObject({
+      send: { revokeFailedFileIds: ['id-VS26-1031-01_CLS-pdf'] }
+    });
+
+    const invalidFailed = setup();
+    await expect(
+      invalidFailed.store.failAndUnlock({
+        requestId: REQUEST_ID,
+        leaseToken: TOKEN,
+        reason: 'retries_exhausted',
+        deadline: guard().deadline,
+        revokeFailedFileIds: ['../bad']
+      })
+    ).rejects.toThrow(FileStateSchemaError);
+    expect(invalidFailed.docs.get(PATH)).toMatchObject({ status: 'PROCESSING' });
+
+    const invalidRevoked = setup();
+    await expect(
+      invalidRevoked.store.failAndUnlock({
+        requestId: REQUEST_ID,
+        leaseToken: TOKEN,
+        reason: 'send_not_ready',
+        deadline: guard().deadline,
+        revokedFileIds: ['../bad']
+      })
+    ).rejects.toThrow(FileStateSchemaError);
+    expect(invalidRevoked.docs.get(PATH)).toMatchObject({ status: 'PROCESSING' });
   });
 });
