@@ -22,9 +22,9 @@ locals {
     "drive-invoice-folder-id",
     "gemini-api-key",
     "gmail-oauth-client",
+    # Unused and empty. The refresh token is in gmail-oauth-client, together with its client.
     "gmail-refresh-token",
-    # The mail signature (name and phone number), so it is a secret and not a variable. The container only: the
-    # value and the app's access come with slice 7 of Phase 5.
+    # The mail signature (name and phone number), so it is a secret and not a variable.
     "mail-signature",
     "slack-bot-token",
     "slack-signing-secret",

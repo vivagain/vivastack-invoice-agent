@@ -14,6 +14,15 @@ locals {
       secret  = "gemini-api-key"
       version = var.gemini_api_key_version
     }
+    # One JSON object: client_id, client_secret and refresh_token. They only work as a pair, so one version holds both.
+    GMAIL_CREDENTIALS = {
+      secret  = "gmail-oauth-client"
+      version = var.gmail_credentials_version
+    }
+    MAIL_SIGNATURE = {
+      secret  = "mail-signature"
+      version = var.mail_signature_version
+    }
     SLACK_BOT_TOKEN = {
       secret  = "slack-bot-token"
       version = var.slack_bot_token_version

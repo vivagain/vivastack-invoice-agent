@@ -359,11 +359,11 @@ node --env-file="$E" scripts/phase-1/gmail-draft-check.js revoke   # 了承を�
 - **`refresh`（V-13）が `invalid_grant` なら**、公開状態を見直す（計画の T8 の案 B への切り替えは、ユーザーが決める）。`revoke` の後の更新が `invalid_grant` になるのは、正常な結果である。
 - トークンのファイルがあるときは、`authorize` は拒否される。先に `revoke` で失効させてから認可し直す（Phase 5 では V-15 の後）。ファイルが壊れていて `revoke` できないときは、Google アカウントの「サードパーティ製のアプリとサービス」からこのアプリを消し、ファイルを手で消す。
 - 期限つきのトークンが返ったとき（`refresh_token_expires_in`）は、保存されず失効する。公開ステータスが「本番環境」かを確かめる。
-- クライアントのファイルは、Phase 5 の着手のときに使うので残す。
+- `dev` のアプリは、手元の 1 つ目のトークンと同じものを使う（計画の Q5 の案 A'。9-5）。ファイルは V-13・V-15 のために残す。トークンのファイルは V-15 の `revoke` が消す。認可をやり直したら、新しいトークンを 9-5 のとおり入れ直し、その後で手元のファイルを消す。
 
 ### 6-5. 中身を表示しない
 
-env・クライアント・トークンのファイルの中身を、`cat`・`Read`・`jq` などで開かない。スクリプトに読ませるだけにする（2 の表のとおり、拒否の設定で止まらない経路がある）。スクリプトは、トークン・認可コード・アドレス・下書きとメッセージの ID を表示しない。レポートには、日付・HTTP の値・理由コード・判定だけを書く。
+env・クライアント・トークンのファイルの中身を、`cat`・`Read`・`jq` などで開かない。スクリプトに読ませるだけにする（2 の表のとおり、拒否の設定で止まらない経路がある）。例外は、9-5 の値の投入だけである（値は表示されない）。スクリプトは、トークン・認可コード・アドレス・下書きとメッセージの ID を表示しない。レポートには、日付・HTTP の値・理由コード・判定だけを書く。
 
 ## 7. `dev` の Slack アプリ（T10）
 
@@ -415,9 +415,9 @@ terraform plan -input=false -out=app.tfplan \
   -target='module.app.google_secret_manager_secret.this'
 terraform apply -input=false app.tfplan
 
-# （9 の [人] の手順で、版 1 を入れる）
+# （9 の [人] の手順で、参照する入れ物のすべてに版 1 を入れる。Gmail の認証情報と署名は 9-5）
 
-# 2 回目 [承認]：残り（37 件の追加だけ。受け口のサービスと 2 つのアカウント、送信のキューと投入の権限、警告を含む）
+# 2 回目 [承認]：残り（39 件の追加だけ。受け口のサービスと 2 つのアカウント、送信のキューと投入の権限、警告を含む）
 terraform plan -input=false -out=app.tfplan
 terraform apply -input=false app.tfplan
 rm -f app.tfplan
@@ -436,7 +436,7 @@ curl --silent --output /dev/null --write-out '%{http_code}\n' \
 
 | 状態 | 起きること | 直し方 |
 |---|---|---|
-| 許可する宛先の版 1 がないまま、2 回目の適用をする | Cloud Run の作成が、秘密の値の参照の確認で失敗する見込み。ほかのリソースは作られる | 値を入れて、`plan` からやり直す。サービスだけが残ったら、(d) のとおりに戻す |
+| 参照する秘密の値の版が 1 つでもないまま、2 回目の適用をする | Cloud Run の作成が、秘密の値の参照の確認で失敗する見込み。ほかのリソースは作られる | 値を入れて、`plan` からやり直す。サービスだけが残ったら、(d) のとおりに戻す |
 | 2 回目の適用の前に、`terraform-plan.yml` が動く | 認証で失敗する（連携の設定も、アカウントもない） | 適用してから、ジョブを再実行する |
 | 2 回目の適用の前に、`deploy-dev.yml` が動く | 検査は通り、認証で失敗する。GCP には何も起きない | 適用してから、`deploy-dev.yml` を main で手動実行する |
 | 2 回目以降の適用の途中で、main のデプロイが入る | 適用が、`plan` のときの古いイメージに黙って巻き戻る見込み（(c)） | 適用の後に版を確かめ、違えば main で手動デプロイする |
@@ -652,8 +652,9 @@ gcloud run services describe vivastack-invoice-dev-app \
 | `slack-bot-token`・`slack-signing-secret` | Slack アプリのトークンと署名の秘密 | Phase 4 の 2 段階適用の途中 | する（Phase 4 で結線。版の番号で指定） |
 | `gemini-api-key` | Gemini の API キー（課金有効プロジェクト） | Phase 4 の 2 段階適用の途中 | する（Phase 4 で結線。版の番号で指定） |
 | `drive-invoice-folder-id`・`spreadsheet-id` | 請求書 PDF の親 Drive フォルダ ID と管理スプレッドシート ID | Phase 4 の 2 段階適用の途中 | する（Phase 4 で結線。版の番号で指定） |
-| `gmail-oauth-client`・`gmail-refresh-token` | OAuth のクライアントと、認可をやり直したトークン | T13（2026-12-31 以降）の後、Phase 5 の着手のとき | まだしない（Phase 5 で結線） |
-| `mail-signature` | メールの署名（氏名と電話番号を含むので、Terraform の変数にしない） | Phase 5 のスライス 7 | まだしない（入れ物だけ。値と結線はスライス 7） |
+| `gmail-oauth-client` | OAuth のクライアントとトークンをまとめた JSON（`client_id`・`client_secret`・`refresh_token` の 3 項目だけ。9-5） | Phase 5 のスライス 7 の適用の前 | する（`GMAIL_CREDENTIALS`。版の番号で指定） |
+| `gmail-refresh-token` | 入れない（トークンは `gmail-oauth-client` に入れる。空のまま残す） | - | しない |
+| `mail-signature` | メールの署名（氏名と電話番号を含むので、Terraform の変数にしない） | Phase 5 のスライス 7 の適用の前（9-5） | する（`MAIL_SIGNATURE`。版の番号で指定） |
 
 ### 9-1. 許可する宛先の入力（Phase 3）
 
@@ -816,7 +817,7 @@ done
 
 値を変えたとき（新しい版を足したとき）は、`infra/envs/dev/main.tf` の該当 `*_version` 変数を新しい版の番号にし、infra の PR でマージして、8-(c) の手順で適用する。Cloud Run は、環境変数の値をインスタンスの起動時に読む。版の番号で固定すると、値の変更が infra の PR と新しいリビジョンとして残り、デプロイのときに参照先が確かめられる。`latest` だと、インスタンスを起動した時期によって値が変わり、どの値で動いているか分からない。そのため `latest` は使えない（モジュールが拒否する）。
 
-`prod`（`infra/envs/prod/main.tf`）では、`allowed_recipients_version` と Phase 4 の各 `*_version` に既定値がない。`prod.tfvars` に必ず指定する（`allowed_recipients_version` は `null` か版番号のどちらか）。失敗の警告の通知先 `alert_notification_channel`（8-(f) で作った ID）も既定値がなく、同じく `prod.tfvars` に書く。書かないと `plan` が止まる。
+`prod`（`infra/envs/prod/main.tf`）では、`allowed_recipients_version` と、そのほかの各 `*_version`（Phase 4 の秘密の値、`gmail_credentials_version`、`mail_signature_version`）に既定値がない。`prod.tfvars` に必ず指定する（`allowed_recipients_version` は `null` か版番号のどちらか）。失敗の警告の通知先 `alert_notification_channel`（8-(f) で作った ID）も既定値がなく、同じく `prod.tfvars` に書く。書かないと `plan` が止まる。
 
 ### 9-4. `customers` のタブを保護する（[人]。Phase 5 のスライス 6 の着手まで）
 
@@ -829,6 +830,56 @@ Sheets の権限はファイル単位なので、サービスアカウントを�
 5. 「完了」を押す。サービスアカウントのアドレスが、編集できる人の一覧に出ていないことを確かめる。
 
 確かめ方：保護した後で、`dev` の Slack チャンネルでテスト用の取引先を `@viva-worker` に依頼し、プレビューが 1 件出ること（保護しても、顧客マスタを読めること）。書き込みができないことは、スライス 6 のコードが入った後に、`send_logs` への追記だけが成功することで確かめる。スプレッドシートの ID は、git・文書・レポートに書かない。
+
+### 9-5. Gmail の認証情報と署名を入れる（[人]。Phase 5 のスライス 7 の適用の前）
+
+クライアントとトークンは必ず一緒に使い、一緒に入れ替えるので、1 つの版にまとめる。中身を画面・シェルの変数・履歴に出さない。**参照する版がないまま適用すると、本体の新しい版が起動しない。**1・2・4 は、頼まれたエージェントが行ってもよい。
+
+1. 6-4 の `refresh` が終了コード 0 で終わり、クライアントとトークンの組が使えることを確かめる（メールは送らない）。
+2. 認証情報を入れる。
+
+   ```bash
+   bash -c '
+     set -euo pipefail
+     D="$HOME/.config/vivastack-invoice/dev"
+     json() {
+       jq -cjn --slurpfile c "$D/gmail-client.json" --slurpfile t "$D/gmail-token.json" \
+         "{client_id: \$c[0].installed.client_id, client_secret: \$c[0].installed.client_secret, refresh_token: \$t[0].refresh_token}"
+     }
+     json | jq -e "all(.[]; type == \"string\" and length > 0)" >/dev/null
+     json | gcloud secrets versions add vivastack-invoice-dev-gmail-oauth-client \
+       --data-file=- --project vivastack-invoice-dev-518512
+   '
+   ```
+
+3. 署名を入れる（貼り付けるので、人が端末で行う）。`Paste` と出てから貼り付けて Enter を押し、最後に Ctrl-D を 1 回押す。すべて受け取ってから渡すので、`gcloud` が失敗しても、貼り付けた行がシェルに流れない。空か空白だけなら保存しない。署名のメールアドレスは、その環境の送信元と同じにする。
+
+   ```bash
+   bash -c '
+     set -euo pipefail
+     umask 077
+     F="$(mktemp)"
+     trap "rm -f \"$F\"" EXIT
+     echo "Paste the signature, then press Enter and Ctrl-D:"
+     cat > "$F"
+     grep -q "[^[:space:]]" "$F" || { echo "Empty. Nothing was saved."; exit 1; }
+     gcloud secrets versions add vivastack-invoice-dev-mail-signature \
+       --data-file="$F" --project vivastack-invoice-dev-518512
+   '
+   ```
+
+4. 版の番号と状態だけを確かめる（値は読まない）。**表示された有効な版の番号が、`infra/envs/dev/main.tf` の `gmail_credentials_version`・`mail_signature_version` と同じであること。**入れ直して番号が進んだら、9-3 のとおり変数を直す（直さないと、前の値のまま動く）。
+
+   ```bash
+   for S in gmail-oauth-client mail-signature; do
+     gcloud secrets versions list "vivastack-invoice-dev-$S" --project vivastack-invoice-dev-518512
+   done
+   ```
+
+- 適用すると、コードを変えなくても、プレビューに実際の署名が出る。
+- **認可をやり直したら（V-15 の後など）**、前の版のトークンは使えない。1 から 4 をもう一度行い、`gmail_credentials_version` を新しい番号にする infra の PR をマージして適用する（8-(c)）。適用の後に、新しい版で動くこと（スライス 8 以降は、下書きを作れること。スライス 10 以降は、1 通送れること）を確かめてから、前の版を破棄する。適用より先に破棄すると、動いている本体の新しいインスタンスが起動できない。
+- 有効な版が 2 つ増える。無料枠（請求先アカウントごとに 6 版）を超える分は、月 約 0.12 ドルかかる。無効にした版にも料金がかかるので、使わなくなった版は無効でなく破棄する：`gcloud secrets versions destroy <番号> --secret=vivastack-invoice-dev-<名前> --project vivastack-invoice-dev-518512`（元に戻せない）。
+- スライス 8 の後に戻すときは、コード → infra の順にする（10 のとおり）。
 
 ## 10. デプロイ
 
