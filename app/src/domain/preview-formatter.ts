@@ -362,30 +362,31 @@ export function buildPreviewMessage(input: PreviewMessageInput): SlackMessagePay
   return { text: '請求書送信の承認プレビューです', blocks };
 }
 
-/** 拒否した後のプレビューの要約に出すファイル名の上限（これを超える分は「…他 N 件」とする）。 */
-const MAX_REJECTED_FILES = 30;
+/** 拒否・承認した後のプレビューの要約に出すファイル名の上限（これを超える分は「…他 N 件」とする）。 */
+const MAX_SUMMARY_FILES = 30;
 
-/** {@link buildRejectedMessage} の入力。値はどれも `approval_requests` の文書から取る。 */
-export type RejectedMessageInput = Readonly<{
-  /** 拒否した人の Slack ユーザー ID。 */
-  rejectedBy: string;
+/** {@link buildRejectedMessage}・{@link buildApprovedMessage} の入力。値はどれも `approval_requests` の文書から取る。 */
+export type DecisionSummaryInput = Readonly<{
+  /** 操作した人（拒否または承認）の Slack ユーザー ID。 */
+  decidedBy: string;
   companyName: string;
   /** 対象月（`YYYY-MM`）。 */
   targetMonth: string;
   fileNames: readonly string[];
 }>;
 
-/**
- * 拒否した後に、プレビューの投稿を書き換える内容（要約）を生成する。ボタン（actions ブロック）は含めない。
- * メール本文・宛先・共有リンクは出さない。ファイル名は {@link MAX_REJECTED_FILES} 件までで、超えた分は件数だけ出す。
- * @param input 拒否した人・会社名・対象月・ファイル名 @returns Slack の書き換えペイロード
- */
-export function buildRejectedMessage(input: RejectedMessageInput): SlackMessagePayload {
-  const shown = input.fileNames.slice(0, MAX_REJECTED_FILES).map(name => `• ${inline(name)}`);
+/** 操作の後に、プレビューの投稿を書き換える要約。ボタン（actions ブロック）は含めない。メール本文・宛先・共有リンクは出さない。 */
+function buildDecisionSummary(
+  input: DecisionSummaryInput,
+  heading: string,
+  decidedByLabel: string,
+  fallbackText: string
+): SlackMessagePayload {
+  const shown = input.fileNames.slice(0, MAX_SUMMARY_FILES).map(name => `• ${inline(name)}`);
   const omitted = input.fileNames.length - shown.length;
   const text = [
-    '*請求書送信を拒否しました*',
-    `拒否した人: ${mentionOf(input.rejectedBy)}`,
+    heading,
+    `${decidedByLabel}: ${mentionOf(input.decidedBy)}`,
     `取引先: ${inline(input.companyName)}`,
     `対象月: ${jpYm(input.targetMonth)}`,
     `*対象ファイル（${input.fileNames.length} 件）*`,
@@ -394,7 +395,33 @@ export function buildRejectedMessage(input: RejectedMessageInput): SlackMessageP
   ].join('\n');
   const blocks: SlackBlock[] = [];
   pushSections(blocks, text, MAX_BLOCKS);
-  return { text: '請求書送信は拒否されました', blocks };
+  return { text: fallbackText, blocks };
+}
+
+/**
+ * 拒否した後に、プレビューの投稿を書き換える内容（要約）を生成する。ファイル名は {@link MAX_SUMMARY_FILES} 件までで、超えた分は件数だけ出す。
+ * @param input 拒否した人・会社名・対象月・ファイル名 @returns Slack の書き換えペイロード
+ */
+export const buildRejectedMessage = (input: DecisionSummaryInput): SlackMessagePayload =>
+  buildDecisionSummary(input, '*請求書送信を拒否しました*', '拒否した人', '請求書送信は拒否されました');
+
+/**
+ * 承認した後に、プレビューの投稿を書き換える内容（要約）を生成する。ボタンは含めない（もう押せない）。
+ * @param input 承認した人・会社名・対象月・ファイル名 @returns Slack の書き換えペイロード
+ */
+export const buildApprovedMessage = (input: DecisionSummaryInput): SlackMessagePayload =>
+  buildDecisionSummary(input, '*承認されました。送信中です*', '承認した人', '請求書の送信を始めました');
+
+/**
+ * スレッドに出す短い知らせ（先頭に、指定した人へのメンションを付ける）。本文は呼び出し側の固定の文で、依頼の値は含めない。
+ * @param mentions 知らせる人の Slack ユーザー ID（重複は 1 回にする） @param text 本文 @returns Slack の投稿ペイロード
+ */
+export function buildThreadNotice(mentions: readonly string[], text: string): SlackMessagePayload {
+  const heads = [...new Set(mentions)].map(mentionOf).join(' ');
+  const full = heads === '' ? text : `${heads} ${text}`;
+  const blocks: SlackBlock[] = [];
+  pushSections(blocks, full, MAX_BLOCKS);
+  return { text: full, blocks };
 }
 
 function renderClarificationText(input: ClarificationInput): string {

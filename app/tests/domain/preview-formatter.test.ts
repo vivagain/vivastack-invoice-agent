@@ -4,11 +4,13 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  buildApprovedMessage,
   buildClarificationMessage,
   buildEmailPreview,
   buildPreviewMessage,
   buildRejectedMessage,
   buildSystemErrorMessage,
+  buildThreadNotice,
   escapeMrkdwn,
   type FilePreviewState,
   type PreviewMessageInput,
@@ -610,7 +612,7 @@ describe('buildClarificationMessage & buildSystemErrorMessage', () => {
 
 describe('buildRejectedMessage (the preview after a rejection)', () => {
   const input = {
-    rejectedBy: 'U0000001',
+    decidedBy: 'U0000001',
     companyName: 'Example CLS Co',
     targetMonth: '2026-10',
     fileNames: ['VS26-1031-01_CLS.pdf', 'VS26-1031-02_CLS.pdf']
@@ -656,7 +658,7 @@ describe('buildRejectedMessage (the preview after a rejection)', () => {
   });
 
   it('falls back to escaped text when the person is not a Slack user id', () => {
-    expect(textOf(buildRejectedMessage({ ...input, rejectedBy: '<!channel>' }))).toContain(
+    expect(textOf(buildRejectedMessage({ ...input, decidedBy: '<!channel>' }))).toContain(
       '拒否した人: &lt;!channel&gt;'
     );
   });
@@ -674,5 +676,54 @@ describe('buildRejectedMessage (the preview after a rejection)', () => {
       expect(block.type === 'section' && block.text.text.length <= 3000).toBe(true);
     }
     expect(textOf(message)).toContain('…他 170 件');
+  });
+});
+
+describe('buildApprovedMessage (the preview after an approval)', () => {
+  const input = {
+    decidedBy: 'U0000001',
+    companyName: 'Example CLS Co',
+    targetMonth: '2026-10',
+    fileNames: ['VS26-1031-01_CLS.pdf']
+  };
+  const textOf = (message: ReturnType<typeof buildApprovedMessage>): string =>
+    message.blocks.map(block => (block.type === 'section' ? block.text.text : '')).join('\n');
+
+  it('says it was approved and is being sent, by whom, with the company, month and files and no buttons', () => {
+    const message = buildApprovedMessage(input);
+
+    expect(message.text).toBe('請求書の送信を始めました');
+    expect(JSON.stringify(message.blocks)).not.toContain('"actions"');
+    const text = textOf(message);
+    expect(text).toContain('承認されました。送信中です');
+    expect(text).toContain('承認した人: <@U0000001>');
+    expect(text).toContain('取引先: Example CLS Co');
+    expect(text).toContain('対象月: 2026年10月');
+    expect(text).toContain('• VS26-1031-01_CLS.pdf');
+    expect(text).not.toContain('拒否');
+  });
+
+  it('escapes the company name and the person like the rejection does', () => {
+    const text = textOf(buildApprovedMessage({ ...input, decidedBy: '<!channel>', companyName: 'A <!here>' }));
+
+    expect(text).toContain('承認した人: &lt;!channel&gt;');
+    expect(text).toContain('取引先: A &lt;!here&gt;');
+  });
+});
+
+describe('buildThreadNotice', () => {
+  const textOf = (message: ReturnType<typeof buildThreadNotice>): string =>
+    message.blocks.map(block => (block.type === 'section' ? block.text.text : '')).join('\n');
+
+  it('puts the mentions first, once for each person, and uses the same text as the notification', () => {
+    const message = buildThreadNotice(['U0000001', 'U0000002', 'U0000001'], 'の承認で送信を始めます');
+
+    expect(textOf(message)).toBe('<@U0000001> <@U0000002> の承認で送信を始めます');
+    expect(message.text).toBe('<@U0000001> <@U0000002> の承認で送信を始めます');
+  });
+
+  it('shows the text alone when nobody is mentioned, and never lets a value become a broadcast', () => {
+    expect(textOf(buildThreadNotice([], '送信は中止されました'))).toBe('送信は中止されました');
+    expect(textOf(buildThreadNotice(['<!channel>'], '知らせ'))).toBe('&lt;!channel&gt; 知らせ');
   });
 });

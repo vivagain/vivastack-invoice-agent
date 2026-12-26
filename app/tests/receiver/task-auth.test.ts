@@ -11,6 +11,7 @@ import {
   createInternalDecisionHandler
 } from '../../src/handlers/internal-decision.ts';
 import { createInternalPrepareHandler, createPrepareTaskPayloadSchema } from '../../src/handlers/internal-prepare.ts';
+import { createInternalSendHandler } from '../../src/handlers/internal-send.ts';
 import { composeReceiver } from '../../src/receiver/compose.ts';
 import { createInternalOidcAuth, type IdTokenVerifier } from '../../src/utils/oidc-auth.ts';
 import { createCapturingLogger, validEnv } from '../helpers.ts';
@@ -131,7 +132,8 @@ afterEach(async () => {
 async function serveApp() {
   const { logger } = createCapturingLogger();
   const handlePrepareTask = vi.fn(async () => ({ httpStatus: 200, status: 'accepted' }) as const);
-  const handleDecision = vi.fn(async () => 'not_available' as const);
+  const handleDecision = vi.fn(async () => 'invalid' as const);
+  const handleSend = vi.fn(async () => 'ignored' as const);
   const app = createApp(logger, appConfig.version, undefined, {
     ...createInternalOidcAuth(appConfig, logger, verifier),
     prepareHandler: createInternalPrepareHandler({
@@ -143,7 +145,8 @@ async function serveApp() {
       allowedChannelId: appConfig.allowedChannelId,
       decisionService: { handleDecision },
       logger
-    })
+    }),
+    sendHandler: createInternalSendHandler({ sendService: { handleSend }, logger })
   });
   const server = app.listen(0, '127.0.0.1');
   servers.push(server);
@@ -155,7 +158,7 @@ async function serveApp() {
       headers: { ...task.httpRequest.headers, authorization: `Bearer ${token}`, connection: 'close' },
       body: Buffer.from(task.httpRequest.body, 'base64')
     });
-  return { send, handlePrepareTask, handleDecision };
+  return { send, handlePrepareTask, handleDecision, handleSend };
 }
 
 test('a task made by the receiver passes the app checks of the caller, of the audience and of the body', async () => {
@@ -253,13 +256,14 @@ test('a decision task made by the receiver passes the app checks of the caller, 
 
 test('the tasks account of the config does not reach decision, and the intake account does not reach send', async () => {
   const task = await taskMadeByReceiver(SIGNED_PRESS);
-  const { send, handleDecision } = await serveApp();
+  const { send, handleDecision, handleSend } = await serveApp();
   const tokenOf = (serviceAccountEmail: string) => tokenFor({ serviceAccountEmail, audience: appConfig.serviceUrl });
 
   expect((await send('/internal/tasks/decision', tokenOf(appConfig.tasksInvokerSaEmail), task)).status).toBe(403);
   expect((await send('/internal/tasks/decision', tokenOf(appConfig.tasksIntakeSaEmail), task)).status).toBe(200);
   expect((await send('/internal/tasks/send', tokenOf(appConfig.tasksIntakeSaEmail), task)).status).toBe(403);
   expect(handleDecision).toHaveBeenCalledOnce();
+  expect(handleSend).not.toHaveBeenCalled();
 });
 
 /** 今の受け口が作る decision のペイロード（固定した値）。形を変えるときは、`PAYLOAD_OF_RECEIVER_V1` と同じ規則に従う。 */

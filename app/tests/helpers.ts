@@ -29,6 +29,7 @@ export const validEnv = {
   GCP_REGION: 'asia-northeast1',
   FIRESTORE_DATABASE_ID: 'vivastack-invoice-dev-db',
   CLOUD_TASKS_QUEUE: 'vivastack-invoice-dev-app',
+  CLOUD_TASKS_SEND_QUEUE: 'vivastack-invoice-dev-send',
   TASKS_INVOKER_SA_EMAIL: 'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
   TASKS_INTAKE_SA_EMAIL: 'vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
   SERVICE_URL: 'https://invoice-dev.example.com',

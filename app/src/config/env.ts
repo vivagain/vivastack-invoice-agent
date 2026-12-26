@@ -32,6 +32,7 @@ export type Config = Readonly<{
   gcpProjectId: string;
   gcpRegion: string;
   firestoreDatabaseId: string;
+  cloudTasksSendQueue: string;
   tasksInvokerSaEmail: string;
   tasksIntakeSaEmail: string;
   serviceUrl: string;
@@ -129,6 +130,8 @@ const common = {
   APPROVER_USER_IDS: approvers,
   INVOICE_FILE_PREFIXES: list(z.string().regex(/^[A-Z]+$/)),
   FIRESTORE_DATABASE_ID: z.string().regex(/^[a-z0-9()-]+$/),
+  // 承認の確定の後に、送信のタスクを入れるキュー（`…-send`）。受け口は使わないので、受け口の設定には入らない
+  CLOUD_TASKS_SEND_QUEUE: z.string().regex(/^[A-Za-z0-9-]+$/),
   SLACK_BOT_TOKEN: z.string().regex(/^xoxb-[A-Za-z0-9-]+$/),
   GEMINI_API_KEY: nonBlankSecret,
   DRIVE_INVOICE_FOLDER_ID: z.string().regex(/^[A-Za-z0-9_-]+$/),
@@ -217,6 +220,7 @@ const REQUIREMENTS: Readonly<Record<string, string>> = {
   GCP_REGION: 'must be a valid GCP region',
   FIRESTORE_DATABASE_ID: 'must be a valid Firestore database ID',
   CLOUD_TASKS_QUEUE: 'must be a valid Cloud Tasks queue name',
+  CLOUD_TASKS_SEND_QUEUE: 'must be a valid Cloud Tasks queue name',
   TASKS_INVOKER_SA_EMAIL: 'must be the Cloud Tasks caller account of this service for GCP_PROJECT_ID',
   TASKS_INTAKE_SA_EMAIL: 'must be the Slack receiver account (intake) of this environment for GCP_PROJECT_ID',
   SERVICE_URL: 'must be an HTTPS origin URL without trailing slash, path, query, or fragment',
@@ -262,6 +266,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     gcpProjectId: data.GCP_PROJECT_ID,
     gcpRegion: data.GCP_REGION,
     firestoreDatabaseId: data.FIRESTORE_DATABASE_ID,
+    cloudTasksSendQueue: data.CLOUD_TASKS_SEND_QUEUE,
     tasksInvokerSaEmail: data.TASKS_INVOKER_SA_EMAIL,
     tasksIntakeSaEmail: data.TASKS_INTAKE_SA_EMAIL,
     serviceUrl: data.SERVICE_URL,

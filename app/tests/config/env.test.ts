@@ -39,6 +39,7 @@ describe('loadConfig', () => {
       gcpProjectId: 'vivastack-invoice-dev-000001',
       gcpRegion: 'asia-northeast1',
       firestoreDatabaseId: 'vivastack-invoice-dev-db',
+      cloudTasksSendQueue: 'vivastack-invoice-dev-send',
       tasksInvokerSaEmail: 'vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
       tasksIntakeSaEmail: 'vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com',
       serviceUrl: 'https://invoice-dev.example.com',
@@ -240,6 +241,7 @@ describe('loadConfig', () => {
     'GCP_PROJECT_ID',
     'GCP_REGION',
     'FIRESTORE_DATABASE_ID',
+    'CLOUD_TASKS_SEND_QUEUE',
     'TASKS_INVOKER_SA_EMAIL',
     'TASKS_INTAKE_SA_EMAIL',
     'SERVICE_URL',
@@ -376,6 +378,12 @@ describe('loadConfig', () => {
       const config = loadConfig({ ...validEnv, GEMINI_API_KEY: '  dummy-gemini-key-0001\n' });
       expect(config.geminiApiKey).toBe('dummy-gemini-key-0001');
     });
+  });
+
+  test.each(['bad queue', 'queue/name', 'queue_name'])('rejects the send queue name %j', value => {
+    expect(problemsOf({ ...validEnv, CLOUD_TASKS_SEND_QUEUE: value })).toEqual([
+      'CLOUD_TASKS_SEND_QUEUE must be a valid Cloud Tasks queue name'
+    ]);
   });
 
   test.each([undefined, '', 'bad queue'])('does not need CLOUD_TASKS_QUEUE (only the receiver enqueues): %j', value => {

@@ -14,7 +14,8 @@ const LOG_COMPONENTS = [
   'tasks',
   'oidc',
   'prepare',
-  'decision'
+  'decision',
+  'send'
 ] as const;
 
 /** ログの `component` フィールドに指定可能なコンポーネント識別子。 */
@@ -44,7 +45,6 @@ const LOG_OUTCOMES = [
   'code_mismatch',
   'not_approver',
   'expired',
-  'not_available',
   'ok',
   'error'
 ] as const;

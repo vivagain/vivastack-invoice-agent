@@ -462,6 +462,27 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       expect(invalid.success).toBe(false);
     });
 
+    test('send: a document without it is accepted as null; a valid state is kept; a wrong phase or counter is refused', () => {
+      const { send: _none, ...without } = { ...stored({}), send: undefined };
+      const state = {
+        phase: 'CHECKING',
+        leaseToken: null,
+        leaseUntil: null,
+        attempts: 0,
+        startedAt: NOW_TS
+      };
+
+      const missing = ApprovalRequestSchema.safeParse(without);
+      const given = ApprovalRequestSchema.safeParse({ ...without, send: state });
+      const phase = ApprovalRequestSchema.safeParse({ ...without, send: { ...state, phase: 'DONE' } });
+      const counter = ApprovalRequestSchema.safeParse({ ...without, send: { ...state, attempts: -1 } });
+      const noStart = ApprovalRequestSchema.safeParse({ ...without, send: { ...state, startedAt: null } });
+
+      expect(missing.success && missing.data.send).toBeNull();
+      expect(given.success && given.data.send).toEqual({ ...state, failureReason: null });
+      expect([phase.success, counter.success, noStart.success]).toEqual([false, false, false]);
+    });
+
     test('accepts a correction whose last send was another file, keeping own and last share states apart', () => {
       const parsed = ApprovalRequestSchema.safeParse(
         stored({
@@ -597,6 +618,7 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       previewMessageTs: null,
       approvedBy: null,
       notifiedAt: null,
+      send: null,
       targetMonth: '2026-10',
       approveCodeHash: 'a'.repeat(64),
       rejectCodeHash: 'b'.repeat(64),

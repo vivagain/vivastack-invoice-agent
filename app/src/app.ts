@@ -21,11 +21,14 @@ export type InternalAppRoutes = Readonly<{
   decisionOidcAuth: RequestHandler;
   /** `/internal/tasks/decision`（承認・拒否のボタンの操作）を処理するリクエストハンドラ。 */
   decisionHandler: RequestHandler;
+  /** `/internal/tasks/send`（承認が確定した依頼の送信）を処理するリクエストハンドラ。認証は既定の `oidcAuth`（`…-tasks` だけ）で、受け口のアカウントは通らない。 */
+  sendHandler: RequestHandler;
 }>;
 
 /** 本文の上限。`prepare` は依頼文（4,000 文字）が入る。`decision` は項目が決まった短い JSON。 */
 const PREPARE_BODY_LIMIT = '64kb';
 const DECISION_BODY_LIMIT = '8kb';
+const SEND_BODY_LIMIT = '1kb';
 
 const rejectInternalByDefault =
   (logger: Logger): RequestHandler =>
@@ -62,6 +65,16 @@ function createReceiverRouter(internal: InternalAppRoutes): Router {
 }
 
 /**
+ * `/internal/tasks/send` の 1 ルート（POST だけ）を作る。他の `/internal` と同じく、既定の認証（`…-tasks` だけ）の後に置き、
+ * 受け口のアカウントは通さない。完全一致にするため、末尾の `/` と大文字小文字を区別する。
+ */
+function createSendRouter(sendHandler: RequestHandler): Router {
+  const router = express.Router({ strict: true, caseSensitive: true });
+  router.post('/internal/tasks/send', express.json({ limit: SEND_BODY_LIMIT }), sendHandler);
+  return router;
+}
+
+/**
  * リクエストの誤りだと分かるエラーだけを 4xx で返す。外部の API の 401・403・429 も `status` を持つので、
  * `status` だけでは決めない。不正な URL は router が URIError に、本文の誤りは body-parser が `expose` と `type` に印を付ける
  */
@@ -93,7 +106,7 @@ const handleError =
  * @param version - `/health` レスポンスに含めるアプリバージョン。
  * @param addRoutes - 追加のルート（Phase 5 の承認など）を登録するコールバック。省略時は何もしない。Slack のイベントは受け口が受けるので、本体には入口がない。
  * @param internal - `/internal` 配下の OIDC 認証およびハンドラ設定。省略時は `/internal` を既定拒否（401）する。
- *   `/internal/tasks/prepare`・`/internal/tasks/decision` 以外は `internal.oidcAuth`（`…-tasks` だけ）で守る。
+ *   `/internal/tasks/prepare`・`/internal/tasks/decision` 以外（`/internal/tasks/send` を含む）は `internal.oidcAuth`（`…-tasks` だけ）で守る。
  *   `/internal` に共通の本文の解析はない。ルートを足すときは、認証の後に `express.json` を自分で付ける。
  * @returns 設定済みの Express アプリケーションインスタンス。
  */
@@ -112,6 +125,7 @@ export function createApp(
   // 先に、prepare と decision の 2 ルートだけが、ルートごとの認証で受け口のアカウントを通す。それ以外の `/internal` は、下の既定の認証（既定拒否）に進む
   if (internal) app.use(createReceiverRouter(internal));
   app.use('/internal', internal?.oidcAuth ?? rejectInternalByDefault(logger));
+  if (internal) app.use(createSendRouter(internal.sendHandler));
   addRoutes(app);
   // Express の既定の 404 は HTML で、パスの中身を写す。ログは足さない（Cloud Run のリクエストのログに残る）
   app.use((_req, res) => {

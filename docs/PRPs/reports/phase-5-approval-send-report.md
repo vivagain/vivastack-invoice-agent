@@ -386,6 +386,152 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 - 2 回目（R2-1〜R2-5）：緊急停止で失効させた後の認可のやり直し、CI の検査の見逃し（`roles/editor`・`roles/owner` など）、テストの検査の変え方、承認者の確認のコマンド、片付けの探し方の位置を直した。最後の検証：モジュールのテスト 45 件、`validate`（dev・prod）、`pnpm check` 1,220 件（行 95.04%）、`actionlint`・`yamllint`・`markdownlint` が通った。
 - 前提（新しい付与ではない）：デプロイ用のアカウントは、`github.tf` の設定で `…-app` としてコードを動かせるので、送信のキューへの投入にも届く。以前からの前提である（R1-16）。
 
+## スライス 5（2026-12-26、ブランチ `feat/phase-5-s5`）
+
+### 概要
+
+承認のボタンを確定し、送信のタスクの骨組みを動かす。承認が確かめ（①〜⑤）を通ると、確定のトランザクションの中で、全ファイルの請求書のキーとファイル ID のロック（`invoice_locks`。D7）を取り、`PROCESSING`・`approvedBy`・`send`（`CHECKING`・`attempts: 0`・`startedAt`）を書く。その後、プレビューを「承認されました。送信中です」に替え、スレッドに「<@承認者> の承認で送信を始めます」と出してから、送信のキュー（`…-send`）に `send-<requestId>` のタスクを投入する。
+
+`/internal/tasks/send`（`…-tasks` だけ）は、排他（330 秒）を取り、承認者の再確認（D3）・45 分の規則・宛先の許可リストを確かめて、通っても、送らずに理由 `send_not_ready` で `FAILED` にして（ロックを外し）、「送信の機能は準備中です」と知らせる。Drive・Gmail・Sheets・`send_logs` は一切呼ばない（import のテストで固定した）。
+
+### タスク一覧
+
+| # | タスク | 状態 | チェックポイント（tree） |
+|---|---|---|---|
+| 10 | 承認の確定 | 完了 | `73431c1c55008516b1ae30158f96683aa9dbded2`（タスク 11 と同じ。下の「計画からの逸脱」） |
+| 11 | `/internal/tasks/send` の骨組み | 完了 | 同上（コードとテスト。`infra/README.md`・この節・計画の Status は含まない） |
+
+### TDD の記録
+
+**計画の TDD の順（RED を先に確かめる）を守れていない。**既存のコードの形を読んだ後、タスク 10・11 の実装を先にまとめて書き、既存のテストを直し、その後で新しいテストを書いた。代わりに、新しいテストが本当に誤りを見つけることを、意図的な誤りで確かめた（スライス 3 と同じ。誤りを入れて、テストが落ちるのを見てから、元に戻した）。
+
+- 先に失敗を確かめたもの：型の変更で、既存のテスト 8 ファイル（テスト用の部品を含む）が型の検査で失敗した（承認が `not_available` を返す前提・`DecisionStore`・`RestTaskEnqueuer`・`InternalAppRoutes` の形）。これらを新しい契約に直し、1,229 件が通ってから、新しいテストを足した。
+- 意図的な誤りの確認（8 通り。どれも、テストが落ちることを確かめ、元に戻した。うち「投入が重複でも、スレッドに知らせる」は、レビューの R1-2 でこれが正しい動きになったので、表から除いた）：
+
+  | 入れた誤り | 落ちたテスト |
+  |---|---|
+  | ロックの持ち主が終わっていなくても引き継ぐ | 8 件 |
+  | 持ち主の文書がない・契約に合わなくても引き継ぐ | 2 件 |
+  | 失敗で外すロックの持ち主を確かめない | 1 件 |
+  | 排他が続いていても取る | 2 件 |
+  | 投入のやり直しの条件から「送信がまだ始まっていない」を外す | 2 件 |
+  | 4 回目で `FAILED` にしない | 1 件 |
+  | 45 分ちょうどを過ぎたものとして扱わない | 2 件 |
+
+- 結びつきのテストは `fake-firestore.ts` の `serialTransactions`・`replayTransactions`・`betweenReplays` を使う。承認の確定・`FAILED` の保存・排他の取得は、関数を 2 回呼ばれても 1 回分と同じ文書になること、2 回の間に別の依頼がロックを取る・拒否される場合は何も書かないことを確かめた。`fake-firestore.ts` に、トランザクションの `delete` を足した。
+
+### 実装した内容
+
+- `services/firestore.ts`：`approval_requests` に `send`（`SendStateSchema`。`phase`・`leaseToken`・`leaseUntil`・`attempts`・`startedAt`・`failureReason`）を足した。項目がない文書は `null`。新しい文書は `send: null` で作る。後のスライスが足す項目は、ここでは読まない（書き換えるときは元の `send` を広げて残す）。
+- `services/invoice-locks.ts`（新規）：ロックの文書 ID（`key_<請求書のキー>`・`file_<ファイル ID>`）と、持ち主（文書の `requestId`）の読み方。
+- `services/decision-examination.ts`：判定の結果を操作ごとに狭めた（`RejectionExamination`＝返事・`proceed`（`reject`）・`redisplay`、`ApprovalExamination`＝返事・`proceed`（`approve`）・`resume`）。`examineDecision` は、狭めた操作の型を受けるオーバーロード。承認の経路には `redisplay` が型として現れない（スライス 3 の R1-15・R2-1）。`PROCESSING` の返事は、規則をここだけに置き、`send.phase` が `SENT_SAVED` なら「送信済みです」（`replyForStatus`）。返事の理由は、`not_available` を `locked`（同じ請求書を送信中か、前の送信が終わっていません）に置き換えた。
+- `services/decision-store.ts`：`confirmApproval`（`confirmRejection` とは別の関数。`approve` の `proceed` だけを書き、拒否の `proceed` は何も書かずに例外）。トランザクションの中で、依頼 → ロック → ロックの持ち主の依頼の順に読み、すべて読んだ後で書く。持ち主が終わりの状態（`SENT`・`REJECTED`・`FAILED`・`EXPIRED`・`SEND_UNKNOWN`）なら引き継ぎ、`PROCESSING` などなら `blocked`（`in_progress`）、持ち主の文書がない・契約に合わない・ロックに持ち主がない・形が誤っている場合は `blocked`（`unknown_owner`。引き継がない）。`toApprovalLookup` を export した（送信のストアも使う）。
+- `services/decision-service.ts`：承認の分岐（`handleApproval`）。確定 → 表示 → 知らせ → 投入。`blocked` は本人だけに「同じ請求書を送信中か、前の送信が終わっていません」と返し、`PENDING` のまま（`decision.locked`。持ち主が処理中なら WARNING、持ち主が分からなければ ERROR）。`DecisionOutcome` に `approve_confirmed` を足した。ハンドラの 503 の条件（`retryable_error` だけ）は変えていない（テストで `approve_confirmed`・`locked` が 200 であることを固定した）。
+- `services/tasks-rest.ts`：`enqueueSendTask`（名前 `send-<requestId>`、本文 `{ requestId }`、期限 300 秒）。ほかのタスクの期限（180 秒）は変えていない。
+- `services/send-store.ts`（新規）・`services/send-service.ts`（新規）・`handlers/internal-send.ts`（新規）：送信のタスクの骨組み。`z.strictObject({ requestId })`。ストアは、排他を取る（`claim`。切れていれば `attempts` を 1 増やし、330 秒）・外す（`release`。持ち主が自分のときだけ）・`FAILED` にして排他とロックを外す（`failAndUnlock`。1 つのトランザクション。持ち主・処理の期限 240 秒を確かめ、ロックは持ち主がこの依頼のものだけを消す）・`notifiedAt` を保存する（`markNotified`）。
+- `app.ts`・`index.ts`・`config/env.ts`：`/internal/tasks/send` は、既定の `oidcAuth`（`…-tasks` だけ）の後ろに、完全一致・POST だけの専用のルーターで付けた（本文の上限 1 KB）。`CLOUD_TASKS_SEND_QUEUE` を必須にした（`env.ts`・`ci.yml`・`.env.example`・`tests/helpers.ts`）。受け口の側では必須にしていない。
+- `domain/preview-formatter.ts`：`buildApprovedMessage`・`buildThreadNotice`。`buildRejectedMessage` と同じ要約の部品を使う（入力の `rejectedBy` を `decidedBy` に変えた）。
+- `domain/invoice-email.ts`：`collectRecipients`（To と CC を小文字にそろえ、重複を除いた 1 つの配列。許可リストの検査と、後のメールの組み立てが同じ配列を使う）。
+- `utils/logger.ts`：`component` に `send`。
+- `infra/README.md` 12：項目の名前を実装と突き合わせて確かめ、ロックを消す手順を「依頼を `FAILED` にし、持ち主を確かめてロックを消す」を 1 つのトランザクションで行うスクリプトにした（スライス 4 の R1-14）。`send.phase` と 45 分の確認、持ち主の分からないロックの片付けも足した（R1-3・R1-4）。
+
+### 判断した点
+
+- **承認の再試行（投入の失敗と、同じ人の連打）。**`PROCESSING` を保存した後に投入が失敗したら 503。再試行は、コードの検査の後に、`PROCESSING`・同じ承認者・`CHECKING`・排他を取れた回数が 0（送信がまだ始まっていない）なら、確定をせず、その後の仕事（表示 → 知らせ → 投入）をやり直す（`resume`。承認者の設定と 72 時間は見ない。承認は保存済みのため）。同じ人がもう一度押した場合と、途中で落ちた再試行は区別できないので、どちらも同じ動きにした：投入は、同じ名前なら `duplicate` で成功、表示の更新は何度しても同じ結果、**知らせは 2 回以上出ることがある**（出ないよりよい。承認者が覚えのない承認に気づくための知らせのため）。表示と知らせの失敗は、投入を止めない（表示は、投入の後に 1 回だけ試し直す。知らせの失敗は ERROR で残す）。
+- **ロックの引き継ぎで、持ち主の文書がない・契約に合わない場合は引き継がない**（安全な側）。ユーザーには同じ文を出し、ログは `decision.locked` の `problems` で `unknown_owner`（`in_progress` と区別。ERROR なので警告が鳴る）。この場合は、ロックが手で片付けるまで残る（`infra/README.md` 12 の「持ち主の分からないロックの片付け」）。
+- **`FAILED` の後の投稿・`notifiedAt` の保存の失敗**は、排他を持たずに 503 にする。再試行は `FAILED` の依頼を見て、知らせだけをやり直す（状態は変えない）。知らせは 2 回出ることがある（出ないよりよい。計画のとおり）。
+- **4 回目の処理で、排他を取った後の保存が失敗した場合**だけ、`retries_exhausted`（ERROR）で `FAILED` にする。それも保存できなければ、排他を外して 503（5 回目の試行がある）。
+- 排他中（`busy`）は、自分が取った排他ではないので、外さない。`attempts` も増えない。
+
+### 検証
+
+| 項目 | 結果 |
+|---|---|
+| `cd app && pnpm check` | 合格（44 ファイル・1,369 件。行カバレッジ 95.55%、分岐 94.17%。`send-store.ts`・`decision-store.ts`・`send-service.ts` は行 100%。`decision-examination.ts`・`decision-service.ts`・`internal-send.ts` はすべて 100%）。レビューの指摘の修正の後の結果は、「レビューの指摘の修正（1 回目）」 |
+| `pnpm vitest run tests/services tests/handlers tests/utils tests/config`（計画の Validation Commands） | 合格（26 ファイル・951 件） |
+| 本体を CI と同じ環境変数で起動（`node src/index.ts`。外部には接続しない） | `/health` が 200。`/internal/tasks/send` は、トークンなしで 401。`CLOUD_TASKS_SEND_QUEUE` がなければ `config.invalid` で終わる（`ci.yml` のイメージの起動の検査は、同じ環境変数を足した。docker は実行していない） |
+| `markdownlint-cli2 "**/*.md" "#**/node_modules"` | 0 件（423 ファイル） |
+| `yamllint .` | 警告 2 件だけ（`.yamllint`・`app/pnpm-workspace.yaml` の `document-start`。変更していないファイル） |
+| `infra/README.md` 12 のスクリプト | 作業ツリーの外で、Firestore の代わりの偽物（トランザクションの読み書きだけを模したもの）に対して実行し、依頼が `FAILED` になり、持ち主が違うロックが残ることを確かめた。本物の Firestore には接続していない |
+
+### 本番コードの大きさ
+
+追加 951 行・削除 92 行、17 ファイル（新規 4・更新 13。レビューの指摘の修正（1 回目）の後の値。修正前は追加 927 行・削除 91 行。`app/src` 15 ファイル＋`ci.yml`・`.env.example`。テスト・文書を除く）。見込み（約 560 行・14 ファイル）を大きく超え、計画の上限（600 行・15 ファイル）も超えた。ドキュメントコメントと空行を除いた実質のコードは、新規 4 ファイルで約 316 行（`send-service.ts` 172・`send-store.ts` 112・`internal-send.ts` 23・`invoice-locks.ts` 9）。増えた理由は、承認の確定と送信のタスクの 2 つ（Task 10・11）を、再試行・排他・ロックの引き継ぎの各場合を含めて 1 つのスライスにしたこと。削った抽象化はない。分け直すなら、Task 10（承認の確定）と Task 11（送信のタスクの骨組み）の 2 つが自然な切れ目だが、`env.ts` の必須化と `index.ts` の結線は、承認の確定が投入先の設定を要るので、両方に関わる。
+
+### 計画からの逸脱
+
+- **チェックポイントを、タスク 10 と 11 で 1 つにまとめた**（スライス 2 と同じ理由。2 つを続けて進め、区切りで取らなかった）。tree は、`pnpm check` が通った時点のもの（コードとテスト。README・この節・計画の Status は含まない）。
+- **TDD の順を守れなかった**（上の「TDD の記録」）。
+- **計画の Files to Change にないファイル `app/src/services/invoice-locks.ts` を足した**（ロックの文書 ID と持ち主の読み方を、承認の確定と送信のストアで共有するため）。`domain/invoice-email.ts`・`domain/preview-formatter.ts`・`utils/logger.ts` も変えた（宛先の配列・承認後の表示と知らせ・ログの `component`）。
+- **承認の後の仕事の順番を、計画の Task 10 の「投入 → 表示 → 投稿」から、「表示 → 投稿 → 投入」に変えた**（レビューの指摘 R1-1・R1-2。投入の応答が時間切れになっても、表示と知らせが出ているようにするため。表示と知らせの失敗は、投入を止めない）。
+- **本番コードが、見込み・上限を超えた**（上の「本番コードの大きさ」）。
+- `preview-formatter.ts` の `buildRejectedMessage` の入力を `rejectedBy` から `decidedBy` に変えた（承認と共有するため。テストも直した）。
+- `decision-service.ts` に渡す `slackPoster` に、スレッドへの投稿（`postThreadMessage`）が要る。`DecisionServiceOptions` に `enqueueSendTask` を足した。本体が送信のキューに投入するための `createRestTaskEnqueuer`（受け口と同じ部品）を、`index.ts` で、送信のキューを指定して作る（制限時間は 10 秒。受け口の 2 秒は、Slack の 3 秒のため）。
+- `infra/modules/gcp-app/service.tf` の `CLOUD_TASKS_SEND_QUEUE` のコメント（「スライス 5 まで必須にしない」）は、古くなった。infra の `.tf` は別の PR にする決まりなので、変えていない（下の引き継ぎ）。
+
+### 排他中の 503 が警告の通知の枠を使う件（スライス 4 の R1-15）
+
+今の警告は、`/internal/` への Cloud Tasks の 2xx 以外の応答と、キューの OK でない試行のすべてに当たる。送信のタスクの 503 は 2 種類：
+
+- **排他中（`busy`）**：前の実行が排他を外さずに落ちたとき（排他は 330 秒残る）だけ起きる。キューの同時の実行は 1 なので、正常な運用では起きない。起きても、再試行の間隔（60・120・240 秒…）のうち、330 秒以内の最初の 2 回（60 秒後・180 秒後）だけで、1 回の事故につき 2 件以下。通知の枠（30 分に 1 回、1 日 20 件）では、1 回の事故が 1 件の通知にまとまる。
+- **続きが残る失敗（`retryable_error`）**：Firestore・Slack の一時的な失敗。これらは前から警告の対象である。
+
+見込みは、正常な運用では 0 件、事故のときは 1 回の事故につき通知 1 件。頻度が問題になる構成ではないので、infra は変えない。排他中だけを警告から外すには、警告の条件を分ける必要があり、計画の「警告の条件を増やさない（料金のため）」に反する。
+
+### 確かめられなかったこと
+
+- 本物の Firestore での、ロックの同時の取得・引き継ぎ（テストは、トランザクションを 1 つずつ動かす代役と、関数を 2 回呼ぶ代役で、結果が同じになることを確かめた。実際の競合の再試行は確かめていない）。
+- 本物の Cloud Tasks への `send-<requestId>` の投入と、`…-tasks` の OIDC で `/internal/tasks/send` が呼ばれること（テストでは、投入の本文・名前・期限と、本体の認証の許可を別々に確かめた）。`dev` へのデプロイの後に、承認を 1 回押して確かめる：送信のキューにタスクができ、本体が `FAILED`（`send_not_ready`）にして、スレッドに「送信の機能は準備中です」と出ること。**このスライスの承認は、`dev` で、ロックと `FAILED` だけを残す（公開・送信はしない）。**
+- 承認の後の Slack の実機での表示（`chat.update` の書き換え、スレッドのメンション）。
+- `docker build` と、イメージでの起動の検査（`ci.yml`。手元では、同じ環境変数で `node src/index.ts` を起動して確かめた）。
+- `infra/README.md` 12 の 2 つのスクリプトを、本物の Firestore で実行すること（偽物でだけ確かめた。手で片付けるときに初めて実行する）。
+
+### 次のスライスへの引き継ぎ
+
+- スライス 6（照合と記録）は、`send-service.ts` の `failureReasonOf` の前に、「送信の順番」の 3・4（履歴の読み直し・Drive の照合）を足す。`FAILED` にする道は `fail(reason)` の 1 つ（排他とロックを外し、知らせる）。照合・履歴での中止は WARNING（`FAILURES` に足す）。`send_logs` に書く処理を足すときは、`logRecordedAt`（今の契約にはない）を `approval_requests` に足し、`settle`（終わりの状態で、記録か知らせが残るもの）に「記録だけをやり直す」を足す。
+- スライス 6 以降で、`send.phase` が `CHECKING` 以外になる。今の `runClaimed` は、`CHECKING` 以外を ERROR（`send.unsupported_phase`）で止めて排他を外す。ここを「再開する場所」の表の分岐に置き換える。
+- 送信のタスクがプレビューの表示を「送信済み」などに替えるようにするとき（スライス 10）は、`startSending` の 2 回目の表示の更新（投入の後）が、それを「送信中」で上書きしないようにする（R2-6）。
+- 外に影響する操作の直前の確認（排他の持ち主と処理の期限 240 秒）は、今は `failAndUnlock` の中だけにある。スライス 8 以降で、操作ごとの確認（`SendStore` に追加）を足す。
+- `infra/modules/gcp-app/service.tf` の `CLOUD_TASKS_SEND_QUEUE` の上のコメントの「The app does not require it until slice 5」を、infra の次の PR で直す（本体は、このスライスから必須にした）。
+- `POSTING` のまま残った依頼や、`PROCESSING` のまま排他が切れた依頼は、`infra/README.md` 12 の手順で片付ける（Phase 6 の後始末が入るまで）。ロックは、持ち主の文書がない・契約に合わない場合、引き継がれずに残る（`decision.locked` の ERROR で気づき、同じ 12 の「持ち主の分からないロックの片付け」で消す）。
+- 承認コードの平文・会社名・ファイル名・メールアドレスは、ログ・エラーのメッセージに出さない（承認・送信のテストで、すべての経路のログを調べて固定した）。
+
+### レビューの指摘の修正（1 回目。R1-1〜R1-8）
+
+記録は `docs/PRPs/reviews/phase-5-approval-send-s5-review.md`。R1-9〜R1-13 は直さない判断で、触れていない。動きが変わる R1-1・R1-2・R1-3 は、先にテストを書き、失敗（RED）を確かめてから直した（`decision-approve-flow.test.ts` の 13 件が失敗した：順番・投入の失敗の後の表示と知らせ・重複での知らせ・表示の失敗・知らせの失敗の重大度・`unknown_owner` の重大度）。
+
+| ID | 直したこと |
+|---|---|
+| R1-1・R1-2 | `startSending`（`decision-service.ts`）の順番を、確定 → プレビューの表示の更新 → スレッドへの知らせ → 送信のタスクの投入に変えた。`proceed` と `resume` の両方で、同じ順に全部を行う（知らせは 2 回出てよい）。表示の失敗では投入を止めない：投入に成功した後に表示を 1 回だけ試し直し、それでも失敗したら `decision.display_failed`（WARNING）を残して `approve_confirmed`（200）で終える。知らせの失敗でも投入を止めず、`decision.notice_failed` を ERROR で残す。503 は投入の失敗（`retryable_error`）だけ。拒否の側（表示の失敗は 503）は変えていない。JSDoc を新しい順番に直した。 |
+| R1-3 | `decision.locked` を、`unknown_owner` のときは ERROR にした（`in_progress` は WARNING のまま）。`infra/README.md` 12 に「持ち主の分からないロックの片付け」を足した（気づき方のログの検索、断られた依頼のファイルからロックの文書名を求めること、1 つのトランザクションで、持ち主の文書が本当にない（またはロックに正しい `requestId` がない）ロックだけを消すスクリプト。持ち主の文書があるものが 1 つでもあれば、何も消さずに止まる）。先にユーザーの了承を得ることは、既存の「原則」と同じ。 |
+| R1-4 | 12 の既存のスクリプトに、トランザクションの中で、`send.phase === 'CHECKING'`（違えば必ず断る。`SKIP_AGE_CHECK` でも省けない）と、`send.startedAt` から 45 分以上（`SKIP_AGE_CHECK=1` を明示したときだけ省ける）の確認を足し、満たさなければ何も書かずに例外にした。始めてよい条件の説明も合わせ、下書きが絡む段階はスライス 8 以降が手順と一緒に広げる、と 1 行書いた。 |
+| R1-5 | `runClaimed` の `retries_exhausted` の `fail()` の失敗を、`send.fail_unsaved`（WARNING。`error` と `retry_count` 付き）で残す（空の `catch {}` をなくした）。 |
+| R1-6 | `notifyFailure` のコメントと、テストの `describe`・テスト名を、実際の動き（`markNotified` だけの失敗でも、投稿をやり直す）に合わせた。動きは変えていない。 |
+| R1-7 | `UNKNOWN_FAILURE_TEXT` を「送信は中止されました。詳しくは管理者に確かめてください。」にした（`manual_cleanup` に「何も送られていません」と言い切らない）。 |
+| R1-8 | `SendFailureReason` を `send-store.ts` に移し（`send-service.ts` は import）、`FailAndUnlockParams.reason` をその型にした。`failureTextOf` は型ガード（`isFailureReason`）に。`failAndUnlock` の二重の条件を、先に `lookup.kind !== 'found'` で返し、その後に `holdsLease` を見る形に整理した。`decision-store.ts` の `owners[index] ?? ''` をなくした（持ち主ごとに読んで `toApprovalLookup` に渡す）。`decision-examination.ts` の `replyForStatus` のキャストをなくした（`request.status` が `PENDING` でないと狭まった値を引数で受ける）。`runClaimed` の引数を `Extract<SendClaim, …>` に、戻り値を `Promise<SendOutcome>` にした。`settle` を `async` にした。`enqueued` の変数は、R1-2 の書き直しでなくなった。 |
+
+テストの変更：`decision-approve-flow.test.ts`（順番、投入の失敗の後の表示と知らせ、重複でも知らせが出ること、表示が 1 回失敗しても投入されて表示が替わること、2 回とも失敗しても 200 で投入済みなこと、投入が失敗したら表示を試し直さないこと、知らせの失敗が ERROR で投入は行われること、連打の知らせは 1〜5 回、`unknown_owner` の ERROR）、`send-flow.test.ts`（`send.fail_unsaved`、手で片付けた依頼の文）。
+
+`infra/README.md` 12 の 2 つのスクリプトは、作業ツリーの外の確認用の部品（一時ファイル。リポジトリには残していない）で、README の本文からスクリプトを取り出し、`new Firestore(…)` の行だけをテスト用の偽物（`app/tests/fake-firestore.ts`）に差し替えて、本物の Firestore には接続せずに動かした（16 通り、すべて期待どおり）。
+- 既存のスクリプト：通る場合（`CHECKING`・50 分・自分のロックだけが消え、ほかの依頼のロックが残る・排他が切れている）、`CHECKING` 以外を断る（`SKIP_AGE_CHECK=1` でも断る）、45 分未満を断る・`SKIP_AGE_CHECK=1` なら通る、排他が続いていれば断る、`PROCESSING` でなければ断る。
+- 持ち主の分からないロックのスクリプト：持ち主の文書がないロックを消す・`requestId` がない／形が誤っている／型が違うロックを消す・持ち主の文書があれば 1 つも消さずに止まる（一部だけ文書があるときも止まる）・ロックがなければ止まる・断られた依頼自身のロックは消さない・断られた依頼が `PENDING` でなければ止まる。
+
+検証（最後に 1 回、同時に実行）：
+
+| 項目 | 結果 |
+|---|---|
+| `pnpm exec biome ci .` | 合格 |
+| `pnpm exec tsc --noEmit` | 合格 |
+| `pnpm exec vitest run --coverage` | 合格（44 ファイル・1,371 件。行カバレッジ 95.57%、分岐 94.16%） |
+| `markdownlint-cli2 "**/*.md" "#**/node_modules"` | 0 件 |
+| `yamllint .` | 警告 2 件だけ（変更していないファイルの `document-start`） |
+
+本番コードの大きさ：修正の前後で、追加 927 → 951 行・削除 91 → 92 行（17 ファイルのまま）。上限（600 行）を超えている状態は変わらず、指摘に直接関係しない整理・抽象化はしていない。
+
+できなかったこと：なし。ただし、2 つのスクリプトを本物の Firestore で実行することと、承認の後の順番の Slack の実機での確認（`dev`）は、していない。
+
+2 回目（R2-1・R2-3〜R2-6）：表示の組み立ての同期の例外でも知らせと投入を行う・1 回目の表示の失敗を `decision.display_retry` で残す・`resume` とハンドラの説明・計画の Task 10 の順番・手順書の 1 行・引き継ぎを直した。R2-2 は誤指摘（投入の失敗は 503 で、警告が鳴る）。最後の検証の結果は、PR に書く。
+
 ## スライス 7（2026-12-26、ブランチ `feat/phase-5-s7`。スライス 5・6 と並行）
 
 ### 概要

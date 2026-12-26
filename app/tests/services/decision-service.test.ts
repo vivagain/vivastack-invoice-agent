@@ -45,11 +45,17 @@ function setup(
   const getApprovalRequest = vi.fn(typeof lookup === 'function' ? lookup : async () => lookup);
   // この操作（承認・確定しない拒否）は、状態を書かない。呼ばれたら失敗させる
   const unexpected = async (): Promise<never> => Promise.reject(new Error('the status must not be written'));
-  const decisionStore: DecisionStore = { getApprovalRequest, confirmRejection: unexpected, markNotified: unexpected };
+  const decisionStore: DecisionStore = {
+    getApprovalRequest,
+    confirmRejection: unexpected,
+    confirmApproval: unexpected,
+    markNotified: unexpected
+  };
   const postEphemeral = vi.fn(options.postEphemeral ?? (async (_params: PostEphemeralParams) => {}));
   const service = createDecisionService({
     decisionStore,
-    slackPoster: { postEphemeral, updateMessage: unexpected },
+    slackPoster: { postEphemeral, updateMessage: unexpected, postThreadMessage: unexpected },
+    enqueueSendTask: unexpected,
     approvers: options.approvers ?? { kind: 'users', userIds: [APPROVER] },
     logger,
     clock: () => options.now ?? BEFORE_EXPIRY
@@ -64,34 +70,14 @@ const found = (patch: Partial<ApprovalRequest>): DecisionLookup => ({
   request: approvalRequest(patch)
 });
 
-describe('everything passes (TC-FR-07-01)', () => {
-  // 拒否の確定は decision-service-reject.test.ts。承認の確定はスライス 5
-  test('tells only the person that an approve is not available yet, in the thread of the preview', async () => {
-    const s = setup();
-
-    const result = await s.service.handleDecision(press());
-
-    expect(result).toBe('not_available');
-    expect(s.postEphemeral).toHaveBeenCalledExactlyOnceWith({
-      channelId: CHANNEL_ID,
-      userId: APPROVER,
-      threadTs: THREAD_TS,
-      text: 'この操作はまだ使えません'
-    });
-  });
-
+describe('reading the request', () => {
+  // 承認・拒否の確定は decision-service-reject.test.ts・decision-service-approve.test.ts
   test('reads the request exactly once, by its id', async () => {
-    const s = setup();
+    const s = setup(found({ status: 'SENT' }));
 
     await s.service.handleDecision(press());
 
     expect(s.getApprovalRequest).toHaveBeenCalledExactlyOnceWith(REQUEST_ID);
-  });
-
-  test('allows everyone when the approvers are not limited', async () => {
-    const s = setup(undefined, { approvers: { kind: 'anyone' } });
-
-    expect(await s.service.handleDecision(press({ userId: OUTSIDER }))).toBe('not_available');
   });
 });
 
@@ -257,7 +243,9 @@ describe('logs (NFR-06)', () => {
       setup(found({ status: 'SENT' })),
       setup({ kind: 'invalid', problems: ['approveCodeHash'] }),
       setup(found({ channelId: 'C9999999' })),
-      setup(undefined, { postEphemeral: async () => Promise.reject(new Error(`slack said ${APPROVE_CODE}`)) })
+      setup(found({ status: 'SENT' }), {
+        postEphemeral: async () => Promise.reject(new Error(`slack said ${APPROVE_CODE}`))
+      })
     ];
 
     await runs[0]?.service.handleDecision(press({ code: wrong }));
@@ -275,9 +263,9 @@ describe('the reply does not arrive', () => {
   ])('finishes with 200 and a warning when the reply is %s', async (_name, postEphemeral) => {
     const s = setup(undefined, { postEphemeral });
 
-    const result = await s.service.handleDecision(press());
+    const result = await s.service.handleDecision(press({ userId: OUTSIDER }));
 
-    expect(result).toBe('not_available');
+    expect(result).toBe('not_approver');
     expect(s.logged()).toContainEqual(
       expect.objectContaining({ message: 'decision.reply_failed', severity: 'WARNING', outcome: 'error' })
     );
@@ -302,9 +290,15 @@ describe('the clock', () => {
       decisionStore: {
         getApprovalRequest: async () => ({ kind: 'found', request: expired }),
         confirmRejection: async () => Promise.reject(new Error('unexpected')),
+        confirmApproval: async () => Promise.reject(new Error('unexpected')),
         markNotified: async () => Promise.reject(new Error('unexpected'))
       },
-      slackPoster: { postEphemeral, updateMessage: async () => Promise.reject(new Error('unexpected')) },
+      slackPoster: {
+        postEphemeral,
+        updateMessage: async () => Promise.reject(new Error('unexpected')),
+        postThreadMessage: async () => Promise.reject(new Error('unexpected'))
+      },
+      enqueueSendTask: async () => Promise.reject(new Error('unexpected')),
       approvers: { kind: 'anyone' },
       logger
     });

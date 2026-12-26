@@ -44,6 +44,9 @@ const reject = (patch: Partial<DecisionTaskPayload> = {}): DecisionTaskPayload =
 const pending = (patch: Partial<ApprovalRequest> = {}) =>
   approvalRequest({ files: FILE_NAMES.map(approvalFile), ...patch });
 
+/** 拒否では呼ばれないもの。呼ばれたら失敗させる。 */
+const unexpected = async (): Promise<never> => Promise.reject(new Error('must not be called in a rejection'));
+
 function setup(
   initial: ApprovalRequest = pending(),
   options: {
@@ -80,8 +83,9 @@ function setup(
   });
   const postEphemeral = vi.fn(async (_params: PostEphemeralParams) => {});
   const service = createDecisionService({
-    decisionStore: { getApprovalRequest, confirmRejection, markNotified },
-    slackPoster: { postEphemeral, updateMessage },
+    decisionStore: { getApprovalRequest, confirmRejection, confirmApproval: unexpected, markNotified },
+    slackPoster: { postEphemeral, updateMessage, postThreadMessage: unexpected },
+    enqueueSendTask: unexpected,
     approvers: options.approvers ?? { kind: 'users', userIds: [APPROVER, OTHER_APPROVER] },
     logger,
     clock: () => (typeof options.now === 'function' ? options.now() : (options.now ?? BEFORE_EXPIRY))

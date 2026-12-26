@@ -1,0 +1,181 @@
+/**
+ * @module services/send-store
+ * 送信のタスク（`/internal/tasks/send`）が使う、`approval_requests` の `send`（送信の状態）と `invoice_locks` の読み書き。
+ * 実行の排他（`send.leaseToken`・`send.leaseUntil`。330 秒）を取る・外す、依頼を `FAILED` にしてロックを外す、知らせが済んだ日時を保存する。
+ * 書き換えるときは、文書の元の `send` を広げる（後のスライスが足す項目を消さない）。
+ */
+import { randomUUID } from 'node:crypto';
+import { type Firestore, Timestamp, type Transaction } from '@google-cloud/firestore';
+import { assertValidEventId } from '../domain/event-id.ts';
+import { toApprovalLookup } from './decision-store.ts';
+import {
+  type ApprovalRequest,
+  type FirestoreStoreOptions,
+  resolveStoreConfig,
+  runTransactionWithTimeout,
+  type SendState
+} from './firestore.ts';
+import { INVOICE_LOCKS_COLLECTION, lockIdsOf, lockOwnerOf } from './invoice-locks.ts';
+
+const APPROVAL_REQUESTS_COLLECTION = 'approval_requests';
+
+/** 実行の排他の長さ。1 リクエストの上限（300 秒）より長くする。延長はしない。 */
+export const SEND_LEASE_MS = 330_000;
+
+/** `FAILED` にした理由（`send.failureReason`。`send_logs` の `note` にも使う）。 */
+export type SendFailureReason =
+  'send_not_ready' | 'recipient_not_allowed' | 'approver_removed' | 'retries_exhausted' | 'stale_request';
+
+/** 排他を取った結果。 */
+export type SendClaim =
+  /** 排他を取れた。`send` は、`attempts`・`leaseToken`・`leaseUntil` を更新した後の値。 */
+  | Readonly<{ kind: 'claimed'; request: ApprovalRequest; send: SendState; leaseToken: string }>
+  /** ほかの実行の排他が続いている（何も書かない）。 */
+  | Readonly<{ kind: 'busy' }>
+  /** `PROCESSING` ではない（何も書かない）。終わりの状態の知らせのやり直しなどは、呼び出し側が決める。 */
+  | Readonly<{ kind: 'settled'; request: ApprovalRequest }>
+  /** 文書がない・契約に合わない・`PROCESSING` なのに `send` がない（何も書かない。再試行しても変わらない）。値は含めず、項目の名前だけ。 */
+  | Readonly<{ kind: 'unusable'; problems: readonly string[] }>;
+
+/** {@link SendStore.failAndUnlock} の引数。 */
+export type FailAndUnlockParams = Readonly<{
+  requestId: string;
+  /** 自分が取った排他。 */
+  leaseToken: string;
+  /** 中止の固定の理由コード（`send.failureReason`）。 */
+  reason: SendFailureReason;
+  /** 処理の期限（排他を取ってから 240 秒）。過ぎていれば何も書かない。 */
+  deadline: Date;
+}>;
+
+/** 送信のタスクの、状態のストア。 */
+export type SendStore = Readonly<{
+  /**
+   * 排他を取る。`PROCESSING` で、ほかの排他が切れている（または誰も持っていない）ときだけ、`attempts` を 1 増やして取る。
+   *
+   * @param requestId - 承認依頼の ID。
+   * @returns {@link SendClaim}。
+   * @throws {Error} `requestId` が文書 ID として使えない、または Firestore の時間切れ・通信失敗のとき。
+   */
+  claim: (requestId: string) => Promise<SendClaim>;
+  /**
+   * 排他を外す。持ち主が自分（`leaseToken` が一致）のときだけ。持ち主でなくなっていれば何もしない。
+   *
+   * @param requestId - 承認依頼の ID。
+   * @param leaseToken - 自分が取った排他。
+   * @throws {Error} Firestore の時間切れ・通信失敗のとき。
+   */
+  release: (requestId: string, leaseToken: string) => Promise<void>;
+  /**
+   * 依頼を `FAILED` にして、排他とロックを外す（1 つのトランザクション）。ロックは、持ち主がこの依頼のものだけを消す。
+   * `PROCESSING` でない・排他の持ち主が違う・処理の期限を過ぎている、のどれかなら何も書かず `lease_lost` を返す。
+   *
+   * @param params - {@link FailAndUnlockParams}。
+   * @returns `failed`（書き換えた）か `lease_lost`（何も書かなかった）。
+   * @throws {Error} Firestore の時間切れ・通信失敗のとき。
+   */
+  failAndUnlock: (params: FailAndUnlockParams) => Promise<'failed' | 'lease_lost'>;
+  /**
+   * `FAILED` の依頼に、知らせが済んだ日時（`notifiedAt`）を保存する。すでにあれば何もしない（最初の日時を残す）。
+   *
+   * @param requestId - 承認依頼の ID。
+   * @throws {Error} 文書がない・`FAILED` でない、または Firestore の時間切れ・通信失敗のとき。
+   */
+  markNotified: (requestId: string) => Promise<void>;
+}>;
+
+/**
+ * {@link SendStore} を生成する。
+ *
+ * @param db - 使用する Firestore クライアントインスタンス。
+ * @param clockOrOptions - 現在時刻関数または {@link FirestoreStoreOptions}。
+ * @returns {@link SendStore} 実装オブジェクト。
+ */
+export function createSendStore(db: Firestore, clockOrOptions?: (() => Date) | FirestoreStoreOptions): SendStore {
+  const { clock, transactionTimeoutMs } = resolveStoreConfig(clockOrOptions);
+
+  const requestRef = (requestId: string) => {
+    assertValidEventId(requestId);
+    return db.collection(APPROVAL_REQUESTS_COLLECTION).doc(requestId);
+  };
+  const transaction = <T>(fn: (tx: Transaction) => Promise<T>): Promise<T> =>
+    runTransactionWithTimeout(db, transactionTimeoutMs, fn);
+
+  const claim = (requestId: string): Promise<SendClaim> =>
+    transaction(async tx => {
+      const ref = requestRef(requestId);
+      const snap = await tx.get(ref);
+      const lookup = toApprovalLookup(snap, requestId);
+      if (lookup.kind !== 'found') {
+        return {
+          kind: 'unusable',
+          problems: lookup.kind === 'missing' ? ['missing'] : ['invalid', ...lookup.problems]
+        };
+      }
+      const { request } = lookup;
+      if (request.status !== 'PROCESSING') return { kind: 'settled', request };
+      if (request.send === null) return { kind: 'unusable', problems: ['send'] };
+      const now = clock();
+      if (request.send.leaseUntil !== null && request.send.leaseUntil.toMillis() > now.getTime())
+        return { kind: 'busy' };
+      const leaseToken = randomUUID();
+      const update = {
+        leaseToken,
+        leaseUntil: Timestamp.fromMillis(now.getTime() + SEND_LEASE_MS),
+        attempts: request.send.attempts + 1
+      };
+      tx.update(ref, { send: { ...snap.data()?.send, ...update }, updatedAt: Timestamp.fromDate(now) });
+      return { kind: 'claimed', request, send: { ...request.send, ...update }, leaseToken };
+    });
+
+  const release = (requestId: string, leaseToken: string): Promise<void> =>
+    transaction(async tx => {
+      const ref = requestRef(requestId);
+      const data = (await tx.get(ref)).data();
+      if (data?.status !== 'PROCESSING' || data.send?.leaseToken !== leaseToken) return;
+      tx.update(ref, {
+        send: { ...data.send, leaseToken: null, leaseUntil: null },
+        updatedAt: Timestamp.fromDate(clock())
+      });
+    });
+
+  const failAndUnlock = (params: FailAndUnlockParams): Promise<'failed' | 'lease_lost'> =>
+    transaction(async tx => {
+      const ref = requestRef(params.requestId);
+      const snap = await tx.get(ref);
+      const lookup = toApprovalLookup(snap, params.requestId);
+      const now = clock();
+      if (lookup.kind !== 'found') return 'lease_lost';
+      const { request } = lookup;
+      const holdsLease =
+        request.status === 'PROCESSING' &&
+        request.send?.leaseToken === params.leaseToken &&
+        now.getTime() < params.deadline.getTime();
+      if (!holdsLease) return 'lease_lost';
+      const lockRefs = lockIdsOf(request.files).map(id => db.collection(INVOICE_LOCKS_COLLECTION).doc(id));
+      const locks = await Promise.all(lockRefs.map(lockRef => tx.get(lockRef)));
+      tx.update(ref, {
+        status: 'FAILED',
+        send: { ...snap.data()?.send, leaseToken: null, leaseUntil: null, failureReason: params.reason },
+        updatedAt: Timestamp.fromDate(now)
+      });
+      locks.forEach((lock, index) => {
+        const lockRef = lockRefs[index];
+        if (lockRef !== undefined && lockOwnerOf(lock.data()) === params.requestId) tx.delete(lockRef);
+      });
+      return 'failed';
+    });
+
+  const markNotified = (requestId: string): Promise<void> =>
+    transaction(async tx => {
+      const ref = requestRef(requestId);
+      const snap = await tx.get(ref);
+      const data = snap.data();
+      if (!snap.exists || data?.status !== 'FAILED') throw new Error('approval request is not failed');
+      if (data.notifiedAt instanceof Timestamp) return;
+      const now = Timestamp.fromDate(clock());
+      tx.update(ref, { notifiedAt: now, updatedAt: now });
+    });
+
+  return { claim, release, failAndUnlock, markNotified };
+}
