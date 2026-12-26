@@ -10,7 +10,7 @@ import type { DriveFileMismatch, DriveFileTarget } from '../../src/services/driv
 import type { DriveShareClient } from '../../src/services/drive-share-contract.ts';
 import { type ApprovalRequest, createApprovalStore } from '../../src/services/firestore.ts';
 import type { GmailClient } from '../../src/services/gmail.ts';
-import type { SendLogEntry } from '../../src/services/send-log.ts';
+import type { SendLogEntry, SendLogShareUpdate } from '../../src/services/send-log.ts';
 import { createSendService } from '../../src/services/send-service.ts';
 import { createSendStore, type SendStore } from '../../src/services/send-store.ts';
 import type { PostThreadMessageParams, UpdateMessageParams } from '../../src/services/slack-poster.ts';
@@ -72,6 +72,7 @@ export function setup(
     updateMessage?: (params: UpdateMessageParams) => Promise<void>;
     checkFiles?: (targets: readonly DriveFileTarget[]) => Promise<readonly DriveFileMismatch[]>;
     record?: (request: ApprovalRequest, entry: SendLogEntry) => Promise<void>;
+    updateShareStatuses?: (updates: readonly SendLogShareUpdate[]) => Promise<void>;
     gmail?: GmailHooks;
     driveShare?: DriveShareHooks;
     appEnv?: 'dev' | 'prod';
@@ -98,6 +99,9 @@ export function setup(
   const record = vi.fn(async (request: ApprovalRequest, entry: SendLogEntry) => {
     await options.record?.(request, entry);
   });
+  const updateShareStatuses = vi.fn(async (updates: readonly SendLogShareUpdate[]) => {
+    await options.updateShareStatuses?.(updates);
+  });
   const getSenderAddress = vi.fn(async () => (await options.gmail?.getSenderAddress?.()) ?? 'sender@example.com');
   const createDraft = vi.fn(async (raw: string) => (await options.gmail?.createDraft?.(raw)) ?? 'draft-1');
   const getDraft = vi.fn(async (draftId: string) => (await options.gmail?.getDraft?.(draftId)) ?? draftId);
@@ -117,7 +121,7 @@ export function setup(
     approvalStore: createApprovalStore(fake.db, clock),
     driveFileChecker: { checkFiles },
     driveShare: { listAnyone, publish, unpublish },
-    sendLog: { record },
+    sendLog: { record, updateShareStatuses },
     slackPoster: { postThreadMessage, updateMessage },
     gmail: { getSenderAddress, createDraft, getDraft, sendDraft, deleteDraft },
     appEnv: options.appEnv ?? 'dev',
@@ -140,6 +144,7 @@ export function setup(
     updateMessage,
     checkFiles,
     record,
+    updateShareStatuses,
     getSenderAddress,
     createDraft,
     getDraft,

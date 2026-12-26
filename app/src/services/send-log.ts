@@ -1,7 +1,8 @@
 /**
  * @module services/send-log
- * `send_logs` タブへの記録（FR-12。Phase 5 のスライス 6・10）。送信成功（`APPROVED_SENT`）・結果不明（`SEND_UNKNOWN`）・
- * 拒否（`REJECTED`）・失敗（`FAILED`）を、ファイルごとに 1 行で追記する。
+ * `send_logs` タブへの記録および共有状態の更新（FR-12・FR-15。Phase 5 のスライス 6・10・11、Phase 6）。送信成功（`APPROVED_SENT`）・
+ * 結果不明（`SEND_UNKNOWN`）・拒否（`REJECTED`）・失敗（`FAILED`）をファイルごとに 1 行で追記し、
+ * 訂正版旧ファイル解除・日次解除バッチでは該当ファイルの `share_status`・`revoked_at` を 1 回の `batchUpdate` で更新する。
  * `send_logs` は人が読むための監査用の台帳で、判定の正本は Firestore である（書き換えても動作は変わらない）。
  * まれに、同じ `request_id`・`drive_file_id` の行が重なることがある（拒否・中止の記録が同時に 2 つ走ったとき）。1 件として読み、判定には使わない。
  *
@@ -50,6 +51,11 @@ export type SendLogEntry =
   | Readonly<{ status: 'APPROVED_SENT'; note?: string }>
   | Readonly<{ status: 'REJECTED' | 'FAILED' | 'SEND_UNKNOWN'; note: string }>;
 
+/** `send_logs` の共有状態更新内容（Phase 5 の訂正版旧ファイル解除・Phase 6 の日次解除バッチで共有）。 */
+export type SendLogShareUpdate =
+  | Readonly<{ fileId: string; shareStatus: 'REVOKED'; revokedAt: string }>
+  | Readonly<{ fileId: string; shareStatus: 'REVOKE_FAILED' }>;
+
 const TAB = 'send_logs!';
 const TIMEOUT_MESSAGE = 'Google Sheets request timeout';
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -86,6 +92,16 @@ export type SendLogSheetsClient = Readonly<{
         },
         options?: { timeout?: number; signal?: AbortSignal }
       ) => Promise<unknown>;
+      batchUpdate: (
+        params: {
+          spreadsheetId: string;
+          requestBody: {
+            valueInputOption: 'RAW';
+            data: { range: string; values: string[][] }[];
+          };
+        },
+        options?: { timeout?: number; signal?: AbortSignal }
+      ) => Promise<unknown>;
     }>;
   }>;
 }>;
@@ -111,6 +127,17 @@ export type SendLogWriter = Readonly<{
    * @throws {Error} 時間切れ・Sheets の通信失敗（書けたかは不明。もう一度呼べば、組を読み直して、足りない分だけを書く）。
    */
   record: (request: ApprovalRequest, entry: SendLogEntry) => Promise<void>;
+  /**
+   * 対象ファイル（`drive_file_id` 一致）の未解除行について、`share_status`（および `'REVOKED'` 時は `revoked_at`）を
+   * 1 回の `batchUpdate`（`RAW`・`send_logs!` 範囲固定）で更新する。行番号は保存せず、更新直前に見出しと必要列だけを読み直す。
+   * - `'REVOKED'` 指定時：`share_status` が `'PUBLIC'` または `'REVOKE_FAILED'` の行を更新する。
+   * - `'REVOKE_FAILED'` 指定時：`share_status` が `'PUBLIC'` の行を更新する。
+   *
+   * @param updates - 更新対象のファイル ID と共有状態の一覧。空なら通信しない。
+   * @throws {SendLogSchemaError} 見出しが足りない・重複しているとき（何も書かず ERROR を残す）。
+   * @throws {Error} 時間切れ・Sheets の通信失敗のとき。
+   */
+  updateShareStatuses: (updates: readonly SendLogShareUpdate[]) => Promise<void>;
 }>;
 
 /** 列の番号（0 始まり）を、A1 表記の列の文字にする。 */
@@ -260,5 +287,60 @@ export function createSendLogWriter(options: SendLogWriterOptions): SendLogWrite
     );
   }
 
-  return { record };
+  async function updateShareStatuses(updates: readonly SendLogShareUpdate[]): Promise<void> {
+    if (updates.length === 0) return;
+    const updateByFileId = new Map<string, SendLogShareUpdate>();
+    for (const update of updates) {
+      const existing = updateByFileId.get(update.fileId);
+      if (existing === undefined || (existing.shareStatus !== 'REVOKED' && update.shareStatus === 'REVOKED')) {
+        updateByFileId.set(update.fileId, update);
+      }
+    }
+    const header = await readHeader();
+    const [fileIdCol, shareStatusCol] = (['drive_file_id', 'share_status'] as const).map(name =>
+      columnLetter(header.indexOf(name))
+    );
+    const revokedAtCol = columnLetter(header.indexOf('revoked_at'));
+    const { data: readData } = await limited(callOptions =>
+      client.spreadsheets.values.batchGet(
+        { spreadsheetId, ranges: [`${TAB}${fileIdCol}:${fileIdCol}`, `${TAB}${shareStatusCol}:${shareStatusCol}`] },
+        callOptions
+      )
+    );
+    if (readData.valueRanges?.length !== 2) throw new SendLogSchemaError();
+    const [fileIds = [], shareStatuses = []] = readData.valueRanges.map(range => range.values ?? []);
+    const batchData: { range: string; values: string[][] }[] = [];
+    for (let row = 1; row < fileIds.length; row++) {
+      const fileId = String(fileIds[row]?.[0] ?? '').trim();
+      if (fileId === '') continue;
+      const update = updateByFileId.get(fileId);
+      if (update === undefined) continue;
+      const currentStatus = String(shareStatuses[row]?.[0] ?? '').trim();
+      const eligible =
+        update.shareStatus === 'REVOKED'
+          ? currentStatus === 'PUBLIC' || currentStatus === 'REVOKE_FAILED'
+          : currentStatus === 'PUBLIC';
+      if (!eligible) continue;
+      const rowNumber = row + 1;
+      batchData.push({ range: `${TAB}${shareStatusCol}${rowNumber}`, values: [[update.shareStatus]] });
+      if (update.shareStatus === 'REVOKED') {
+        batchData.push({ range: `${TAB}${revokedAtCol}${rowNumber}`, values: [[update.revokedAt]] });
+      }
+    }
+    if (batchData.length === 0) return;
+    await limited(callOptions =>
+      client.spreadsheets.values.batchUpdate(
+        {
+          spreadsheetId,
+          requestBody: {
+            valueInputOption: 'RAW',
+            data: batchData
+          }
+        },
+        callOptions
+      )
+    );
+  }
+
+  return { record, updateShareStatuses };
 }

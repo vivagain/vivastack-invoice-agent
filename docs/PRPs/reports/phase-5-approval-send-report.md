@@ -1076,3 +1076,100 @@ Gmail による下書き送信（`SENDING`）・成功の原子的保存（`SENT
 - **最終確認結果**：
   - `cd app && pnpm check`：合格（biome ci 120 ファイル 0 件・tsc 0 件・vitest 58 ファイル 1,816 件すべて通過。全体行カバレッジ 96.05%、Statements 95.41%、Branches 93.52%、Functions 96.75%）。
   - **最新の本番コードの大きさ**：更新 11 ファイル（+771/-330 行）＋新規 1 ファイル `send-messages.ts`（+262 行）＝ **12 ファイル・追加 1,033 行・削除 330 行（純増 +703 行）**。
+
+## スライス 11（2026-12-26、ブランチ `feat/phase-5-s11`）
+
+### 概要
+
+訂正版（`sendHistory === 'correction'`）を含む依頼の送信が成功した後（`SENT_SAVED` → プレビュー更新・完了通知・`send_logs` 記録の後、`SENT` 遷移の前）に、同じ請求書キー（`invoiceKey`）の旧ファイルのうち `file_states` が `PUBLIC` または `REVOKE_FAILED` のファイルだけを検索して共有解除し、`file_states`（`REVOKED`・`revokedAt`）および `send_logs`（`share_status`・`revoked_at`）を更新する処理（Task 17 / TC-FR-15-03〜05）を実装した。あわせて Phase 6 の日次解除バッチが再利用できるよう、共有解除と記録更新の共通部品（`createFileShareStore`・`sendLog.updateShareStatuses`・`createShareRevoker`）を整備した。
+
+- **再利用可能な `file_states` 共有状態ストア（`send-store.ts`）**：
+  - `FileShareStore` / `createFileShareStore` を追加し、`SendStore` にも `updateFileShareStatus` を公開した。
+  - `DRIVE_FILE_ID_PATTERN` と `FileStateSchema`（必須 10 項目）で検証したうえで、既存の送信履歴項目（`lastSentAt`・`lastSendStatus`・`lastSentSha256`・`lastRequestId`・`shareExpiresAt`）を維持したまま、`REVOKED`（`revokedAt` を設定、既 `REVOKED` 時は `'already_revoked'` で冪等）または `REVOKE_FAILED`（既 `REVOKED` を降格させない）へ更新する。
+- **`send_logs` 共有状態更新（`send-log.ts`）**：
+  - `SendLogWriter.updateShareStatuses(updates)` と `SendLogSheetsClient.batchUpdate` を追加した。
+  - 1 行目見出し（`send_logs!1:1`）を検証したうえで、必要な 2 列（`drive_file_id`・`share_status`）だけを `batchGet` で読み直し、行番号を保存せずに該当行（`REVOKED` は `PUBLIC`・`REVOKE_FAILED` 行、`REVOKE_FAILED` は `PUBLIC` 行のみ）を特定して 1 回の `batchUpdate`（`valueInputOption: 'RAW'`・範囲 `send_logs!` 固定）で更新する。
+- **共通共有解除部品（`share-revoker.ts`）**：
+  - `createShareRevoker` を新設し、対象 `FileState[]` の重複排除 → 直列の `driveShare.unpublish` → `fileShareStore.updateFileShareStatus` → `sendLog.updateShareStatuses` の一括更新までを一貫して実行できるようにした。
+  - 1 件の解除・Firestore 更新失敗で残りを止めず、`send_logs` 更新の失敗は非致命（WARN `send.log_failed`、`logUpdated: false`）として処理を落とさない。
+- **訂正版送信後の旧ファイル解除（`send-service.ts`・`send-messages.ts`）**：
+  - `concludeSent` 内で完了通知・`send_logs` 記録が済んだ後、`markSent` の直前に `revokeOldCorrectionFiles` を実行する。
+  - 訂正版を含む請求書キーのみで `approvalStore.findFileStatesByInvoiceKeys` を呼び出し、**今回の依頼の全ファイル ID を除外**（同一ファイル上書き訂正でも現在の共有を消さない）したうえで `PUBLIC`・`REVOKE_FAILED` の旧ファイルだけを `shareRevoker.revokeFiles` に渡す。
+  - 解除失敗時は `file_states`・`send_logs` を `REVOKE_FAILED` とし、スレッドへ失敗ファイル名のみの重大な警告（`OLD_REVOKE_FAILED_TEXT`）を投稿、NFR-06 準拠の ERROR ログ（`send.old_revoke_failed`、`file_count` のみ、ファイル ID・ファイル名・URL・メールなし）を残したうえで、**依頼自体は `SENT` に遷移させる**。`findFileStatesByInvoiceKeys` 自体の失敗時も同様に警告・ERROR ログを残して `SENT` へ遷移させ、後続の日次バッチへ引き継ぐ。
+
+### タスク一覧
+
+| # | タスク | 状態 | チェックポイント（tree） |
+|---|---|---|---|
+| 17 | 旧ファイルの共有の解除 | 完了 | `d46c733fef3689305dde42f84dbf02c306a7bf2f`（親セッションで記録） |
+
+### TDD の記録
+
+| 対象 | RED コマンドと失敗要約 | GREEN 結果 |
+|---|---|---|
+| `send-log`・`send-store`・`share-revoker`・`send-correction-revoke` | `cd app && pnpm vitest run tests/services/send-log.test.ts tests/services/send-store.test.ts tests/services/share-revoker.test.ts tests/services/send-correction-revoke.test.ts`：`share-revoker.ts` 未作成、`updateShareStatuses`・`createFileShareStore` 未定義、および旧ファイル解除未実装により 4 ファイル 13 件＋1 スイート失敗（60 件通過） | 実装後（`share-revoker.test.ts` の境界ケース追加後）、4 ファイル 79 件すべて通過（`send-log.test.ts` 33 件・`send-store.test.ts` 33 件・`share-revoker.test.ts` 6 件・`send-correction-revoke.test.ts` 7 件） |
+
+### レビューの指摘の修正（1 回目）
+
+1 回目レビュー（`docs/PRPs/reviews/phase-5-approval-send-s11-review.md`）の指摘 R1-1〜R1-9 をテスト先行（RED → GREEN）で修正した。
+
+- **R1-1（`send-service.ts`・`send-store.ts`・`share-revoker.ts`）**：`revokeOldCorrectionFiles` で `request.send?.sentAt` を必須（`null` 時は解除せず ERROR ログ＋警告）とし、`state.lastRequestId !== requestId && (state.lastSentAt === null || state.lastSentAt.toMillis() < sentAt.toMillis())` に限定。`FileShareStore`（および `SendStore`）に `hasActiveLock(file, excludeRequestId?)` を追加し、`invoice_locks` の破損ロックまたは他依頼の未終了ロック（`decision-store.ts` の `FINISHED_STATUSES` と共通判定）保持中は解除をスキップ（`skippedFiles`）。`updateFileShareStatus` に事前条件 `expected`（`lastRequestId`・`lastSentAtMillis`）を追加し、変化時は `'stale'` として上書き・台帳更新を行わない。
+- **R1-2（`send-messages.ts`・レポート）**：`OLD_REVOKE_LOOKUP_FAILED_TEXT` を Drive 手動確認・解除の案内へ更新し、Phase 6 引き継ぎに期限前旧 `PUBLIC` ファイル検出と `FileStateSchemaError` 検知・警告を明記。
+- **R1-3（`send-service.ts`・`send-messages.ts`・レポート）**：`result.logUpdated === false` のときに ERROR ログ（`send.old_revoke_log_failed`、`fileCount` のみ）とスレッド警告（`OLD_REVOKE_LOG_FAILED_TEXT`）を出力し、Phase 6 引き継ぎに `send_logs` と `file_states` の突合補完を明記。
+- **R1-4（`send-runner.ts`・`send-service.ts`・`share-revoker.ts`）**：`concludeSent` に `deadline` を渡し、`shareRevoker.revokeFiles` に `canContinue` ガードと `deferredFiles` 返却を追加。`revokeOldCorrectionFiles` は各ファイル直前に `sendStore.hasLease(..., OUTWARD_RESERVE_MS)`（55 秒）を確認し、`false` または例外時は未処理残件を返却・ERROR ログ＋警告し、処理済み分の `send_logs` を更新して `markSent` へ進む。
+- **R1-5（`share-revoker.ts`）**：`unpublish` 失敗時、`already_revoked` 以外は `logger.warn('send.attempt_failed', { ..., component: 'drive', problems: [DriveShareError.kind], error })` を記録。
+- **R1-6（`send-log.ts`）**：`updateShareStatuses` で重複 `fileId` を `'REVOKED'` 優先で集約し、セル値（`fileId`・`currentStatus`）に `.trim()` を適用し、`readData.valueRanges?.length !== 2` で `SendLogSchemaError` を送出。
+- **R1-7（`send-store.ts`）**：`updateFileShareStatus` で既存 `'PRIVATE'` は `'not_public'` を返して書込せず、`'REVOKE_FAILED'` → `'REVOKE_FAILED'` は `tx.set` を省略して `'already_revoke_failed'` を返す契約を実装・JSDoc 明記。
+- **R1-8（`preview-formatter.ts`・`send-messages.ts`）**：`oldRevokeFailedNoticeTextOf` のファイル一覧を `MAX_SUMMARY_FILES`（30 件）で丸め、超過分を `…他 N 件` と表示。
+- **R1-9（`share-revoker.ts`・`send-service.ts`・`send-log.ts`）**：`revokeOneFile`・`handleUnpublishFailure` 等を抽出して `revokeFiles` を 50 行未満にし、`send-service.ts`・`send-log.ts` の `@module` JSDoc をスライス 11 対応に更新。
+
+| 修正 TDD | RED コマンドと失敗要約 | GREEN 結果 |
+|---|---|---|
+| R1-1〜R1-8 | `cd app && pnpm vitest run tests/services/send-store.test.ts tests/services/send-log.test.ts tests/services/share-revoker.test.ts tests/services/send-correction-revoke.test.ts tests/services/send-send.test.ts tests/services/send-share.test.ts`：R1-1〜R1-8 の新規・更新テスト 13 件（4 ファイル）が未実装により失敗（144 件通過） | 実装後、対象 6 ファイル 157 件すべて通過 |
+
+### レビューの指摘の修正（2 回目。R1-1 再指摘・R2-1〜R2-4・R2-6）
+
+2 回目レビュー（`docs/PRPs/reviews/phase-5-approval-send-s11-review.md`）の修正対象（R1-1・R2-1・R2-2・R2-3・R2-4・R2-6）をテスト先行（RED → GREEN）で修正した（R2-5 は「直さない」判断のため本番コードを変更せず、下の Phase 6 引き継ぎに追記）。
+
+- **R1-1（再指摘・`send-store.ts`・`share-revoker.ts`・`send-service.ts`・`send-messages.ts`）**：`FileShareStore` / `SendStore` の `hasActiveLock` を単一トランザクションの事前検証 `canRevokeFile(params)`（`invoice_locks` に加え `file_states/{fileId}` の存在・`shareStatus` が `'PUBLIC'` / `'REVOKE_FAILED'`・`expected` 一致を検証）へ置換し、`false` 時は `unpublish` を呼ばず `skippedFiles` とする。`unpublish` 実行後に `updateFileShareStatus` が `'stale'` を返した競合は `staleAfterUnpublishFiles` へ分離し、`send-service.ts` で ERROR ログ（`send.old_revoke_stale`、`fileCount` のみ）と `oldRevokeStaleNoticeTextOf`（30 件上限・`bulletOf` 適用）による Drive 確認警告を出す。
+- **R2-1（`share-revoker.ts`）**：`handleUnpublishFailure` で `updateFileShareStatus` が例外を投げた（または `'missing'` を返した）ときは未検証のまま `logUpdate` を返さず `{ kind: 'failed' }` のみを返し、Phase 6 の突合補完に委ねる。
+- **R2-2（`send-messages.ts`・`send-service.ts`）**：`oldRevokeDeferredNoticeTextOf`（未処理のため共有が残っている旨と日次バッチ／Drive 手動確認の案内、30 件上限・`bulletOf` 適用）を追加し、`failedFiles` と `deferredFiles` のスレッド警告文面を分離した。
+- **R2-3（`share-revoker.ts`・`send-service.ts`）**：`ShareRevokeResult` に `logUpdateFailedCount` を追加し、`send.old_revoke_log_failed` の `fileCount` に実際の `send_logs` 更新失敗件数（`logUpdated` が `false` のときの `logUpdates.length`）を出力するようにした。
+- **R2-4（`share-revoker.ts`・`send-service.ts`）**：`ShareRevokeCallOptions` に `excludeLockRequestId` を新設してログ相関用の `requestId` と分離し、`send-service.ts` から `excludeLockRequestId: requestId` を明示的に渡すようにした。
+- **R2-6（`send-service.ts`・`share-revoker.ts`）**：`send-service.ts` に `reportOldRevokeOutcome` を切り出し、`revokeOldCorrectionFiles`（49 行）・`reportOldRevokeOutcome`（44 行）ともに 50 行未満に整理した（あわせて `share-revoker.ts` の `markRevoked` 抽出で `revokeOneFile` も 50 行未満へ整理）。
+
+| 修正 TDD | RED コマンドと失敗要約 | GREEN 結果 |
+|---|---|---|
+| R1-1・R2-1〜R2-4・R2-6 | `cd app && pnpm vitest run tests/services/send-store.test.ts tests/services/share-revoker.test.ts tests/services/send-correction-revoke.test.ts tests/services/send-send.test.ts tests/services/send-share.test.ts`：3 ファイル（`send-store.test.ts` 1 件・`share-revoker.test.ts` 6 件・`send-correction-revoke.test.ts` 5 件）の計 12 件が未実装により失敗（117 件通過） | 実装後、対象 5 ファイル 129 件すべて通過 |
+
+### 検証
+
+| 項目 | 結果 |
+|---|---|
+| `cd app && pnpm check` | 合格（biome ci 123 ファイル 0 件・tsc 0 件・vitest 60 ファイル 1,854 件すべて通過。全体行カバレッジ 96.09%、Statements 95.41%、Branches 93.36%、Functions 96.66%。`share-revoker.ts` 行 95.06%、`send-log.ts` 行 100%、`send-messages.ts` 行 100%、`send-store.ts` 行 99.5%、`send-service.ts` 行 95.45%、`send-runner.ts` 行 96.82%） |
+| `markdownlint-cli2 "**/*.md" "#**/node_modules"` | 合格（0 件） |
+| `yamllint .` | 合格（エラー 0 件） |
+
+### 本番コードの大きさ
+
+`slices.md` の計測方法（`git diff --numstat HEAD` + 未追跡本番ファイル、テスト・文書を除く）：
+
+- 更新 7 ファイル（`preview-formatter.ts` +1/-1、`decision-store.ts` +7/-1、`send-log.ts` +85/-3、`send-messages.ts` +54/-0、`send-runner.ts` +6/-4、`send-service.ts` +144/-7、`send-store.ts` +162/-10）：追加 459 行・削除 26 行
+- 新規 1 ファイル（`share-revoker.ts`）：追加 289 行
+- 合計：**8 ファイル・追加 748 行・削除 26 行（純増 +722 行）**（15 ファイル以内）。
+
+### 計画からの逸脱
+
+- Files to Change に、Phase 6 の日次解除バッチと共有するための新規モジュール `app/src/services/share-revoker.ts`、および定数・状態判定共有のため `app/src/domain/preview-formatter.ts`・`app/src/services/decision-store.ts` の最小限のエクスポート変更を追加した。
+- チェックポイントの tree は、サブエージェントのサンドボックス環境で `.git` が読み取り専用のため、親セッションで取得・記録した。
+
+### 次のスライス・Phase 6 への引き継ぎ
+
+- **スライス 12（Task 18: 開発環境での受入）**：`dev` 環境での訂正版送信・旧ファイルの共有解除（TC-FR-15-03）・V-15・後始末確認を実施する。
+- **Phase 6（日次解除バッチ）**：
+  - `createFileShareStore`（`send-store.ts`）・`sendLog.updateShareStatuses`（`send-log.ts`）・`createShareRevoker`（`share-revoker.ts`）をそのまま利用して、期限切れの `PUBLIC` ファイルおよび `REVOKE_FAILED` ファイル（TC-FR-15-05 による訂正版旧ファイルの失敗分を含む）を解除できる。
+  - **期限前旧 `PUBLIC` ファイルの検出・解除（TC-FR-15-05 の補完）**：`findFileStatesByInvoiceKeys` の失敗やタイムアウト打ち切り（`deferredFiles`）で旧ファイルが `PUBLIC` のまま `SENT` 遷移した場合に備え、日次バッチでは同一 `invoiceKey` により新しい `SENT` 記録（別 `fileId`、`lastSentAt` が新しい）が存在する古い `PUBLIC` ファイルを期限（`shareExpiresAt`）を待たずに検出・解除する（`canRevokeFile` で進行中ロックと事前状態を検証する）。
+  - **`FileStateSchemaError` 検知・警告**：`file_states` 読み取り時の `FileStateSchemaError` を検知して ERROR ログ・警告を出し、不正文書を黙殺しない。
+  - **`send_logs` と `file_states` の突合補完**：途中クラッシュや `send_logs` 一時失敗（`logUpdated === false`）により `file_states` は `REVOKED` / `REVOKE_FAILED` なのに `send_logs` が `PUBLIC` / `REVOKE_FAILED` のまま残った行を検出し、`sendLog.updateShareStatuses` で突合・補完する。
+  - **`SENT_SAVED` 未完了依頼の補完**：`SENT_SAVED` で 7 回目上限に達し `PROCESSING` のまま残った依頼を Phase 6 が `SENT` に補完する際は、訂正版ファイルが含まれていれば同じ手順で旧ファイルの解除も行う。
+  - **R2-5（`drive-share.ts`・`send-service.ts`）**：親フォルダ継承等で `anyone` 権限が 2 件以上ある場合、`unpublish` 単体が 45 秒を超え `OUTWARD_RESERVE_MS`（55 秒）の前提に迫りうるため、Phase 6 以降で `unpublish` の残り時間上限や予約時間の根拠を見直す。

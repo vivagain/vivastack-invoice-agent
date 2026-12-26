@@ -1,10 +1,11 @@
 /**
  * @module services/send-service
  * `/internal/tasks/send`（承認が確定した依頼の送信）。排他・再試行・終わらせ方と、宛先の確認、送信前の照合、
- * Gmail 下書きの作成・取得・送信・削除、Drive の公開・解除、`send_logs` への記録、プレビュー更新と完了通知を行う（Phase 5 スライス 5〜10）。
+ * Gmail 下書きの作成・取得・送信・削除、Drive の公開・解除、`send_logs` への記録、プレビュー更新と完了通知、
+ * および訂正版送信後の旧ファイル共有解除を行う（Phase 5 スライス 5〜11）。
  *
  * 動く段階は `CHECKING` → `DRAFTED` → `PUBLISHING` → `SENDING` → `SENT_SAVED` → `SENT`、および `ROLLING_BACK` → `FAILED`／`SEND_UNKNOWN`。
- * 送信成功の保存（`SENT_SAVED`）後は共有を戻さず、プレビュー更新・完了通知・`send_logs` 記録がすべて済んでから `SENT` へ遷移する。
+ * 送信成功の保存（`SENT_SAVED`）後は共有を戻さず、プレビュー更新・完了通知・`send_logs` 記録・訂正版の旧ファイル共有解除が済んでから `SENT` へ遷移する。
  * 顧客マスタ（Sheets の `customers`）は読まず、`approval_requests` に保存した値だけを使う（D15）。
  */
 import type { ApproverPolicy, RecipientPolicy } from '../config/env.ts';
@@ -24,14 +25,20 @@ import {
   isDraftUnconfirmed,
   type MailContent,
   noticeTextOf,
+  OLD_REVOKE_LOG_FAILED_TEXT,
+  OLD_REVOKE_LOOKUP_FAILED_TEXT,
+  oldRevokeDeferredNoticeTextOf,
+  oldRevokeFailedNoticeTextOf,
+  oldRevokeStaleNoticeTextOf,
   previewUpdateOf,
   SENT_RECORD_FAILED_TEXT,
   type Stop,
   sentNoticeTextOf,
   threadNoticeOf
 } from './send-messages.ts';
-import { type ReconcileResult, runClaimedSend, type SendOutcome } from './send-runner.ts';
+import { OUTWARD_RESERVE_MS, type ReconcileResult, runClaimedSend, type SendOutcome } from './send-runner.ts';
 import type { SendFailureReason, SendStore } from './send-store.ts';
+import { createShareRevoker, type ShareRevokeResult } from './share-revoker.ts';
 import type { SlackMessageUpdater, SlackPoster } from './slack-poster.ts';
 
 export type { SendOutcome };
@@ -58,8 +65,8 @@ export type SendServiceOptions = Readonly<{
   driveFileChecker: DriveFileChecker;
   /** Drive の公開と解除（`permissions.list`・`create`・`delete` だけ）。 */
   driveShare: DriveShareClient;
-  /** `send_logs` への記録。 */
-  sendLog: Pick<SendLogWriter, 'record'>;
+  /** `send_logs` への記録および共有状態の更新。 */
+  sendLog: Pick<SendLogWriter, 'record' | 'updateShareStatuses'>;
   slackPoster: Pick<SlackPoster, 'postThreadMessage'> & SlackMessageUpdater;
   /** Gmail の下書き（作成・取得・送信・削除）と差出人のアドレス。 */
   gmail: GmailClient;
@@ -104,6 +111,13 @@ export function createSendService(options: SendServiceOptions): SendService {
     logger,
     clock = () => new Date()
   } = options;
+  const shareRevoker = createShareRevoker({
+    driveShare,
+    fileShareStore: sendStore,
+    sendLog,
+    logger,
+    clock
+  });
 
   /** 中止の理由を決める。上から順に見る（承認者 → 宛先）。どれにも当たらなければ `undefined`。 */
   function failureReasonOf(request: ApprovalRequest): SendFailureReason | undefined {
@@ -246,15 +260,137 @@ export function createSendService(options: SendServiceOptions): SendService {
     }
   }
 
+  /** 訂正版送信後の旧ファイル解除で、次の 1 件を始める前に必要な残り処理時間（{@link OUTWARD_RESERVE_MS} と整合する 55 秒）。 */
+  const OLD_REVOKE_RESERVE_MS = OUTWARD_RESERVE_MS;
+
+  async function postThreadWarning(request: ApprovalRequest, text: string): Promise<void> {
+    await slackPoster
+      .postThreadMessage({
+        channelId: request.channelId,
+        threadTs: request.threadTs,
+        ...threadNoticeOf(request, text)
+      })
+      .catch((noticeError: unknown) => {
+        logger.warn('send.notice_failed', {
+          requestId: request.requestId,
+          outcome: 'error',
+          component: 'send',
+          error: noticeError
+        });
+      });
+  }
+
+  /** 旧ファイル共有解除の結果に応じて、情報ログ・ERROR ログ・スレッド警告（失敗／未処理／競合／台帳更新失敗）を出力する。 */
+  async function reportOldRevokeOutcome(request: ApprovalRequest, result: ShareRevokeResult): Promise<void> {
+    const { requestId } = request;
+    if (result.revokedFiles.length > 0) {
+      logger.info('send.old_revoked', {
+        requestId,
+        fileCount: result.revokedFiles.length,
+        outcome: 'ok',
+        component: 'send'
+      });
+    }
+    if (result.staleAfterUnpublishFiles.length > 0) {
+      logger.error('send.old_revoke_stale', {
+        requestId,
+        fileCount: result.staleAfterUnpublishFiles.length,
+        outcome: 'error',
+        component: 'send'
+      });
+      await postThreadWarning(request, oldRevokeStaleNoticeTextOf(result.staleAfterUnpublishFiles));
+    }
+    const unresolvedCount = result.failedFiles.length + result.deferredFiles.length;
+    if (unresolvedCount > 0) {
+      logger.error('send.old_revoke_failed', {
+        requestId,
+        fileCount: unresolvedCount,
+        outcome: 'error',
+        component: 'send'
+      });
+    }
+    if (result.failedFiles.length > 0) {
+      await postThreadWarning(request, oldRevokeFailedNoticeTextOf(result.failedFiles));
+    }
+    if (result.deferredFiles.length > 0) {
+      await postThreadWarning(request, oldRevokeDeferredNoticeTextOf(result.deferredFiles));
+    }
+    if (!result.logUpdated) {
+      logger.error('send.old_revoke_log_failed', {
+        requestId,
+        fileCount: result.logUpdateFailedCount,
+        outcome: 'error',
+        component: 'sheets'
+      });
+      await postThreadWarning(request, OLD_REVOKE_LOG_FAILED_TEXT);
+    }
+  }
+
+  /**
+   * 訂正版（`sendHistory === 'correction'`）の送信成功後に、同じ請求書キーの旧ファイル（`PUBLIC` または `REVOKE_FAILED`）の共有を解除する。
+   * 自依頼の送信時刻（`send.sentAt`）より前の別依頼ファイルだけを対象とし、今回の依頼に含まれるファイル ID と
+   * 他依頼がロック中または更新済みのファイルは除外する。解除失敗・打ち切り・記録失敗時も依頼自体は `SENT` へ遷移させる（TC-FR-15-03〜05）。
+   */
+  async function revokeOldCorrectionFiles(request: ApprovalRequest, leaseToken: string, deadline: Date): Promise<void> {
+    const correctionKeys = [
+      ...new Set(request.files.filter(file => file.sendHistory === 'correction').map(file => file.invoiceKey))
+    ];
+    if (correctionKeys.length === 0) return;
+
+    const { requestId } = request;
+    const sentAt = request.send?.sentAt ?? null;
+    if (sentAt === null) {
+      logger.error('send.old_revoke_failed', { requestId, outcome: 'error', component: 'firestore' });
+      await postThreadWarning(request, OLD_REVOKE_LOOKUP_FAILED_TEXT);
+      return;
+    }
+
+    let candidates: Awaited<ReturnType<ApprovalStore['findFileStatesByInvoiceKeys']>>;
+    try {
+      candidates = await approvalStore.findFileStatesByInvoiceKeys(correctionKeys);
+    } catch (error) {
+      logger.error('send.old_revoke_failed', { requestId, outcome: 'error', component: 'firestore', error });
+      await postThreadWarning(request, OLD_REVOKE_LOOKUP_FAILED_TEXT);
+      return;
+    }
+
+    const currentFileIds = new Set(request.files.map(file => file.fileId));
+    const sentAtMs = sentAt.toMillis();
+    const targets = candidates.filter(
+      state =>
+        !currentFileIds.has(state.fileId) &&
+        state.lastRequestId !== requestId &&
+        (state.lastSentAt === null || state.lastSentAt.toMillis() < sentAtMs) &&
+        (state.shareStatus === 'PUBLIC' || state.shareStatus === 'REVOKE_FAILED')
+    );
+    if (targets.length === 0) return;
+
+    const canContinue = async (): Promise<boolean> => {
+      try {
+        return await sendStore.hasLease({ requestId, leaseToken, deadline }, OLD_REVOKE_RESERVE_MS);
+      } catch (error) {
+        logger.warn('send.attempt_failed', { requestId, outcome: 'retryable_error', component: 'firestore', error });
+        return false;
+      }
+    };
+
+    const result = await shareRevoker.revokeFiles(targets, {
+      requestId,
+      excludeLockRequestId: requestId,
+      canContinue
+    });
+    await reportOldRevokeOutcome(request, result);
+  }
+
   /**
    * 送信成功保存後（`SENT_SAVED`）の完了処理（順番の 10・11）：
-   * プレビュー更新・完了通知（未済なら）→ `send_logs` 記録（未済なら）→ `status = 'SENT'` 遷移。
+   * プレビュー更新・完了通知（未済なら）→ `send_logs` 記録（未済なら）→ 訂正版の旧ファイル共有解除 → `status = 'SENT'` 遷移。
    * 7 回目の上限でも記録・通知が失敗したら、「送信は完了、記録だけ失敗」と知らせて ERROR を残し 200（`abandoned`、`PROCESSING` のまま）。
    */
   async function concludeSent(
     request: ApprovalRequest,
     leaseToken: string,
-    opts: { logDraftUnconfirmed?: boolean; finalAttempt?: boolean }
+    opts: { logDraftUnconfirmed?: boolean; finalAttempt?: boolean; deadline: Date }
   ): Promise<SendOutcome> {
     const { requestId } = request;
     const draftUnconfirmed = isDraftUnconfirmed(request.send?.draftCreateAttempts ?? 0, request.send?.draftId ?? null);
@@ -269,6 +405,7 @@ export function createSendService(options: SendServiceOptions): SendService {
     const notified = request.notifiedAt === null ? await notifySent(request, draftUnconfirmed) : true;
     const recorded = request.logRecordedAt === null ? await recordSentLog(request) : true;
     if (notified && recorded) {
+      await revokeOldCorrectionFiles(request, leaseToken, opts.deadline);
       try {
         const marked = await sendStore.markSent(requestId, leaseToken);
         if (marked === 'lease_lost') {

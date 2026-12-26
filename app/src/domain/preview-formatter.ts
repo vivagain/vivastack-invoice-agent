@@ -364,7 +364,7 @@ export function buildPreviewMessage(input: PreviewMessageInput): SlackMessagePay
 }
 
 /** 拒否・承認した後のプレビューの要約に出すファイル名の上限（これを超える分は「…他 N 件」とする）。 */
-const MAX_SUMMARY_FILES = 30;
+export const MAX_SUMMARY_FILES = 30;
 
 /** {@link buildRejectedMessage}・{@link buildApprovedMessage} の入力。値はどれも `approval_requests` の文書から取る。 */
 export type DecisionSummaryInput = Readonly<{

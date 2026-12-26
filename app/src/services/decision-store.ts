@@ -23,7 +23,13 @@ const APPROVAL_REQUESTS_COLLECTION = 'approval_requests';
 const MAX_PROBLEMS = 20;
 
 /** ロックの持ち主の依頼がこの状態なら、終わっているので、ロックを引き継いでよい。`PENDING`・`POSTING`・`PROCESSING` は引き継がない。 */
-const FINISHED_STATUSES: ReadonlySet<string> = new Set(['SENT', 'REJECTED', 'FAILED', 'EXPIRED', 'SEND_UNKNOWN']);
+export const FINISHED_STATUSES: ReadonlySet<string> = new Set([
+  'SENT',
+  'REJECTED',
+  'FAILED',
+  'EXPIRED',
+  'SEND_UNKNOWN'
+]);
 
 /** {@link DecisionStore.confirmRejection} の引数。 */
 export type ConfirmRejectionParams = Readonly<{

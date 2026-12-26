@@ -8,6 +8,7 @@ import {
   buildSentMessage,
   buildThreadNotice,
   bulletOf,
+  MAX_SUMMARY_FILES,
   type SlackMessagePayload
 } from '../domain/preview-formatter.ts';
 import type { EventName } from '../utils/logger.ts';
@@ -123,6 +124,26 @@ const SENT_NOTICE_TEXT = '請求書を送信しました。';
 export const SENT_RECORD_FAILED_TEXT =
   '請求書の送信は完了しましたが、記録または表示の更新に失敗しました。管理者が確認して補います。';
 
+/** 訂正版の送信後に、旧ファイルの共有解除に失敗したときにスレッドへ出す重大な警告。 */
+const OLD_REVOKE_FAILED_TEXT =
+  '🚨 重大な警告: 訂正版を送信したため旧ファイルの共有を解除しようとしましたが、一部のファイルの共有解除に失敗しました（REVOKE_FAILED）。次の日次バッチで再試行しますが、必要に応じて Drive で該当ファイルの共有設定を手動で解除してください。';
+
+/** 訂正版の送信後に、処理時間の都合で旧ファイルの共有解除を未処理のまま打ち切ったときにスレッドへ出す重大な警告。 */
+const OLD_REVOKE_DEFERRED_TEXT =
+  '🚨 重大な警告: 訂正版を送信したため旧ファイルの共有を解除しようとしましたが、処理時間の都合により一部の旧ファイルの共有解除を未処理のまま終了しました（共有は残っています）。次の日次バッチで解除されますが、必要に応じて Drive で該当ファイルの共有設定を手動で確認・解除してください。';
+
+/** 旧ファイルの共有解除中に後続送信が完了し、新しい送信の共有リンクを誤解除したおそれがあるときにスレッドへ出す重大な警告。 */
+const OLD_REVOKE_STALE_TEXT =
+  '🚨 重大な警告: 旧ファイルの共有解除中に別の送信が完了したため、新しい送信の共有リンクを誤って解除した可能性があります。Drive で該当ファイルの共有設定を手動で確認してください。';
+
+/** 訂正版の送信後に、旧ファイルの共有状態の検索自体に失敗したときにスレッドへ出す重大な警告。 */
+export const OLD_REVOKE_LOOKUP_FAILED_TEXT =
+  '🚨 重大な警告: 訂正版の送信は完了しましたが、旧ファイルの共有状態の確認に失敗したため、旧ファイルの共有が残っている可能性があります。日次バッチで解消できない場合があるため、Drive で旧ファイルの共有設定を手動で確認・解除してください。';
+
+/** 訂正版の送信後に旧ファイルの共有状態は更新できたが、`send_logs` の更新に失敗したときのスレッド警告。 */
+export const OLD_REVOKE_LOG_FAILED_TEXT =
+  '🚨 警告: 訂正版の送信後に旧ファイルの共有状態は更新しましたが、送信台帳（send_logs）の共有状態の更新に失敗しました。次の日次バッチまたは手動で送信台帳を確認してください。';
+
 /** 下書きを消せずに終えたときに、知らせに足す文（人が片付ける）。 */
 const DRAFT_LEFT_TEXT =
   '送信元の Gmail の下書きに、送られていない下書きが残っています（削除できませんでした）。人が削除してください。';
@@ -174,6 +195,39 @@ export const isDraftUnconfirmed = (createAttempts: number, draftId: string | nul
  */
 export const sentNoticeTextOf = (draftUnconfirmed: boolean): string =>
   draftUnconfirmed ? `${SENT_NOTICE_TEXT}\n${DRAFT_UNCONFIRMED_TEXT}` : SENT_NOTICE_TEXT;
+
+const summarizeFileListNotice = (header: string, files: readonly { fileName: string }[]): string => {
+  const shown = files.slice(0, MAX_SUMMARY_FILES).map(file => bulletOf(file.fileName));
+  const omitted = files.length - shown.length;
+  return [header, ...shown, ...(omitted > 0 ? [`…他 ${omitted} 件`] : [])].join('\n');
+};
+
+/**
+ * 訂正版の送信後に旧ファイルの共有解除へ失敗したファイル一覧（ファイル名のみ、{@link MAX_SUMMARY_FILES} 件まで）を含むスレッド警告本文を組み立てる。
+ *
+ * @param failedFiles - 共有解除に失敗した旧ファイル一覧（`REVOKE_FAILED` 対象）。
+ * @returns Slack スレッドに投稿する警告本文。
+ */
+export const oldRevokeFailedNoticeTextOf = (failedFiles: readonly { fileName: string }[]): string =>
+  summarizeFileListNotice(OLD_REVOKE_FAILED_TEXT, failedFiles);
+
+/**
+ * 訂正版の送信後に未処理（`PUBLIC` のまま）で残した旧ファイル一覧（ファイル名のみ、{@link MAX_SUMMARY_FILES} 件まで）を含むスレッド警告本文を組み立てる。
+ *
+ * @param deferredFiles - 処理時間の都合で未処理のまま残した旧ファイル一覧。
+ * @returns Slack スレッドに投稿する警告本文。
+ */
+export const oldRevokeDeferredNoticeTextOf = (deferredFiles: readonly { fileName: string }[]): string =>
+  summarizeFileListNotice(OLD_REVOKE_DEFERRED_TEXT, deferredFiles);
+
+/**
+ * 旧ファイルの共有解除中に競合（`stale`）が発生し、Drive の共有設定確認を促すスレッド警告本文（ファイル名のみ、{@link MAX_SUMMARY_FILES} 件まで）を組み立てる。
+ *
+ * @param staleFiles - `unpublish` 後に `file_states` が競合（`stale`）となったファイル一覧。
+ * @returns Slack スレッドに投稿する警告本文。
+ */
+export const oldRevokeStaleNoticeTextOf = (staleFiles: readonly { fileName: string }[]): string =>
+  summarizeFileListNotice(OLD_REVOKE_STALE_TEXT, staleFiles);
 
 /**
  * 終わりの知らせの全文を組み立てる。照合で違いのあったファイル、および共有解除に失敗したファイルは、名前を 1 行ずつ添える（プレビューのときの名前）。

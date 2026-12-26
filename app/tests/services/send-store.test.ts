@@ -4,9 +4,9 @@
  * `patchSend`、外に影響する操作の直前の確認 `hasLease`、`SEND_UNKNOWN` で終えること。書き換えるとき、ほかの項目を消さないことも確かめる。
  */
 import { Timestamp } from '@google-cloud/firestore';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { FileStateSchemaError } from '../../src/services/firestore.ts';
-import { createSendStore, type LeaseGuard } from '../../src/services/send-store.ts';
+import { createFileShareStore, createSendStore, type LeaseGuard } from '../../src/services/send-store.ts';
 import { processingRequest, REQUEST_ID, sendState } from '../approval-request-fixture.ts';
 import { createFakeFirestore, type StoredDoc } from '../fake-firestore.ts';
 import { initialLocks, lockOf, NOW, PATH, STARTED } from './send-flow-setup.ts';
@@ -839,6 +839,247 @@ describe('Slice 10: SENDING, saveSent, markSent, and SEND_UNKNOWN file_states', 
         status: 'SEND_UNKNOWN',
         deadline: guard().deadline
       })
+    ).rejects.toThrow(FileStateSchemaError);
+  });
+});
+
+describe('createFileShareStore / updateFileShareStatus (Task 17 / Phase 6)', () => {
+  const existingPublic = (patch: StoredDoc = {}): StoredDoc => ({
+    fileId: 'old-file-1',
+    fileName: 'VS26-1031-01_CLS.pdf',
+    invoiceKey: '26-1031-1_cls',
+    lastSentAt: Timestamp.fromDate(STARTED),
+    lastSendStatus: 'SENT',
+    lastSentSha256: 'b'.repeat(64),
+    shareStatus: 'PUBLIC',
+    shareExpiresAt: '2026-11-14',
+    revokedAt: null,
+    lastRequestId: 'EvOld01',
+    ...patch
+  });
+
+  test('marks PUBLIC and REVOKE_FAILED as REVOKED with revokedAt while preserving send history', async () => {
+    const fake = createFakeFirestore({
+      'file_states/old-file-1': existingPublic(),
+      'file_states/old-file-2': existingPublic({ fileId: 'old-file-2', shareStatus: 'REVOKE_FAILED' })
+    });
+    const shareStore = createFileShareStore(fake.db, () => NOW);
+    const sendStore = createSendStore(fake.db, () => NOW);
+
+    expect(
+      await shareStore.updateFileShareStatus({ fileId: 'old-file-1', shareStatus: 'REVOKED', revokedAt: NOW })
+    ).toBe('updated');
+    expect(
+      await sendStore.updateFileShareStatus({ fileId: 'old-file-2', shareStatus: 'REVOKED', revokedAt: NOW })
+    ).toBe('updated');
+
+    expect(fake.docs.get('file_states/old-file-1')).toEqual(
+      existingPublic({ shareStatus: 'REVOKED', revokedAt: Timestamp.fromDate(NOW) })
+    );
+    expect(fake.docs.get('file_states/old-file-2')).toEqual(
+      existingPublic({ fileId: 'old-file-2', shareStatus: 'REVOKED', revokedAt: Timestamp.fromDate(NOW) })
+    );
+  });
+
+  test('marks PUBLIC as REVOKE_FAILED while preserving send history and revokedAt', async () => {
+    const fake = createFakeFirestore({
+      'file_states/old-file-1': existingPublic()
+    });
+    const shareStore = createFileShareStore(fake.db, () => NOW);
+
+    expect(await shareStore.updateFileShareStatus({ fileId: 'old-file-1', shareStatus: 'REVOKE_FAILED' })).toBe(
+      'updated'
+    );
+    expect(fake.docs.get('file_states/old-file-1')).toEqual(existingPublic({ shareStatus: 'REVOKE_FAILED' }));
+  });
+
+  test('is idempotent when already REVOKED and does not downgrade REVOKED to REVOKE_FAILED', async () => {
+    const earlier = Timestamp.fromDate(STARTED);
+    const fake = createFakeFirestore({
+      'file_states/old-file-1': existingPublic({ shareStatus: 'REVOKED', revokedAt: earlier })
+    });
+    const shareStore = createFileShareStore(fake.db, () => NOW);
+
+    expect(
+      await shareStore.updateFileShareStatus({ fileId: 'old-file-1', shareStatus: 'REVOKED', revokedAt: NOW })
+    ).toBe('already_revoked');
+    expect(await shareStore.updateFileShareStatus({ fileId: 'old-file-1', shareStatus: 'REVOKE_FAILED' })).toBe(
+      'already_revoked'
+    );
+    expect(fake.docs.get('file_states/old-file-1')).toMatchObject({
+      shareStatus: 'REVOKED',
+      revokedAt: earlier
+    });
+  });
+
+  test('returns missing when document does not exist, and throws FileStateSchemaError on invalid ID or mismatched/corrupt doc', async () => {
+    const fake = createFakeFirestore({
+      'file_states/old-file-1': existingPublic({ fileId: 'different-id' }),
+      'file_states/bad-schema': { fileId: 'bad-schema', invoiceKey: 'invalid-key' }
+    });
+    const shareStore = createFileShareStore(fake.db, () => NOW);
+
+    expect(
+      await shareStore.updateFileShareStatus({ fileId: 'not-found-1', shareStatus: 'REVOKED', revokedAt: NOW })
+    ).toBe('missing');
+    await expect(
+      shareStore.updateFileShareStatus({ fileId: '../bad', shareStatus: 'REVOKED', revokedAt: NOW })
+    ).rejects.toThrow(FileStateSchemaError);
+    await expect(
+      shareStore.updateFileShareStatus({ fileId: 'old-file-1', shareStatus: 'REVOKED', revokedAt: NOW })
+    ).rejects.toThrow(FileStateSchemaError);
+    await expect(
+      shareStore.updateFileShareStatus({ fileId: 'bad-schema', shareStatus: 'REVOKE_FAILED' })
+    ).rejects.toThrow(FileStateSchemaError);
+  });
+
+  test('skips update and returns not_public for PRIVATE, and avoids tx.set when REVOKE_FAILED -> REVOKE_FAILED', async () => {
+    const fake = createFakeFirestore({
+      'file_states/priv-1': existingPublic({ fileId: 'priv-1', shareStatus: 'PRIVATE' }),
+      'file_states/failed-1': existingPublic({ fileId: 'failed-1', shareStatus: 'REVOKE_FAILED' })
+    });
+    const setSpy = vi.fn();
+    const originalCollection = fake.db.collection.bind(fake.db);
+    const wrappedDb = {
+      ...fake.db,
+      runTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fake.db.runTransaction(async tx => {
+          const wrappedTx = new Proxy(tx as object, {
+            get(target, prop) {
+              if (prop === 'set') {
+                return (...args: unknown[]) => {
+                  setSpy(...args);
+                  return (target as { set: (...a: unknown[]) => unknown }).set(...args);
+                };
+              }
+              return Reflect.get(target, prop);
+            }
+          });
+          return fn(wrappedTx as never);
+        }),
+      collection: originalCollection
+    } as typeof fake.db;
+    const shareStore = createFileShareStore(wrappedDb, () => NOW);
+
+    expect(await shareStore.updateFileShareStatus({ fileId: 'priv-1', shareStatus: 'REVOKED', revokedAt: NOW })).toBe(
+      'not_public'
+    );
+    expect(fake.docs.get('file_states/priv-1')).toMatchObject({ shareStatus: 'PRIVATE', revokedAt: null });
+
+    expect(await shareStore.updateFileShareStatus({ fileId: 'failed-1', shareStatus: 'REVOKE_FAILED' })).toBe(
+      'already_revoke_failed'
+    );
+    expect(setSpy).not.toHaveBeenCalled();
+  });
+
+  test('returns stale without writing when expected lastRequestId or lastSentAtMillis does not match', async () => {
+    const fake = createFakeFirestore({
+      'file_states/old-file-1': existingPublic({ lastRequestId: 'EvNew01', lastSentAt: Timestamp.fromDate(NOW) })
+    });
+    const shareStore = createFileShareStore(fake.db, () => NOW);
+
+    expect(
+      await shareStore.updateFileShareStatus({
+        fileId: 'old-file-1',
+        shareStatus: 'REVOKED',
+        revokedAt: NOW,
+        expected: { lastRequestId: 'EvOld01', lastSentAtMillis: STARTED.getTime() }
+      })
+    ).toBe('stale');
+    expect(fake.docs.get('file_states/old-file-1')).toMatchObject({
+      shareStatus: 'PUBLIC',
+      lastRequestId: 'EvNew01'
+    });
+
+    expect(
+      await shareStore.updateFileShareStatus({
+        fileId: 'old-file-1',
+        shareStatus: 'REVOKED',
+        revokedAt: NOW,
+        expected: { lastRequestId: 'EvNew01', lastSentAtMillis: STARTED.getTime() }
+      })
+    ).toBe('stale');
+
+    expect(
+      await shareStore.updateFileShareStatus({
+        fileId: 'old-file-1',
+        shareStatus: 'REVOKED',
+        revokedAt: NOW,
+        expected: { lastRequestId: 'EvNew01', lastSentAtMillis: NOW.getTime() }
+      })
+    ).toBe('updated');
+  });
+
+  test('canRevokeFile verifies file_states existence/shareStatus/expected and invoice_locks in one transaction', async () => {
+    const expected = { lastRequestId: 'EvOld01', lastSentAtMillis: STARTED.getTime() };
+    const target = { fileId: 'old-file-1', invoiceKey: '26-1031-1_cls', expected };
+    const req = (requestId: string, status: string): StoredDoc => ({
+      ...processingRequest({ requestId, eventId: requestId }),
+      status
+    });
+    const fake = createFakeFirestore({
+      'file_states/old-file-1': existingPublic(),
+      'file_states/old-revoke-failed': existingPublic({ fileId: 'old-revoke-failed', shareStatus: 'REVOKE_FAILED' }),
+      'file_states/old-revoked': existingPublic({ fileId: 'old-revoked', shareStatus: 'REVOKED' }),
+      'file_states/old-private': existingPublic({ fileId: 'old-private', shareStatus: 'PRIVATE' }),
+      'file_states/old-bad-id': existingPublic({ fileId: 'other-id' }),
+      'approval_requests/EvActive': req('EvActive', 'PROCESSING'),
+      'approval_requests/EvPending': req('EvPending', 'PENDING'),
+      'approval_requests/EvSent': req('EvSent', 'SENT'),
+      'approval_requests/EvUnknown': req('EvUnknown', 'SEND_UNKNOWN'),
+      'invoice_locks/key_26-1031-1_cls': { requestId: 'EvActive', lockedAt: Timestamp.fromDate(NOW) }
+    });
+    const shareStore = createFileShareStore(fake.db, () => NOW);
+    const sendStore = createSendStore(fake.db, () => NOW);
+
+    // 進行中ロックは false、excludeRequestId 一致時は true
+    expect(await shareStore.canRevokeFile(target)).toBe(false);
+    expect(await shareStore.canRevokeFile({ ...target, excludeRequestId: 'EvActive' })).toBe(true);
+
+    // 送信済み・完了ステータスの依頼のロックは許可する（REVOKE_FAILED も対象）
+    fake.docs.set('invoice_locks/key_26-1031-1_cls', { requestId: 'EvSent', lockedAt: Timestamp.fromDate(NOW) });
+    expect(await shareStore.canRevokeFile(target)).toBe(true);
+    expect(await sendStore.canRevokeFile({ fileId: 'old-revoke-failed', invoiceKey: '26-1031-1_cls', expected })).toBe(
+      true
+    );
+    fake.docs.set('invoice_locks/key_26-1031-1_cls', { requestId: 'EvUnknown', lockedAt: Timestamp.fromDate(NOW) });
+    expect(await shareStore.canRevokeFile(target)).toBe(true);
+
+    // file_<fileId> ロックが PENDING 依頼に保持されていれば false
+    fake.docs.delete('invoice_locks/key_26-1031-1_cls');
+    fake.docs.set('invoice_locks/file_old-file-1', { requestId: 'EvPending', lockedAt: Timestamp.fromDate(NOW) });
+    expect(await shareStore.canRevokeFile(target)).toBe(false);
+
+    // 持ち主が読めない / 破損ロックは安全側で false
+    fake.docs.set('invoice_locks/file_old-file-1', { requestId: 'EvMissing', lockedAt: Timestamp.fromDate(NOW) });
+    expect(await shareStore.canRevokeFile(target)).toBe(false);
+    fake.docs.set('invoice_locks/file_old-file-1', { lockedAt: Timestamp.fromDate(NOW) });
+    expect(await shareStore.canRevokeFile(target)).toBe(false);
+
+    // ロックなしでも file_states 不在・非公開・REVOKED・expected 不一致は false
+    fake.docs.delete('invoice_locks/file_old-file-1');
+    expect(await shareStore.canRevokeFile({ ...target, fileId: 'missing-file-1' })).toBe(false);
+    expect(await shareStore.canRevokeFile({ ...target, fileId: 'old-revoked' })).toBe(false);
+    expect(await shareStore.canRevokeFile({ ...target, fileId: 'old-private' })).toBe(false);
+    expect(await shareStore.canRevokeFile({ ...target, expected: { ...expected, lastRequestId: 'EvOther' } })).toBe(
+      false
+    );
+    expect(
+      await shareStore.canRevokeFile({ ...target, expected: { ...expected, lastSentAtMillis: NOW.getTime() } })
+    ).toBe(false);
+
+    // すべて満たせば true
+    expect(await shareStore.canRevokeFile(target)).toBe(true);
+
+    // 不正 ID / invoiceKey / スキーマ違反文書は FileStateSchemaError
+    await expect(shareStore.canRevokeFile({ fileId: '../bad', invoiceKey: '26-1031-1_cls', expected })).rejects.toThrow(
+      FileStateSchemaError
+    );
+    await expect(shareStore.canRevokeFile({ fileId: 'old-file-1', invoiceKey: '../bad', expected })).rejects.toThrow(
+      FileStateSchemaError
+    );
+    await expect(
+      shareStore.canRevokeFile({ fileId: 'old-bad-id', invoiceKey: '26-1031-1_cls', expected })
     ).rejects.toThrow(FileStateSchemaError);
   });
 });

@@ -603,7 +603,8 @@ describe('SENT_SAVED recovery, TC-FR-09-01, TC-FR-09-05, 45m, and 7th attempt ex
           append: async ({ requestBody }) => {
             rows.push(...requestBody.values);
             return {};
-          }
+          },
+          batchUpdate: async () => ({})
         }
       }
     };
