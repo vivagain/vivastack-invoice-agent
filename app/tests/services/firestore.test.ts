@@ -496,7 +496,16 @@ describe('createApprovalStore (file_states / approval_requests)', () => {
       const noStart = ApprovalRequestSchema.safeParse({ ...without, send: { ...state, startedAt: null } });
 
       expect(missing.success && missing.data.send).toBeNull();
-      expect(given.success && given.data.send).toEqual({ ...state, failureReason: null, changedFileIds: [] });
+      expect(given.success && given.data.send).toEqual({
+        ...state,
+        failureReason: null,
+        changedFileIds: [],
+        shareExpiresAt: null,
+        draftId: null,
+        draftCreateAttempts: 0,
+        draftDeleteAttemptedAt: null,
+        draftDeletedAt: null
+      });
       expect([phase.success, counter.success, noStart.success]).toEqual([false, false, false]);
     });
 

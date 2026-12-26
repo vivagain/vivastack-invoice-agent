@@ -102,7 +102,8 @@ export type PreviewMessageInput = Readonly<{
   files: readonly FilePreviewState[];
   previewEstimatedExpiresAt: string;
   shareTtlDays: number;
-  mailSignature: string | undefined;
+  /** 署名（設定で必須。送信するメールと同じもの）。 */
+  mailSignature: string;
 }>;
 
 /** プレビュー用メール件名・本文。 */
@@ -229,7 +230,7 @@ export function buildEmailPreview(
     targetMonth: input.targetMonth,
     files: input.files.map(f => ({ fileName: f.fileName, url: null, isCorrection: f.sendHistory === 'correction' })),
     expiresAt: input.previewEstimatedExpiresAt,
-    signature: input.mailSignature?.trim() ? input.mailSignature.trim() : '（署名は送信時に環境設定から挿入）'
+    signature: input.mailSignature.trim()
   });
 }
 

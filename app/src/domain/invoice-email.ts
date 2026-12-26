@@ -27,6 +27,9 @@ export const jpDate = (ymd: string): string => {
   return `${Number(y)}年${Number(m)}月${Number(d)}日`;
 };
 
+/** 1 行に出す値の改行・タブ類（U+0085・U+2028・U+2029 を含む）を空白にする。本文に偽の行を作らせない（プレビューと送信で同じ文面にするため、ここで行う）。 */
+const toSingleLine = (value: string): string => value.replace(/[\r\n\t\v\f\u0085\u2028\u2029]/g, ' ');
+
 /** メールに載せる 1 ファイル。`url` が `null` のときは「（承認・公開後に発行）」と書く。`isCorrection` のファイルだけ、名前の後ろに「（訂正版）」を付ける。 */
 export type InvoiceEmailFile = Readonly<{ fileName: string; url: string | null; isCorrection: boolean }>;
 
@@ -56,14 +59,17 @@ export type InvoiceEmail = Readonly<{ subject: string; body: string }>;
 export function buildInvoiceEmail(input: InvoiceEmailInput): InvoiceEmail {
   const isCorrection = input.files.some(file => file.isCorrection);
   const subject = `${input.appEnv === 'dev' ? '[DEV] ' : ''}${isCorrection ? '【訂正版】' : ''}請求書送付・VivaStack（${input.targetMonth.replace('-', '')}）`;
-  const contact = input.customer.contactName.trim() ? `${input.customer.contactName.trim()} 様` : 'ご担当者様';
+  const contactName = toSingleLine(input.customer.contactName).trim();
+  const contact = contactName ? `${contactName} 様` : 'ご担当者様';
   const lead = isCorrection
     ? `先にお送りした${jpYm(input.targetMonth)}分の請求書に訂正がございましたので、訂正版をお送りいたします。\nお手数ですが、差し替えをお願いいたします。`
     : `${jpYm(input.targetMonth)}分の請求書をご案内いたします。`;
   const files = input.files
-    .map(f => `・${f.fileName}${f.isCorrection ? '（訂正版）' : ''}\n  ${f.url ?? '（承認・公開後に発行）'}`)
+    .map(
+      f => `・${toSingleLine(f.fileName)}${f.isCorrection ? '（訂正版）' : ''}\n  ${f.url ?? '（承認・公開後に発行）'}`
+    )
     .join('\n');
-  const body = `${input.customer.companyName}
+  const body = `${toSingleLine(input.customer.companyName)}
 ${contact}
 
 いつもお世話になっております。
@@ -83,15 +89,54 @@ ${input.signature}`;
   return { subject, body };
 }
 
+/** 組み立てを断った（送れる形でない）ことを表すエラー。値は含めない。 */
+export class IncompleteEmailError extends Error {
+  constructor(reason: 'url' | 'signature' | 'files') {
+    super(`The invoice mail is incomplete: ${reason}`);
+    this.name = 'IncompleteEmailError';
+  }
+}
+
 /**
- * 送信先の宛先（To と CC）を、小文字にそろえ、重複を除いた 1 つの配列にする。許可リストの検査と、メールの組み立ての両方がこの配列を使う
- * （検査した宛先と、送る宛先が食い違わないため）。
+ * 実際に送るメールの件名・本文を組み立てる。{@link buildInvoiceEmail} はプレビューのために URL がないファイルを受け取れる（「（承認・公開後に発行）」と書く）ので、
+ * そのまま取引先に送ってしまわないよう、全ファイルの URL と署名がそろっているときだけ作る。
+ *
+ * @param input - {@link buildInvoiceEmail} と同じ入力。
+ * @returns 件名と本文。
+ * @throws {IncompleteEmailError} ファイルがない、URL が欠けている（空を含む）、署名が空白だけのとき。
+ */
+export function buildSendableEmail(input: InvoiceEmailInput): InvoiceEmail {
+  if (input.files.length === 0) throw new IncompleteEmailError('files');
+  if (input.files.some(file => !file.url)) throw new IncompleteEmailError('url');
+  if (!input.signature.trim()) throw new IncompleteEmailError('signature');
+  return buildInvoiceEmail(input);
+}
+
+/** 送信先。許可リストの検査と、メールの `To`・`Cc` のヘッダは、この 1 つの値から作る（検査した宛先と送る宛先が食い違わないため）。 */
+export type Recipients = Readonly<{ to: readonly string[]; cc: readonly string[] }>;
+
+const normalize = (emails: readonly string[]): string[] => [
+  ...new Set(emails.map(email => email.trim().toLowerCase()))
+];
+
+/**
+ * 送信先の To と CC を、小文字にそろえ、空白を除き、重複を除く。To と CC の両方にある宛先は To だけに残す。
+ * To が空になるときは、空のまま返す（CC だけでは宛先にならない。呼び出し側が中止する）。
  *
  * @param customer - `approval_requests` に保存した、To と CC。
- * @returns 小文字・重複なしの宛先（To の順、CC の順）。
+ * @returns 正規化した {@link Recipients}（それぞれ、元の順）。
  */
 export function collectRecipients(
   customer: Readonly<{ toEmails: readonly string[]; ccEmails: readonly string[] }>
-): string[] {
-  return [...new Set([...customer.toEmails, ...customer.ccEmails].map(email => email.trim().toLowerCase()))];
+): Recipients {
+  const to = normalize(customer.toEmails);
+  return { to, cc: normalize(customer.ccEmails).filter(email => !to.includes(email)) };
 }
+
+/**
+ * 許可リストの検査に使う、To に続けて CC を並べた配列。
+ *
+ * @param recipients - {@link collectRecipients} の結果。
+ * @returns To、CC の順の宛先。
+ */
+export const allRecipients = (recipients: Recipients): string[] => [...recipients.to, ...recipients.cc];

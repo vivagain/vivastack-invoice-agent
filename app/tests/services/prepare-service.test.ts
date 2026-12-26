@@ -121,6 +121,7 @@ function createDeps(overrides?: {
     approvalStore,
     appEnv: 'dev',
     shareTtlDays: 30,
+    mailSignature: 'Test Org',
     invoiceFilePrefixes: ['VS', 'VG'],
     logger,
     clock: () => NOW

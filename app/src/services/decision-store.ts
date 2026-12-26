@@ -201,7 +201,12 @@ export function createDecisionStore(
           attempts: 0,
           startedAt: now,
           failureReason: null,
-          changedFileIds: []
+          changedFileIds: [],
+          shareExpiresAt: null,
+          draftId: null,
+          draftCreateAttempts: 0,
+          draftDeleteAttemptedAt: null,
+          draftDeletedAt: null
         },
         updatedAt: now
       });

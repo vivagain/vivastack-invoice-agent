@@ -98,8 +98,16 @@ describe('the history is read again before Drive (TC-FR-08-10)', () => {
 
   test('passes when the last send is still the one the preview saw', async () => {
     const files = [
-      { ...approvalFile('VS26-1031-01_CLS.pdf'), lastRequestId: 'EvOther01' },
-      { ...approvalFile('VS26-1031-02_CLS.pdf'), lastRequestId: 'EvOther01' }
+      {
+        ...approvalFile('VS26-1031-01_CLS.pdf'),
+        webViewLink: 'https://drive.google.com/file/d/a/view',
+        lastRequestId: 'EvOther01'
+      },
+      {
+        ...approvalFile('VS26-1031-02_CLS.pdf'),
+        webViewLink: 'https://drive.google.com/file/d/b/view',
+        lastRequestId: 'EvOther01'
+      }
     ];
     const s = setup(processingRequest({ files }), { extraDocs: { 'file_states/file-old': sentHistory() } });
 
@@ -227,13 +235,13 @@ describe('the files in Drive are checked again (TC-FR-08-07・09)', () => {
       vi.useRealTimers();
     });
 
-    /** 照合が終わらないまま、全体の上限（200 秒）を過ぎるまで時間を進める。上限の直前までは、結果が出ないことも確かめる。 */
+    /** 照合が終わらないまま、全体の上限（180 秒）を過ぎるまで時間を進める。上限の直前までは、結果が出ないことも確かめる。 */
     async function runUntilLimit(s: ReturnType<typeof setup>) {
       vi.useFakeTimers({ now: NOW });
       const settled = vi.fn();
       const result = s.service.handleSend(REQUEST_ID);
       void result.then(settled);
-      await vi.advanceTimersByTimeAsync(199_999);
+      await vi.advanceTimersByTimeAsync(179_999);
       expect(s.checkFiles).toHaveBeenCalledOnce();
       expect(settled).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
@@ -267,7 +275,7 @@ describe('the files in Drive are checked again (TC-FR-08-07・09)', () => {
       expect(s.docs.get(PATH)).toMatchObject({
         status: 'FAILED',
         send: { failureReason: 'retries_exhausted', leaseToken: null },
-        notifiedAt: Timestamp.fromMillis(NOW.getTime() + 200_000)
+        notifiedAt: Timestamp.fromMillis(NOW.getTime() + 180_000)
       });
       expect(s.lockIds()).toEqual([]);
       expect(s.postThreadMessage).toHaveBeenCalledOnce();
@@ -402,7 +410,7 @@ describe('the record in send_logs and the notice are independent of each other (
   test('refuses to save logRecordedAt on a request that has not failed', async () => {
     const s = setup();
 
-    await expect(s.realStore.markLogRecorded(REQUEST_ID)).rejects.toThrow('not failed');
+    await expect(s.realStore.markLogRecorded(REQUEST_ID)).rejects.toThrow('has not ended');
   });
 
   test('keeps the first logRecordedAt when it is saved again', async () => {

@@ -40,8 +40,8 @@ export const SEND_LOG_HEADERS = [
 
 type Header = (typeof SEND_LOG_HEADERS)[number];
 
-/** 記録する結果。`note` は固定の理由（`send.failureReason`）。拒否では空。 */
-export type SendLogEntry = Readonly<{ status: 'REJECTED' | 'FAILED'; note: string }>;
+/** 記録する結果。`note` は固定の理由（`send.failureReason`）。拒否では空。`SEND_UNKNOWN` は、送られたかが分からない（共有の列はスライス 10 が広げる）。 */
+export type SendLogEntry = Readonly<{ status: 'REJECTED' | 'FAILED' | 'SEND_UNKNOWN'; note: string }>;
 
 const TAB = 'send_logs!';
 const TIMEOUT_MESSAGE = 'Google Sheets request timeout';

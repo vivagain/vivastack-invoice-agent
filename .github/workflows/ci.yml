@@ -55,6 +55,11 @@ jobs:
         env:
           TASKS_INVOKER_SA_EMAIL: vivastack-invoice-dev-tasks@vivastack-invoice-dev-000001.iam.gserviceaccount.com
           TASKS_INTAKE_SA_EMAIL: vivastack-invoice-dev-intake@vivastack-invoice-dev-000001.iam.gserviceaccount.com
+          # ダミーの値（本物の認証情報ではない）。JSON なので、`--env` にはシェルの引用を使わず、変数の名前だけを渡す
+          GMAIL_CREDENTIALS: >-
+            {"client_id":"dummy-client-id","client_secret":"dummy-client-secret",
+            "refresh_token":"dummy-refresh-token"}
+          MAIL_SIGNATURE: Dummy signature
         run: |
           docker run --detach --name app --publish 8080:8080 \
             --env APP_ENV=dev --env APPROVER_USER_IDS=U0000001 \
@@ -67,6 +72,7 @@ jobs:
             --env SLACK_BOT_TOKEN=xoxb-dummy \
             --env GEMINI_API_KEY=dummy-gemini-key-0001 --env DRIVE_INVOICE_FOLDER_ID=dummy-folder-id \
             --env SPREADSHEET_ID=dummy-spreadsheet-id \
+            --env GMAIL_CREDENTIALS --env MAIL_SIGNATURE \
             vivastack-invoice-app:ci
           body=$(curl --fail --silent --show-error --retry 10 --retry-delay 1 --retry-all-errors \
             http://127.0.0.1:8080/health) || { docker logs app; exit 1; }

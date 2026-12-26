@@ -26,7 +26,7 @@ describe('the send task for an approved request (only the skeleton: nothing is s
     expect(s.docs.get(PATH)).toMatchObject({
       status: 'FAILED',
       notifiedAt: Timestamp.fromDate(NOW),
-      send: { phase: 'CHECKING', attempts: 1, leaseToken: null, leaseUntil: null, failureReason: 'send_not_ready' }
+      send: { phase: 'ROLLING_BACK', attempts: 1, leaseToken: null, leaseUntil: null, failureReason: 'send_not_ready' }
     });
     expect(s.lockIds()).toEqual([]);
     expect(s.postThreadMessage).toHaveBeenCalledExactlyOnceWith(
@@ -330,8 +330,15 @@ describe('a transient failure and the limit of 4 runs', () => {
     expect(s.postThreadMessage).not.toHaveBeenCalled();
   });
 
+  /** 宛先が許可リストになく、`CHECKING` の段階で `FAILED` を保存しようとする依頼（下書きができる前の失敗）。 */
+  const notAllowed = (attempts: number) =>
+    processingRequest({
+      customer: { ...processingRequest().customer, toEmails: ['stranger@example.com'] },
+      send: sendState({ attempts })
+    });
+
   test('fails the request on run 4, when the transient failure continues, with an ERROR', async () => {
-    const s = setup(processingRequest({ send: sendState({ attempts: 3 }) }), { wrap: failing(1) });
+    const s = setup(notAllowed(3), { wrap: failing(1) });
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('failed');
 
@@ -347,7 +354,7 @@ describe('a transient failure and the limit of 4 runs', () => {
   });
 
   test('asks for a retry when even FAILED cannot be saved on run 4, and releases the lease', async () => {
-    const s = setup(processingRequest({ send: sendState({ attempts: 3 }) }), { wrap: failing(2) });
+    const s = setup(notAllowed(3), { wrap: failing(2) });
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('retryable_error');
 
@@ -454,7 +461,7 @@ describe('after FAILED is saved, a failure to tell (the retry only posts and sav
   test('refuses to save notifiedAt on a request that has not failed', async () => {
     const s = setup();
 
-    await expect(s.realStore.markNotified(REQUEST_ID)).rejects.toThrow('not failed');
+    await expect(s.realStore.markNotified(REQUEST_ID)).rejects.toThrow('has not ended');
   });
 
   test('keeps the first notifiedAt when it is saved again', async () => {
@@ -477,7 +484,10 @@ describe('a request that the task has nothing to do with', () => {
     ['EXPIRED', 'INFO'],
     ['SEND_UNKNOWN', 'INFO']
   ] as const)('does nothing for a %s request (%s)', async (status, severity) => {
-    const s = setup(approvalRequest({ status, files: [approvalFile('a.pdf')] }));
+    // 終わりの状態は、知らせと記録が済んでいれば、することがない（済んでいなければ、その分をやり直す。`send-draft.test.ts`）
+    const done =
+      status === 'SEND_UNKNOWN' ? { notifiedAt: Timestamp.fromDate(NOW), logRecordedAt: Timestamp.fromDate(NOW) } : {};
+    const s = setup(approvalRequest({ status, files: [approvalFile('a.pdf')], ...done }));
     const before = structuredClone([...s.docs.entries()]);
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('ignored');
@@ -516,13 +526,13 @@ describe('a request that the task has nothing to do with', () => {
   });
 
   test('ends with an ERROR and releases the lease for a phase that this slice does not run', async () => {
-    const s = setup(processingRequest({ send: sendState({ phase: 'DRAFTED', attempts: 1 }) }));
+    const s = setup(processingRequest({ send: sendState({ phase: 'PUBLISHING', attempts: 1 }) }));
 
     expect(await s.service.handleSend(REQUEST_ID)).toBe('abandoned');
 
     expect(s.docs.get(PATH)).toMatchObject({
       status: 'PROCESSING',
-      send: { phase: 'DRAFTED', leaseToken: null, attempts: 2 }
+      send: { phase: 'PUBLISHING', leaseToken: null, attempts: 2 }
     });
     expect(s.logged()).toContainEqual(
       expect.objectContaining({ message: 'send.unsupported_phase', severity: 'ERROR' })

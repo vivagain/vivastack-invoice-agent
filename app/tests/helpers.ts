@@ -38,5 +38,11 @@ export const validEnv = {
   SLACK_SIGNING_SECRET: 'test-secret-0000',
   GEMINI_API_KEY: 'dummy-gemini-key-0001',
   DRIVE_INVOICE_FOLDER_ID: 'dummy-folder-id',
-  SPREADSHEET_ID: 'dummy-spreadsheet-id'
+  SPREADSHEET_ID: 'dummy-spreadsheet-id',
+  GMAIL_CREDENTIALS: JSON.stringify({
+    client_id: 'dummy-client-id.example.com',
+    client_secret: 'dummy-client-secret',
+    refresh_token: 'dummy-refresh-token'
+  }),
+  MAIL_SIGNATURE: 'Test Org\nSupport'
 } as const;

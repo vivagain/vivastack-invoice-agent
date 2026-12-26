@@ -209,6 +209,7 @@
 | `startedAt` | `PROCESSING` にした日時 |
 | `shareExpiresAt` | 下書きを作る前に 1 回だけ計算する（送信日 JST + `SHARE_TTL_DAYS`） |
 | `draftId` | 下書きの ID |
+| `draftCreateAttempts` | 下書きを作ろうとした回数（既定 0）。差出人を読めた後・作る呼び出しの直前に 1 増やして保存する（保存は排他と期限も確かめる）。認可切れの応答（下書きができていない）なら戻す。ほかの失敗（400・403・429 を含む）は戻さず、多めに数える（知らせが余分に出る側に倒す）。終わりのとき、この回数が保存できた ID の数（`draftId` があれば 1、なければ 0）より多ければ、ID の分からない下書きが残っている可能性がある。知らせに 1 文（言い切らない）と、WARNING のログ `send.draft_unconfirmed` を 1 件出す。その場で消す処理は足さない（保存が実は成功していたとき、次の回が 404 を「人が送った」と誤るため）。スライス 8 のレビュー R1-2 |
 | `draftDeleteAttemptedAt`・`draftDeletedAt` | 下書きを消す直前と、消せた後に保存する |
 | `files[]` | `{ fileId, wasPublic }`。最初の公開の前に 1 回だけ保存する |
 | `sendAttemptedAt`・`outcomeUnclear` | 送る直前に 2 つとも保存する（送った直後に落ちても「不明」になる）。下ろし方は「送信の応答の扱い」 |
@@ -280,6 +281,8 @@
 | 送信を試みていない | 解除する | 自分で消したとみなし、解除する | 人が送った可能性がある。`SEND_UNKNOWN` | 解除する。残った下書きの片付けを人に頼む |
 | 確定した拒否だけ | 解除する | 解除する | `SEND_UNKNOWN` | 解除する。同上 |
 | 不明な試行がある | 解除する | `SEND_UNKNOWN` | `SEND_UNKNOWN` | 503 で再試行し、上限で `SEND_UNKNOWN` |
+
+「404・前の記録なし」で `SEND_UNKNOWN` にするときは、先に `failureReason = draft_missing`（`changedFileIds` は空）を保存してから、終わりの状態にする。`ROLLING_BACK` で始まる回が、`failureReason` が `draft_missing` なら、下書きを消さずに `SEND_UNKNOWN` で終える（45 分の規則・7 回目の上限より先に見る）。この保存自体が失敗する小さい窓は残る（スライス 8 のレビュー R1-1）。
 
 **`wasPublic` の決め方**（最初の公開の前に 1 回だけ）：
 
@@ -537,7 +540,7 @@ export class FileStateSchemaError extends Error {
 | 5 | 10・11 | 承認が確定し、送信のタスクが 1 回だけ動く。宛先が許可リストになければ中止する。通っても、送らずに `FAILED`（準備中）で終える | 約 560 行・14 ファイル | `feat/phase-5-s5` | complete | #52 |
 | 6 | 12・13 | 履歴と PDF を照合し、違えば中止して知らせる。拒否と失敗を `send_logs` に残す | 約 500 行・8 ファイル | `feat/phase-5-s6` | complete | #53 |
 | 7 | 19 | Gmail と署名の秘密の値を、本体が読めるようにする（infra だけ） | 約 70 行・5 ファイル | `feat/phase-5-s7` | complete | #51 |
-| 8 | 14 | 下書きを作り、消して終える。認証切れを、公開の前に検知する | 約 450 行・10 ファイル | `feat/phase-5-s8` | in-progress | - |
+| 8 | 14 | 下書きを作り、消して終える。認証切れを、公開の前に検知する | 約 450 行・10 ファイル | `feat/phase-5-s8` | complete | - |
 | 9 | 15 | 公開して 2 回目の照合をし、戻して終える | 約 470 行・7 ファイル | `feat/phase-5-s9` | pending | - |
 | 10 | 16 | 送信する。結果不明・再開・完了の知らせと記録 | 約 450 行・7 ファイル | `feat/phase-5-s10` | pending | - |
 | 11 | 17 | 訂正版を送った後に、旧ファイルの共有を解除する | 約 220 行・6 ファイル | `feat/phase-5-s11` | pending | - |

@@ -67,7 +67,7 @@ export type PrepareServiceOptions = Readonly<{
   invoiceFilePrefixes: readonly string[];
   appEnv: 'dev' | 'prod';
   shareTtlDays: number;
-  mailSignature?: string | undefined;
+  mailSignature: string;
   logger: Logger;
   clock?: () => Date;
 }>;

@@ -997,13 +997,13 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
 
 ## 12. 途中で止まった送信の片付け
 
-**Phase 5 のスライス 5〜8 の間に起こる場合だけを書いている。**この間は、公開も送信も起きないので、残るのは `PROCESSING` の依頼とロックだけである（スライス 8 では、下書きも残る）。公開が絡む場合はスライス 9、送信が絡む場合はスライス 10 が、実装した名前で書き足す。項目の名前（`send.startedAt`・`send.leaseUntil`・`invoice_locks` の持ち主（文書の `requestId`）・タスク名 `send-<依頼の ID>`）は、スライス 5 の実装と突き合わせて確かめた（2026-12-26）。
+**Phase 5 のスライス 5〜8 の間に起こる場合だけを書いている。**この間は、公開も送信も起きないので、残るのは `PROCESSING` の依頼とロックと、スライス 8 から Gmail の下書きだけである。公開が絡む場合はスライス 9、送信が絡む場合はスライス 10 が、実装した名前で書き足す。項目の名前（`send.startedAt`・`send.leaseUntil`・`invoice_locks` の持ち主（文書の `requestId`）・タスク名 `send-<依頼の ID>`）は、スライス 5 の実装と突き合わせて確かめた（2026-12-26）。下書きの項目（`send.draftId`・`send.draftDeleteAttemptedAt`・`send.draftDeletedAt`・`send.phase` の `DRAFTED`・`ROLLING_BACK`）は、スライス 8 の実装の名前である。
 
 **探し方：** `approval_requests` で、`status` が `PROCESSING` で、`send.startedAt` が 45 分より前の依頼。
 
 **始めてよい条件（すべて満たすとき）：**
 
-- `approval_requests/<依頼の ID>` の `send.phase` が `CHECKING` である（下書きが絡む段階は、スライス 8 以降が手順と一緒に広げる。それまでは、下のスクリプトが必ず断る）。
+- `approval_requests/<依頼の ID>` の `send.phase` が `CHECKING`・`DRAFTED`・`ROLLING_BACK` のどれかである（`PUBLISHING`・`SENDING`・`SENT_SAVED` は、スライス 9・10 が手順と一緒に広げる。それまでは、下のスクリプトが必ず断る）。
 - `approval_requests/<依頼の ID>` の `send.startedAt` から 45 分以上たっている。
 - `send.leaseUntil` が過ぎている。
 - 送信のキューに、`send-<依頼の ID>` のタスクがない。
@@ -1012,12 +1012,16 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
   gcloud tasks list --queue vivastack-invoice-dev-send --location asia-northeast1 --project vivastack-invoice-dev-518512 --format='value(name)'
   ```
 
-急ぐときに省けるのは、45 分だけである（環境変数 `SKIP_AGE_CHECK=1` を明示したときだけ、スクリプトが 45 分を確かめない）。`send.phase` が `CHECKING` であること、タスクがないこと、`send.leaseUntil` が過ぎていることは省けない。タスクがあれば先に消し（11 の④の 1）、`leaseUntil` が過ぎるのを待つ。
+急ぐときに省けるのは、45 分だけである（環境変数 `SKIP_AGE_CHECK=1` を明示したときだけ、スクリプトが 45 分を確かめない）。`send.phase` が上の 3 つのどれかであること、タスクがないこと、`send.leaseUntil` が過ぎていることは省けない。タスクがあれば先に消し（11 の④の 1）、`leaseUntil` が過ぎるのを待つ。
 
 **直し方：**
 
-1. （スライス 8 以降）その依頼の下書きを、送信元の Gmail で消す。`send.draftId` の下書きである。消す前に、送られていないことを「送信済み」で確かめる。
-2. 依頼を `FAILED` にし、その依頼が持つロックを消す。**1 つのトランザクションで行う。**ロックを確かめてから消すまでの間に、別の依頼が引き継ぐ（終わった依頼のロックは引き継げる）ことがあるため、Console で 1 件ずつ消さない。次を実行すると、トランザクションの中で、依頼が `PROCESSING` で `send.phase` が `CHECKING` で、排他が切れていて、`send.startedAt` から 45 分以上たっている（`SKIP_AGE_CHECK=1` のときだけ、この 45 分は確かめない）ことと、各ロックの持ち主がその依頼であることを確かめ、そうでなければ何も書かずに例外で止まる。ほかの依頼のロックは消さない。実行するには、`gcloud auth application-default login` の済んだ手元の環境が要る。
+1. （スライス 8 以降）その依頼の下書きを、送信元の Gmail で消す。まず、送られていないことを「送信済み」で確かめる（スライス 8 では、送るコードがないので、人が送らない限り送られない）。
+   - `send.draftId` がある（`send.phase` が `DRAFTED`・`ROLLING_BACK`）ときは、その下書きである。Gmail の下書きの一覧から、その ID の下書きを開いて消す（ID は、画面・ログ・レポートに貼らない）。`send.draftDeletedAt` があれば、消えているはずなので、一覧に残っていないことだけを確かめる。
+   - `send.draftId` がない（`send.phase` が `CHECKING`）ときも、下書きを作った直後に落ちて、ID を保存できていないものが残っていることがある。下書きの一覧に、この依頼の件名（`請求書送付・VivaStack（<対象月>）`。`dev` は先頭に `[DEV]`）の下書きがあれば、送られていないことを確かめて消す。
+   - 下書きを作る呼び出しが時間切れになった、または ID を保存できなかったときは、`send.draftId` がなくても（あっても別の下書きが）残っていることがある。`send.draftCreateAttempts` が、保存できた ID の数（`send.draftId` があれば 1、なければ 0）より多ければ、その可能性がある。このとき、終わりの知らせ（スレッド）に「下書きが残っている可能性があります」と出て、ログに `send.draft_unconfirmed`（WARNING）が出る。知らせが出たら、上と同じく件名で探して、送られていないことを確かめて消す。
+   - 下書きを消せずに終わった依頼（認可が切れているとき）は、スレッドに「下書きが残っています」と出る。認可をやり直してから（9-5）、同じように消す。
+2. 依頼を `FAILED` にし、その依頼が持つロックを消す。**1 つのトランザクションで行う。**ロックを確かめてから消すまでの間に、別の依頼が引き継ぐ（終わった依頼のロックは引き継げる）ことがあるため、Console で 1 件ずつ消さない。次を実行すると、トランザクションの中で、依頼が `PROCESSING` で `send.phase` が `CHECKING`・`DRAFTED`・`ROLLING_BACK` のどれかで、排他が切れていて、`send.startedAt` から 45 分以上たっている（`SKIP_AGE_CHECK=1` のときだけ、この 45 分は確かめない）ことと、各ロックの持ち主がその依頼であることを確かめ、そうでなければ何も書かずに例外で止まる。ほかの依頼のロックは消さない。実行するには、`gcloud auth application-default login` の済んだ手元の環境が要る。
 
    ```bash
    cd app && REQ=<依頼の ID> node --input-type=module <<'EOF'
@@ -1029,7 +1033,7 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
      const request = await tx.get(ref);
      const { status, send, files = [] } = request.data() ?? {};
      if (status !== 'PROCESSING' || !send) throw new Error('not a PROCESSING request');
-     if (send.phase !== 'CHECKING') throw new Error('send.phase is not CHECKING (a later slice handles the other phases)');
+     if (!['CHECKING', 'DRAFTED', 'ROLLING_BACK'].includes(send.phase)) throw new Error('send.phase is not CHECKING, DRAFTED or ROLLING_BACK (a later slice handles the other phases)');
      if (send.leaseUntil && send.leaseUntil.toMillis() > Date.now()) throw new Error('the lease has not expired');
      const skipAgeCheck = process.env.SKIP_AGE_CHECK === '1';
      if (!skipAgeCheck && !(send.startedAt && Date.now() - send.startedAt.toMillis() >= 45 * 60_000)) {
@@ -1053,6 +1057,8 @@ gcloud tasks queues describe "$Q" --location asia-northeast1 --project "$P" --fo
    ```
 
    `failureReason` の `manual_cleanup` は、手で片付けた印である。`notifiedAt` と `logRecordedAt` は空のままなので、送信のタスクが残っていれば、知らせを出し、`send_logs` に記録（`note` は `manual_cleanup`）して終わる（先にタスクを消してあれば、何も起きない。`send_logs` には、必要なら手で 1 行足す）。
+
+**送られたかが分からない依頼（`SEND_UNKNOWN`）：** 戻す途中で下書きが見つからず、人が送った可能性があるときの終わりである（スレッドに知らせが出る。ロックは外れている）。送信元の Gmail の「送信済み」で、この請求書のメールがないかを確かめる。届いていなければ、もう一度メンションして依頼し直す。届いていれば、依頼し直さない。`file_states` への記録はスライス 10 から行うので、それまでは、依頼し直してもプレビューに警告が出ず、二重に送ることになる。`send.failureReason` が `draft_missing` のまま `PROCESSING` で残った依頼も、下の手順で `FAILED` にする前に、同じように「送信済み」を確かめる（手順は `failureReason` を `manual_cleanup` で上書きするので、この印は消える）。
 
 **原則：** 下書き → 共有 → Firestore の順に片付ける。Firestore を手で直すのは、`dev` でも、先にユーザーの了承を得てから行う。直した後は、その依頼のスレッドに「送信されずに終わった」と書く（プレビューの表示は変わらないため）。同じ請求書は、もう一度メンションして、新しい依頼として始める。
 

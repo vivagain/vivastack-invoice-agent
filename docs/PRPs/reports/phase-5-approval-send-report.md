@@ -592,7 +592,7 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 - **中止したときのプレビューの表示は、替えない。**承認の時点で、プレビューは「承認されました。送信中です」に替わり、ボタンはすでにない（スライス 5）。計画の「ボタンを消し」は、これで満たされている。中止の知らせは、スレッドに出す。表示を「中止」に替えるかは、送信が実際に動くスライスで決める（送信のタスクに、表示を替える部品を渡すことになる）。
 - **履歴の契約に合わない文書は、中止にせず、再試行（最後は `retries_exhausted`、ERROR）にした。**直らない異常なので、人が調べるのがよい。理由コードを増やさなかった。
 - **`share_status` は、以前から公開が残るファイル（`PUBLIC`・`REVOKE_FAILED`）だけ、その状態と期限を出す。**ほかは `PRIVATE`・空。このスライスでは、公開も解除もしていないため。
-- **`files.get` の `fields` に `webViewLink` を入れていない**（計画は入れる）。今は使わず、メール本文の URL は公開の後に作るため。スライス 8 以降で必要なら足す。
+- **`files.get` の `fields` に `webViewLink` を入れていない**（計画は入れる）。今は使わないため。**（2026-12-26 に訂正：以前の「メール本文の URL は公開の後に作るため」は誤り。下書きは公開より前に作るので、本文の URL は、プレビューのときに `approval_requests` の `files[].webViewLink` に保存した値を使う。スライス 8 の GATE 1 で決めた。`files.get` に足す必要はない。）**
 - **`send_logs` の `to_emails`・`cc_emails` は、コンマ（空白なし）でつなぐ。**
 - 記録の失敗は WARNING（`send.log_failed`・`decision.log_failed`）。見出しの不足だけは ERROR（`send_log.header_invalid`。書き込み側が出す）。ERROR は警告が鳴るので、台帳の見出しが壊れたことに人が気づける。
 
@@ -629,7 +629,7 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 
 - スライス 8 以降が `send.phase` を増やすときも、照合（`reconcile`）は `CHECKING` の入口と、`DRAFTED`・`PUBLISHING` の再開（順番の 2〜4 をもう一度）で使う。2 回目の照合（公開の後）は、`driveFileChecker.checkFiles` をそのまま使える。
 - `send_logs` の成功の行（`APPROVED_SENT`・`SEND_UNKNOWN`）は、`SendLogEntry`（`send-log.ts`）の `status` と、`toRecords` の `sent_at`・`gmail_message_id`・共有の列を広げる。`send_status` を増やすときは、`approved_by` の扱い（拒否では空）を、状態ごとに決める。
-- 中止したときのプレビューの表示（「承認されました。送信中です」のまま）を替えるかを、スライス 8 で決める。
+- 中止したときのプレビューの表示（「承認されました。送信中です」のまま）を替えるかを、スライス 8 で決める。**（スライス 8 で決めた：替えない。スライス 10 で、完了の表示と一緒に直す。）**
 - Phase 6：**スライス 3〜5 の間に終わった依頼は、`logRecordedAt` が空のままである**（記録する処理がなかった）。補わずに除くことを勧める（スライス 6 を `dev` にデプロイした日時より前のもの。`dev` のテストの依頼だけ）。`logRecordedAt` が空の `FAILED` の依頼に送信のタスクが来ると、記録（と、知らせが空なら知らせ）を補う。
 - 見出しの `send_logs` が壊れたとき（`send_log.header_invalid` の ERROR）は、台帳の 1 行目を `infra/README.md` 9 の見出しに戻せば、次の再試行で記録される。尽きた分は Phase 6 が補う。
 - Phase 6：記録の再試行が尽きた依頼は、`FAILED` だけでなく `REJECTED` も補う。拒否のタスクが尽きるともう来ないため、`logRecordedAt` が空のまま残る（見出しの崩れや権限切れが長く続いたときも同じ）。
@@ -660,6 +660,21 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 - R2-3：上限を過ぎても、始めた読み取りは裏で続く（結果は捨てる）ことを、コメントに書いた。スライス 8 以降で照合に書き込みを足すときは、signal で止める。
 - R2-4・R2-5：`utils/timeout.ts` のテスト 3 件と、空の `files` を契約が断るテスト 1 件を足した。
 - R2-6：`send_logs` の行が重なる条件を、「拒否・中止の記録が同時に 2 つ走ったとき」に直した。
+
+### `dev` の実機での確認（2026-12-26）
+
+PR #53 を `dev` にデプロイした後、テスト用の取引先のプレビュー 3 件で、ユーザーがボタンを 1 回ずつ押した。結果は計画どおり。
+
+| 操作 | 結果 |
+|---|---|
+| 承認（変更なし、2 ファイル） | 照合を通り、`send_not_ready`（INFO）の `FAILED`。Drive がハッシュ値を返さない PDF は、中身から計算した。`/internal/tasks/send` は 200（3.5 秒） |
+| 拒否（2 ファイル） | `REJECTED`。プレビューが「拒否しました」に替わった。`decision` は 200（1.3 秒） |
+| プレビューの後にファイル名を変えて承認（1 ファイル） | `files_changed`（WARNING、`renamed`）の `FAILED`。スレッドに、プレビューのときのファイル名付きで中止の知らせが出た。`send` は 200（1.9 秒） |
+
+- `send_logs` は、見出しだけの状態から 5 行（2・2・1）になった。1 ファイル 1 行で、拒否の行の `approved_by` と `note` は空。
+- 3 件とも `notifiedAt`・`logRecordedAt` があり、排他は残っていない。`invoice_locks` は 0 件、送信のキューは空、再試行と ERROR はなし。
+- 確かめられたこと：`drive.readonly` で `parents` が返る。`customers` のタブの保護の後も `send_logs` に追記できる。`append` が表の終わりを見つける。
+- 未確認（自動テストだけ）：PDF の中身の差し替え、ゴミ箱、`=` で始まる値、同じ依頼の再実行で行が増えないこと。
 
 ## スライス 7（2026-12-26、ブランチ `feat/phase-5-s7`。スライス 5・6 と並行）
 
@@ -719,3 +734,166 @@ Drive が、この PDF の `sha256Checksum` を持っていない。所有者の
 - スライス 8 は、`GMAIL_CREDENTIALS`（`client_id`・`client_secret`・`refresh_token` の 3 項目の JSON）と `MAIL_SIGNATURE` を必須にする。
 - V-15 の後は、`infra/README.md` 9-5 のとおり版を入れ替える（タスク 18）。
 - `customers` のタブは、2026-12-26 にユーザーが保護した。編集できるのがオーナーだけであることと、保護の後もプレビューが 1 件出ることを確かめた（スライス 6 の着手の条件）。
+
+## スライス 8（2026-12-26、ブランチ `feat/phase-5-s8`）
+
+### 概要
+
+Gmail の下書きを作り、消して終える（`CHECKING` → `DRAFTED` → `ROLLING_BACK` → `FAILED`／`SEND_UNKNOWN`）。公開・送信はまだない（スライス 9・10）ので、照合を通っても、下書きを消して理由 `send_not_ready` で `FAILED` にする。
+
+- 宛先の確認・照合の後、共有の期限（送信日 JST + `SHARE_TTL_DAYS`）を 1 回だけ保存し、差出人（`getProfile`）を取り、保存した値だけでメールを組み立てて、下書きを作り、ID を保存して `DRAFTED` にする。リンクが欠けていれば（`email_incomplete`）、下書きを作らずに中止する。Gmail の認可が切れていれば、公開の前に、専用の理由 `gmail_auth_expired`（ERROR）で `FAILED` にする。
+- 「戻す順番」のうち下書きを消すところ：`ROLLING_BACK` を保存 → 消す直前に排他・期限を確かめて「消そうとした」日時を保存 → 消す → 消した日時を保存 → `FAILED` にしてロックを外し、知らせて記録する。404 のとき、前の回までに保存された記録があれば消したとみなして進み、なければ `SEND_UNKNOWN`（状態の保存・ロックの解除・スレッドへの知らせ・`send_logs` への記録・それぞれの再試行）。認可が切れていて消せないときは、消さずに戻して終え、残った下書きの片付けを人に頼む。
+- 段階ごとの上限：`CHECKING` は 4 回目まで、`DRAFTED` は 4 回目で「戻す順番」に入り、`ROLLING_BACK` は 7 回目まで続ける（だめなら `retries_exhausted` の `FAILED`。下書きが残れば人に頼む）。下書きがあるまま 45 分を過ぎた依頼は、何もせず ERROR を残して 200。
+- 必須の設定を 2 つ足した：`GMAIL_CREDENTIALS`（`{ client_id, client_secret, refresh_token }` の JSON）と `MAIL_SIGNATURE`（空白だけなら起動しない）。
+
+### GATE 1 で決めたこと
+
+1. **メール本文の URL は、`approval_requests` の `files[].webViewLink`（プレビューのときに保存した値）を使う。**下書きは公開より前に作るため。Drive のリンク（`https`・`drive.google.com`／`docs.google.com`。`sanitizeDriveUrl` と同じ許可）でなければ、欠けているものとして扱う。スライス 6 のレポートの「メール本文の URL は公開の後に作るため」は誤りだったので、その節を直した。
+2. **`SEND_UNKNOWN` は、このスライスで、状態の保存・ロックの解除・スレッドへの知らせ・`send_logs` への `SEND_UNKNOWN` の記録・その再試行（`notifiedAt`・`logRecordedAt`）まで作った。**`file_states` への記録（`lastSentAt` など）は、スライス 10 に回した。知らせの文は「何も送られていません」と言い切らず、Gmail の「送信済み」を確かめるよう頼む。
+3. **中止した後のプレビューの表示は、このスライスでは替えていない。**スライス 10 で、完了の表示と一緒に直す（下の引き継ぎ）。
+4. **1 つの PR のまま進めた。**本番コードの追加は 900 行を超えなかった（下の「本番コードの大きさ」）。
+
+### タスク一覧
+
+| # | タスク | 状態 | チェックポイント（tree） |
+|---|---|---|---|
+| 14 | Gmail の下書き | 完了 | `3038b5434f57a3471565c6ab8582d58c682437fd`（`pnpm check` が通った時点。コード・テスト・`infra/README.md` 12。この節・計画の Status・テスト 1 件の追加（URL の `&`）は含まない） |
+
+### TDD の記録
+
+**RED を先に確かめたもの：**
+
+- `tests/utils/mime.test.ts`：モジュールがない状態で失敗 → `mime.ts` で通った（途中で、テストの復号のほうの誤り 2 件を直した。本番コードの誤りではない）。
+- `tests/domain/invoice-email.test.ts`：新しい export がなく、ファイル全体が失敗 → 通った。
+- `tests/config/env.test.ts`（`GMAIL_CREDENTIALS`・必須の `MAIL_SIGNATURE`）：15 件が失敗 → 通った。
+- `tests/services/send-store.test.ts`：13 件が失敗（`patchSend`・`hasLease`・`SEND_UNKNOWN`・新しい項目の既定値）→ 通った。
+
+**RED を先に確かめられなかったもの（スライス 5 と同じ失敗）：**`gmail.test.ts`・`gmail-library.test.ts`・`send-draft.test.ts` は、テストを先に書いたが、実装を書いた後に初めて実行した。代わりに、意図的な誤りを 21 通り入れて、テストが落ちることを確かめ、元に戻した（`diff` で元と同じことを確認）。
+
+| 入れた誤り | 落ちたテスト |
+|---|---|
+| 「前の記録」を使わない（404 を常に「記録なし」とする／常に「自分で消した」とする） | 2・2 件 |
+| 消す前に「消そうとした」を保存しない | 5 件 |
+| 消す前／作る前に、排他と期限を確かめない | 1・2 件 |
+| 共有の期限を毎回計算し直す | 1 件 |
+| `ROLLING_BACK` も 4 回で終える | 1 件 |
+| `DRAFTED` の上限で、戻さずに `FAILED` にする | 1 件 |
+| 下書きがあっても 45 分で `FAILED` にする | 2 件 |
+| 認可切れで消せないときに再試行する／作る側の認可切れを再試行にする | 1・3 件 |
+| 宛先を正規化せずにヘッダに使う | 1 件 |
+| リンクが欠けても下書きを作る | 3 件 |
+| 照合の上限を 200 秒に戻す／残り時間の余裕を 0 にする | 2・3 件 |
+| 消した日時を保存しない | 4 件 |
+| ストア：期限切れでも書く／排他の持ち主を確かめない | 2・4 件 |
+| Gmail：401 を認証切れにしない／404 を「ない」にしない／時間切れを付けない | 3・2・3 件 |
+| ライブラリの自動の再試行を許す（`retry: true`） | 3 件（`drafts.delete` が 5xx・429 で再試行される） |
+
+### ライブラリの自動の再試行と時間切れ（実際のコードで確かめた）
+
+`@googleapis/gmail` 22.2.0・`googleapis-common` 9.4.2・`gaxios` 8.4.0・`google-auth-library` 11.4.1 の `node_modules` のコードを読み、このマシンの中の偽のサーバー（`127.0.0.1`。外には接続しない）に向けた実際のライブラリのテスト（`tests/services/gmail-library.test.ts`）で確かめた。
+
+- `googleapis-common` は、呼び出しに `retry: true` を足す。Gaxios の既定では、再試行する HTTP メソッドは GET・HEAD・PUT・OPTIONS・DELETE で、**POST は再試行されない**。したがって `drafts.create` は 2 回呼ばれない。一方、**`drafts.delete`（DELETE）は、408・429・5xx と通信断で最大 3 回再試行される。**消せた後の応答が失われて再試行されると、2 回目が 404 になり、「自分で消した」と「人が送った」を見分けられなくなる。そこで、すべての呼び出しに `retry: false` を付けた。外すと、`drafts.delete` のテスト 3 件が落ちる。
+- `timeout`（15 秒）を渡し、さらに `runWithTimeout`（`signal` 付き）で包んだ。サーバーが応答しないテストで、時間切れの後に 1 リクエストだけが送られ、失敗になる。トークンの更新（POST）は、ライブラリの中で再試行される設定だが、外側の 15 秒の内に収まる。
+- トークンの更新の `invalid_grant`：応答（400。`error: invalid_grant`）は Gaxios のエラーになり、`response.data.error` で読める（`message` も `invalid_grant`）。このとき Gmail の API は呼ばれない。更新の 5xx は認証切れにしない。**これは公式の資料の値で作った偽のサーバーの結果であり、実際の応答は V-15（スライス 12）で確かめる。**
+- アクセストークンがないとき、ライブラリは API の呼び出しの前に更新する。401・403 の応答では、アクセストークンと期限のない状態（このアプリの状態）の再更新は行われないので、Gmail の 401 は、そのまま 1 回で返る。
+
+### 実装した内容
+
+- `utils/mime.ts`（新規）：Phase 1 の `buildRawMessage` を移し、複数の To・CC に対応した。出すヘッダは `From`・`To`・`Cc`（CC があるときだけ）・`Subject`・`MIME-Version`・`Content-Type`・`Content-Transfer-Encoding`。ヘッダの値の改行・NUL、素のアドレスでないもの、To が空のものは、値を含めずに断る（`MimeError`）。
+- `services/gmail-contract.ts`（新規）・`services/gmail.ts`（新規）：`GmailClient`（`getSenderAddress`・`createDraft`・`deleteDraft`）。`GmailError`（`auth_expired`・`not_found`・`failed`。メッセージ・`cause`・リクエストの中身を引き継がず、状態だけを持つ）。契約（型・エラー・上限の定数）は、Google のライブラリを読まない別のファイルにして、送信のサービスは契約だけを import する（既存の import の検査を保つ。実体は `index.ts` が渡す）。
+- `domain/invoice-email.ts`：`collectRecipients` を `{ to, cc }`（正規化・重複なし。To と CC の両方にある宛先は To だけ）を返す形にし、`allRecipients` を足した。`buildSendableEmail`（ファイルがない・リンクが欠けている・署名が空なら `IncompleteEmailError`）。会社名・担当者名・ファイル名の改行を空白にした（プレビューも同じ関数なので、同じ文面になる）。
+- `config/env.ts`：`GMAIL_CREDENTIALS`（JSON を Zod で検査。形が違っても、エラーに出るのは変数の名前だけ）と `MAIL_SIGNATURE`（必須）。`ci.yml`・`.env.example`・`tests/helpers.ts` を合わせた。受け口（`receiver-env.ts`）には足していない。プレビュー側の「未設定のときの代わりの文言」は、署名が必須になったので消した（`preview-formatter.ts`・`prepare-service.ts`・`preview-flow.ts` の型を `string` にした）。
+- `services/firestore.ts`：`send` に `shareExpiresAt`・`draftId`・`draftDeleteAttemptedAt`・`draftDeletedAt`（既定値 `null`。既存の文書は契約を通る）。`SendPhase` の型。`decision-store.ts` は、承認の確定で、この 4 項目を `null` で書く。
+- `services/send-store.ts`：`patchSend`（排他の持ち主・処理の期限を確かめて、許された項目だけを書く）・`hasLease`（外に影響する操作の直前の確認。残り時間も確かめる）。`failAndUnlock` に `status`（`FAILED`・`SEND_UNKNOWN`）。`markNotified`・`markLogRecorded` は、終わりの状態（`FAILED`・`SEND_UNKNOWN`）で使える。理由コードに `gmail_auth_expired`・`email_incomplete`・`draft_missing`。
+- `services/send-service.ts`：上の「概要」の流れ。`send.phase` が `PUBLISHING`・`SENDING`・`SENT_SAVED` のものは、これまでどおり `send.unsupported_phase`（ERROR）。`settle` は、`SEND_UNKNOWN` の知らせ・記録のやり直しも行う。
+- `services/send-log.ts`：記録できる結果に `SEND_UNKNOWN`（承認者の列は承認した人。`sent_at`・共有の列は、スライス 10 が広げる）。
+- `index.ts`：Gmail の部品・署名・環境・期限の日数を渡した。
+- `infra/README.md` 12：片付けの手順を、`DRAFTED`・`ROLLING_BACK` に広げ、残った下書きの探し方（ID があるとき・ないとき）と、`SEND_UNKNOWN` の確かめ方を足した。手順のスクリプトの条件を、偽の Firestore（作業ツリーの外の確認用の部品）で、`CHECKING`・`DRAFTED`・`ROLLING_BACK` は通り、`PUBLISHING` は断ることを確かめた。
+
+### 時間の配分（4 回目の処理でも、終わり方が期限内に終わる）
+
+照合の上限を 200 秒から **180 秒**に変えた（`PROCESSING_DEADLINE_MS − OUTWARD_RESERVE_MS − 20 秒`）。照合の後に、Gmail の呼び出し（差出人・作成。1 回 15 秒）と保存が続くため。外に影響する操作（下書きの作成・削除）の直前に、排他が自分のもので、処理の期限（240 秒）まで **40 秒以上**（Gmail 2 回分 + 余裕 10 秒）残っていることを確かめ、足りなければ始めずに排他を外して 503 にする。最悪の場合は、照合 180 秒 → 確認・保存（各 2 秒まで）→ 差出人 15 秒 → 作成 15 秒 → `FAILED` の保存で、約 220 秒に収まる。偽のタイマーのテストで、次を固定した：(1) 照合が終わらない 4 回目は、180 秒で `retries_exhausted`。(2) 照合が 180 秒の直前に終わり、差出人・作成が 15 秒で時間切れになる 4 回目は、約 195 秒に `FAILED` を保存し、知らせと記録も出る（240 秒より前）。(3) 戻す途中の削除の時間切れは、約 195 秒に、排他を外した 503。(4) 残りが 40 秒に足りなければ、下書きを作らない（41 秒なら作る）。
+
+### 判断した点
+
+- **「401 などで消せない」は、認可切れだけを指す扱いにした。**ほかの失敗（時間切れ・5xx・429・403・通信断）は、7 回目まで再試行する。403 には、レート制限（再試行でよい）と権限不足があり、見分けるより再試行のほうが安全なため。上限までに消せなければ、`retries_exhausted` で `FAILED` にして、下書きの片付けを人に頼む。
+- **作る側の 404・403 などの拒否は、専用の理由にせず、再試行（上限で `retries_exhausted`）にした。**専用の理由にするのは、認可切れだけという指示のため。
+- **宛先の素のアドレスの検査を、許可リストの検査（Drive より前）に入れた。**To が空（CC だけを含む）、表示名付き、改行入りは、`recipient_not_allowed` で止まる。メールの組み立ての検査（`MimeError`）は、最後の防御として残る。
+- **「前の記録」は、排他を取ったときに読んだ `send.draftDeleteAttemptedAt`（今回の保存の前の値）で判定する。**テストで、削除の直前の文書には今回の記録があり、それでも 404 が `SEND_UNKNOWN` になることを固定した。
+- **下書きを作った後に落ちて ID を保存できなかったとき（D9）**は、次の回が新しい下書きを作り、保存した ID だけを消す。古い下書きは残る（探し方は `infra/README.md` 12）。
+- **`DRAFTED` の 4 回目の失敗は、同じ処理の中で「戻す順番」に入る。**戻せなければ、`ROLLING_BACK` が保存されているので、7 回目まで続く。
+- **`drafts.get` は作らなかった**（計画の Task 14 にはあるが、使うのはスライス 10 の `SENDING`。使わないコードは増やさない）。
+- 共有の期限は、`now`（排他を取ったときの時刻）の JST の日付に日数を足す。JST の日付をまたぐ再試行で、保存した値が使われることをテストで固定した。
+
+### 検証
+
+| 項目 | 結果 |
+|---|---|
+| `cd app && pnpm check` | 合格（biome ci・tsc・54 ファイル・1,641 件。行カバレッジ 95.8%、分岐 94.2%）。レビュー 1 回目の修正の後の値（修正前は 53 ファイル・1,610 件・行 95.77%・分岐 94.03%）。`mime.ts`・`send-store.ts`・`env.ts` は行 100%、`send-service.ts` は約 98.9%、`gmail.ts` は約 92%（本物のクライアントの組み立て 3 行だけが、テストで通らない） |
+| `markdownlint-cli2 "**/*.md" "#**/node_modules"` | 0 件（426 ファイル） |
+| `yamllint .` | 警告 2 件だけ（変更していないファイルの `document-start`）。`ci.yml` の行の長さの違反は、直した |
+| 本体を `.env.example` で起動（`node --env-file=.env.example src/index.ts`。外部には接続しない） | `/health` が 200。`/internal/tasks/send` は、トークンなしで 401 |
+| `ci.yml` の `GMAIL_CREDENTIALS`（折りたたんだ値） | YAML を読み込んで、値が JSON として読めることを確かめた。`docker` は実行していない |
+
+### 本番コードの大きさ
+
+追加 870 行・削除 111 行、17 ファイル（新規 3・更新 14。レビュー 1 回目の修正で追加が 80 行増えた：790 → 870。GATE 1 の 900 行の内。以下の内訳は修正前の値。`app/src` 14 ファイル＋`ci.yml`・`.env.example`・`package.json`。テスト・文書・`pnpm-lock.yaml` を除く）。見込み（約 450 行・10 ファイル）を大きく超え、計画の上限（600 行・15 ファイル）も超えた。ただし、GATE 1 で決めた 900 行（追加）の内に収まった。内訳（追加）：新規 3 ファイルで 271 行（`gmail.ts` 120・`mime.ts` 96・`gmail-contract.ts` 55）、`send-service.ts` 287、`send-store.ts` 104、`invoice-email.ts` 53、`env.ts` 33、そのほか 7 ファイルで 42 行。ドキュメントコメントと空行が多く、検査・契約のコメントは削っていない。増えた理由は、GATE 1 で `SEND_UNKNOWN` の保存・知らせ・記録・再試行をこのスライスに入れたことと、段階ごとの上限、外に影響する操作の直前の確認、認可切れの判定、メールの宛先の一本化を、計画の「約 450 行」の見込みに入れていなかったこと。
+
+### 計画からの逸脱
+
+- **TDD の順を守れなかった部分がある**（上の「TDD の記録」）。
+- Files to Change にないファイルを足した：`services/gmail-contract.ts`（Google のライブラリを読まない契約。送信のサービスの import の検査を保つため）。変えた：`services/decision-store.ts`（承認の確定が、新しい項目を `null` で書く）・`services/send-log.ts`・`services/prepare-service.ts`・`services/preview-flow.ts`・`domain/preview-formatter.ts`（署名が必須になった分）・`app/package.json`・`pnpm-lock.yaml`（`@googleapis/gmail`）。
+- **`drafts.get` を作らなかった**（上の「判断した点」）。
+- **照合の上限を 200 秒から 180 秒に変えた**（上の「時間の配分」）。スライス 6 のレポートの R2-1 の値の更新。
+- **`MAIL_SIGNATURE` を必須にした**ので、プレビューの「署名は送信時に環境設定から挿入」の代わりの文言を消した。
+- `infra/README.md` 12 を、計画の「Task 14」ではなく、AGENTS.md の指示（片付けの手順を足してよい）に従って更新した。
+- 本番コードの追加は、見込み（約 450 行・10 ファイル）を超えた。上限（600 行）も超えた。理由は、上の「本番コードの大きさ」のとおり。
+- 作業中に `git add -N`（意図的な追加）を 2 回実行して、index を変えてしまった。行数を数えるためだった。すぐに `git rm --cached` で元の状態（何もステージされていない）に戻し、`git status` で確かめた。
+
+### 確かめられなかったこと
+
+- 本物の Gmail への接続（下書きの作成・削除・`getProfile`）。このスライスは、外部のサービスに接続しない決まり。ライブラリの動き（再試行・時間切れ・エラーの形）は、このマシンの偽のサーバーで確かめた。`dev` にデプロイした後に、承認を 1 回押して確かめる：差出人（`getProfile`）で下書きが作られ、すぐ消され、スレッドに「送信の機能は準備中です」と出る。送信元の Gmail の下書きが残っていない。
+- 本物のトークンの更新の `invalid_grant` の応答の形（V-15。スライス 12）。
+- 本物の Firestore での、`patchSend`・`hasLease` の競合（偽の Firestore で、1 つずつ・2 回呼びの結果は確かめた）。
+- 本物の Slack での、`SEND_UNKNOWN` の知らせの表示。
+- `docker build` と、イメージでの起動の検査（`ci.yml` の `GMAIL_CREDENTIALS`）。
+- 下書きの ID の形（`[A-Za-z0-9_-]{1,128}`。Phase 1 のスクリプトと同じ検査）が、実際の ID と合うこと。
+
+### レビューの指摘の修正（1 回目）
+
+記録は `docs/PRPs/reviews/phase-5-approval-send-s8-review.md`。直した指摘は R1-1・R1-2・R1-3・R1-4・R1-7・R1-8・R1-9・R1-10・R1-11・R1-12（判断が「直さない」の R1-5・R1-6・R1-13〜R1-17 は直していない）。動きが変わる R1-1・R1-2・R1-3・R1-7・R1-9・R1-10 は、テストを先に書いて、失敗を確かめてから直した（RED：新しいテストファイル `tests/services/send-draft-recovery.test.ts` は 17 件中 16 件が失敗、`mime.test.ts` のアドレスの検査は 10 件が失敗 → 通った）。R1-4・R1-12 はテストだけの修正（本番コードが正しいので、RED はない。R1-4 は、例外を投げなければ落ちる形にした）。R1-8・R1-11 は動きを変えない整理（型検査・既存のテストで確かめた）。
+
+| ID | 直したこと |
+|---|---|
+| R1-1 | 404（前の記録なし）のとき、先に `failureReason: draft_missing`・`changedFileIds: []` を保存し、それから `SEND_UNKNOWN` で終える。`ROLLING_BACK` で始まる回は、保存が `draft_missing` なら、下書きを消さずに `SEND_UNKNOWN` で終える（45 分の規則より先に見る。下書きがないので残す物がない）。`giveUp`（7 回目）も、`draft_missing` を保存していれば `retries_exhausted` にせず `SEND_UNKNOWN`。テスト：終わりの保存が 1 回失敗（例外・排他を失う）→ 次の回は Gmail の削除を呼ばない／7 回目（保存の前に始まる・同じ回に保存した後）／45 分を過ぎた依頼。`draft_missing` を保存する小さい窓（この保存自体の失敗）は残る。計画の「戻す順番」の表の下に 1 文足した |
+| R1-2 | `send.draftCreateAttempts`（既定 0。既存の文書は契約を通る）を足し、差出人を読めた後・作る呼び出しの直前に 1 増やして保存する（この保存が排他と処理の期限を確かめるので、作る直前の確認も兼ねる）。Gmail が認可切れ（401）と答えたときは、下書きができていないので回数を戻す。終わりのとき、回数が保存できた ID の数（あれば 1、なければ 0）より多ければ、知らせに 1 文（言い切らない。Gmail の下書きを確かめ、あれば送らずに削除する）と、WARNING `send.draft_unconfirmed` を 1 件。`FAILED`・`SEND_UNKNOWN`・知らせのやり直しで同じ文（ログは最初の 1 件だけ）。その場で下書きを消す処理は足していない。時間の配分：`OUTWARD_RESERVE_MS` は 40 秒のまま（内訳を、Gmail 2 回 30 秒 + 保存 3 回 6 秒 + 余裕 4 秒に直した）。確認から作成までは最長 17 秒あくが、直前の回数の保存が確認を兼ねる。偽のタイマーのテスト（Firestore の各呼び出しが 2 秒）で、4 回目の `FAILED` が約 216 秒に保存されることを固定した。計画の「送信の状態」の表と、`infra/README.md` 12 に足した |
+| R1-3 | `draft_missing` の文から「（次のプレビューに警告が出ます）」を外した（`history_changed` は変えていない）。テスト 1 件 |
+| R1-4 | `buildRawMessage` が `MimeError` を投げることを確かめてから、文に値がないことを調べる形にした |
+| R1-7 | R1-1 の保存で `changedFileIds` を空にした。知らせのやり直しにファイル名が混ざらないテスト 1 件 |
+| R1-8 | `failureReasonOf` が `allRecipients` を使う |
+| R1-9 | `ADDRESS_PATTERN` を、ローカル部は英数字と RFC 5322 の atext の記号と `.`（正確な文字は `mime.ts` の `ADDRESS_PATTERN`）、ドメインは `A-Za-z0-9.-` だけにした。制御文字・U+0085・全角・`(`・`)`・`:` などを断るテスト 11 件と、`+`・`_`・`-`・`.` などを通すテスト 2 件 |
+| R1-10 | `send.attempt_failed` に、`GmailError` のとき `problems: [kind]` を足した。HTTP の状態は、すでに `error.status` に出ている（値・メッセージは出さない）。テスト 2 件 |
+| R1-11 | `wrapGmailApi`（呼び出しごとの薄い関数。キャストなし）を作り、`createApiClient` と `gmail-library.test.ts` が同じ組み立てを通る。型が合い、型検査が効く。実ライブラリの `getProfile` のテストを 1 件足した |
+| R1-12 | `gmail.test.ts` が、`getProfile` の `userId: 'me'` と呼び出しの設定を調べる（3 つの操作とも） |
+
+残ったこと：`runClaimed` の分割（R1-5・R1-17）と、1 回目の削除が失敗してその間に人が送った場合の 404（R1-6）は、判断どおり直していない（下の引き継ぎ）。
+
+### 次のスライスへの引き継ぎ
+
+- **スライス 9 の最初に**、`runClaimed` を、動きを変えずに別のファイルへ分ける（レビュー 1 回目の R1-5・R1-17。入れ子の関数が 5 つの `let`（`phase`・`draftId`・`draftDeleted`・`draftCreateAttempts`・`failureReason`）と `leaseHeld` を共有している。状態をまとめ、`notifyEnding`・`recordEnding` の戻り値（成功を `'failed'` で返す）と `buildMail` の戻り値の型も合わせて直す）。公開の処理を足す前に分ける。
+- **スライス 10 で `drafts.get` を足すとき**、「1 回目の削除が失敗し、その間に人が送った」場合の 404（前の記録があるので、自分で消したとみなす）の扱いを見直す（R1-6）。
+- **スライス 10 で `file_states` を書くとき**、`draft_missing` の知らせの文（今は「送信元の Gmail の『送信済み』を確かめてください。届いていなければ、もう一度依頼してください。」）を、実際の動きに合わせて見直す（R1-3。警告が実際に出るようになってから、文に書くか決める）。
+- **スライス 9（公開と、戻す処理）**：`send-service.ts` の `rollback()` の「下書きを消す」の後ろに、公開の解除（`wasPublic` が `false` のファイルだけ。`permissions.list` で確かめる）を足す。上限（`MAX_ROLLBACK_ATTEMPTS` = 7）で解除できないものは、`REVOKE_FAILED` と重大な警告。`PUBLISHING` を `unsupported_phase` から外し、`DRAFTED` の「通れば 6 へ」を作る（今は `rollback({ reason: 'send_not_ready' })`）。**時間の配分を見直す**：公開は Drive の呼び出し（1 回 15 秒）が続くので、`OUTWARD_RESERVE_MS`・`RECONCILE_LIMIT_MS`（`send-service.ts` の先頭）と、偽のタイマーのテスト（`send-draft.test.ts` の「the time of the 4th run」）を、公開の分を足して直す。`infra/README.md` 12 の `PUBLISHING` の手順と、スクリプトの許す `send.phase` を広げる。
+- **スライス 10（送信）**：(1) `SEND_UNKNOWN` のとき、`file_states` に `lastSentAt`・`lastSentSha256`・`lastRequestId`・`shareStatus`・`shareExpiresAt` を書く（このスライスでは書いていない）。送信前に `SEND_UNKNOWN` になった今の経路でも、同じ項目を書くかを決める（送られていない可能性が高く、共有もまだないので、`PRIVATE` のままでよいか）。(2) 「戻す順番」の表の「不明な試行がある」の行（404・前の記録あり → `SEND_UNKNOWN`、消せない → 503 で再試行し、上限で `SEND_UNKNOWN`）と、「確定した拒否だけ」の行は、送信の試行（`sendAttemptedAt`・`outcomeUnclear`）がないので作っていない。`deleteDraft()` の判定（`deleted`・`left`・`missing`）を、その分類で広げる。(3) `drafts.get`（`SENDING`・`outcomeUnclear` あり）を `GmailClient` に足す。(4) **中止した後のプレビューの表示（「承認されました。送信中です」のまま）を、完了の表示と一緒に直す**（`startSending` の 2 回目の表示の更新が上書きしないことも）。(5) `send_logs` の成功の行（`APPROVED_SENT`）を `SendLogEntry` に足す。
+- **Phase 6**：下書きがあるまま 45 分を過ぎた依頼（`send.stale_abandoned`。ERROR）は、`DRAFTED`・`ROLLING_BACK` のまま `PROCESSING` に残り、ロックも残る。後始末は、「戻す順番」の表と `draftDeleteAttemptedAt` を使って片付ける（404 だけで判断しない）。`SEND_UNKNOWN` で `notifiedAt`・`logRecordedAt` が空のものは、知らせと記録を補う（送信のタスクが来れば、補われる）。
+- **Phase 7**：送られずに残った下書き（D9。ID を保存できなかったもの。認可切れで消せなかったもの）は、プログラムからは見つけられない。`infra/README.md` 12 に、人が送信元の Gmail の下書きを見て消す手順を書いた（Phase 7 の手順書に写す）。`gmail_auth_expired` の知らせが出たら、認可のやり直し（`infra/README.md` 9-5）が要る。
+- `infra/modules/gcp-app/service.tf` の `CLOUD_TASKS_SEND_QUEUE` の上の古いコメントは、infra の次の PR で直す（スライス 5 からの引き継ぎのまま）。
+
+### レビューの指摘の修正（2 回目。R2-1・R2-2・R2-6）
+
+メインのセッションが直した。文書とコメントだけで、動きは変えていない。
+
+- R2-1：`infra/README.md` 12 の `SEND_UNKNOWN` の説明から、事実と違う「次のプレビューに警告が出る」を外した。`draft_missing` のまま残った依頼は、手で `FAILED` にする前に「送信済み」を確かめることを足した。
+- R2-2：`draft_missing` の保存そのものが失敗したときは読み違えが残ることを、`deleteDraft` のコメントに書いた。
+- R2-6：`draftCreateAttempts` は、確実に作られていない失敗（400・403・429）でも多めに数えることを、計画に書いた。
+- スライス 10 への引き継ぎ：送信に成功したときも、`draftCreateAttempts` が ID の数より多ければ、残った下書きの可能性を知らせる（今は `FAILED`・`SEND_UNKNOWN` のときだけ。R2-3）。

@@ -90,6 +90,11 @@ export const sendState = (
   startedAt: Timestamp.fromDate(new Date('2026-10-15T02:00:00.000Z')),
   failureReason: null,
   changedFileIds: [],
+  shareExpiresAt: null,
+  draftId: null,
+  draftCreateAttempts: 0,
+  draftDeleteAttemptedAt: null,
+  draftDeletedAt: null,
   ...patch
 });
 
@@ -103,7 +108,10 @@ export const processingRequest = (patch: Partial<ApprovalRequest> = {}): Approva
   approvalRequest({
     status: 'PROCESSING',
     approvedBy: 'U0000001',
-    files: [approvalFile('VS26-1031-01_CLS.pdf'), approvalFile('VS26-1031-02_CLS.pdf')],
+    files: [approvalFile('VS26-1031-01_CLS.pdf'), approvalFile('VS26-1031-02_CLS.pdf')].map(file => ({
+      ...file,
+      webViewLink: `https://drive.google.com/file/d/${file.fileId}/view`
+    })),
     send: sendState(),
     ...patch
   });

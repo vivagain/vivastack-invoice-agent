@@ -50,7 +50,12 @@ describe('loadConfig', () => {
       spreadsheetId: 'dummy-spreadsheet-id',
       geminiModel: 'gemini-3.5-flash-lite',
       shareTtlDays: 30,
-      mailSignature: undefined
+      gmailCredentials: {
+        clientId: 'dummy-client-id.example.com',
+        clientSecret: 'dummy-client-secret',
+        refreshToken: 'dummy-refresh-token'
+      },
+      mailSignature: 'Test Org\nSupport'
     });
   });
 
@@ -429,15 +434,45 @@ describe('loadConfig', () => {
     });
   });
 
-  describe('MAIL_SIGNATURE', () => {
-    test.each([undefined, '', '   '])('treats %j as undefined', value => {
-      expect(loadConfig({ ...validEnv, MAIL_SIGNATURE: value }).mailSignature).toBeUndefined();
+  describe('MAIL_SIGNATURE (required: a mail without a signature is never sent)', () => {
+    test.each([undefined, '', '   ', ' \n \n'])('refuses %j and names only the variable', value => {
+      expect(problemsOf({ ...validEnv, MAIL_SIGNATURE: value })).toEqual([expect.stringContaining('MAIL_SIGNATURE')]);
     });
 
-    test('preserves trimmed multi-line signature', () => {
+    test('preserves a trimmed multi-line signature', () => {
       expect(loadConfig({ ...validEnv, MAIL_SIGNATURE: '  Test Org\nSupport  ' }).mailSignature).toBe(
         'Test Org\nSupport'
       );
+    });
+  });
+
+  describe('GMAIL_CREDENTIALS (the JSON of the Secret Manager version)', () => {
+    const credentials = (patch: Record<string, unknown>): string =>
+      JSON.stringify({ client_id: 'id-1', client_secret: 'secret-1', refresh_token: 'token-1', ...patch });
+
+    test('reads the three items and ignores any other', () => {
+      expect(loadConfig({ ...validEnv, GMAIL_CREDENTIALS: credentials({ extra: 'x' }) }).gmailCredentials).toEqual({
+        clientId: 'id-1',
+        clientSecret: 'secret-1',
+        refreshToken: 'token-1'
+      });
+    });
+
+    test.each([
+      ['not set', undefined],
+      ['empty', ''],
+      ['not JSON', 'client_id=secret-leak'],
+      ['a JSON array', '["secret-leak"]'],
+      ['a JSON string', '"secret-leak"'],
+      ['a missing client_secret', JSON.stringify({ client_id: 'a', refresh_token: 'b' })],
+      ['an empty refresh_token', credentials({ refresh_token: '' })],
+      ['a refresh_token that is not a string', credentials({ refresh_token: 1 })]
+    ])('refuses %s, and names only the variable (no value in the error)', (_name, value) => {
+      const problems = problemsOf({ ...validEnv, GMAIL_CREDENTIALS: value });
+
+      expect(problems).toEqual([expect.stringContaining('GMAIL_CREDENTIALS')]);
+      expect(problems.join()).not.toContain('secret-leak');
+      expect(problems.join()).not.toContain('token-1');
     });
   });
 });
